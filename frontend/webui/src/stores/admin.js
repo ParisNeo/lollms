@@ -310,13 +310,60 @@ export const useAdminStore = defineStore('admin', () => {
             };
             if (merged.source) params.source = merged.source;
             const response = await apiClient.get('/api/admin/top-users', { params });
-            topUsers.value = response.data || [];
+            topUsers.value = Array.isArray(response.data) ? response.data : [];
         } catch (error) {
-            console.error("Failed to fetch top users:", error);
+            // Surface the failure instead of silently emptying the leaderboard.
+            // A silent catch made the "Top Users" tab look permanently empty with
+            // no clue why the request failed.
+            const detail = error?.response?.data?.detail || error?.message || 'Unknown error';
+            console.error("Failed to fetch top users:", detail, error);
+            uiStore.addNotification(`Failed to load top users: ${detail}`, 'error');
             topUsers.value = [];
         } finally {
             isLoadingTopUsers.value = false;
         }
+    }
+
+    // Lazily fetch one user's usage-over-time series for the Top Users accordion.
+    // Keyed by user_id so each expanded row caches its own series; repeated
+    // expansions reuse the cached series unless ``force`` is set.
+    const userUsageTimelines = reactive({});
+    const userUsageTimelineLoading = reactive({});
+
+    async function fetchUserUsageTimeline(userId, overrides = {}, force = false) {
+        if (userId === null || userId === undefined) return [];
+        if (!force && Array.isArray(userUsageTimelines[userId])) {
+            return userUsageTimelines[userId];
+        }
+        userUsageTimelineLoading[userId] = true;
+        try {
+            // Reuse the same source/days selection as the leaderboard so the
+            // expansion reflects exactly the filters the admin is viewing.
+            const params = {
+                metric: topUsersParams.value.metric,
+                days: topUsersParams.value.days,
+                granularity: (topUsersParams.value.days > 0 && topUsersParams.value.days <= 2) ? 'hour' : 'day',
+            };
+            if (topUsersParams.value.source) params.source = topUsersParams.value.source;
+            const { data } = await apiClient.get(`/api/admin/top-users/${userId}/timeline`, { params });
+            const series = Array.isArray(data) ? data : [];
+            userUsageTimelines[userId] = series;
+            return series;
+        } catch (error) {
+            const detail = error?.response?.data?.detail || error?.message || 'Unknown error';
+            console.error('Failed to fetch user usage timeline:', detail, error);
+            uiStore.addNotification(`Failed to load usage timeline: ${detail}`, 'error');
+            userUsageTimelines[userId] = [];
+            return [];
+        } finally {
+            userUsageTimelineLoading[userId] = false;
+        }
+    }
+
+    // Drop all cached per-user timelines (e.g. when the leaderboard filters
+    // change, the previously computed series are stale).
+    function clearUserUsageTimelines() {
+        for (const key of Object.keys(userUsageTimelines)) delete userUsageTimelines[key];
     }
 
     async function fetchGlobalSettings(force = false) { 
@@ -1077,6 +1124,7 @@ export const useAdminStore = defineStore('admin', () => {
         installedApps, isLoadingInstalledApps,
         systemStatus, isLoadingSystemStatus, connectedUsers, isLoadingConnectedUsers, serverInfo, isLoadingServerInfo, globalGenerationStats, isLoadingGlobalGenerationStats, modelUsageStats, isLoadingModelUsageStats,
         topUsers, isLoadingTopUsers, topUsersParams,
+        userUsageTimelines, userUsageTimelineLoading,
         consumptionAnalytics, isLoadingConsumptionAnalytics, consumptionParams,
         funFacts, isLoadingFunFacts, funFactCategories, isLoadingFunFactCategories, newsArticles, isLoadingNewsArticles,
         isImporting, isEnhancingEmail, adminAvailableLollmsModels, isLoadingLollmsModels,
@@ -1091,7 +1139,7 @@ export const useAdminStore = defineStore('admin', () => {
         forceAllUsersConfig, 
         fetchDashboardStats, fetchAlertSummary, setAlertSummary, fetchConnectedUsers, broadcastMessage, createBackup, analyzeSystemLogs,
         fetchServiceDashboard, resetServiceUsage, 
-        fetchSystemStatus, killProcess, fetchModelUsageStats, fetchTopUsers, fetchServerInfo, purgeUnusedUploads,
+        fetchSystemStatus, killProcess, fetchModelUsageStats, fetchTopUsers, fetchUserUsageTimeline, clearUserUsageTimelines, fetchServerInfo, purgeUnusedUploads,
         fetchConsumptionAnalytics, exportConsumptionAnalytics,
         fetchConsumptionAnalytics, exportConsumptionAnalytics,
         fetchAllUsers, activateUser, disconnectUser, bulkActivateUsers, bulkDeactivateUsers, bulkDisconnectUsers, bulkSetRole,

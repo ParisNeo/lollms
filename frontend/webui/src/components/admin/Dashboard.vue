@@ -376,28 +376,43 @@
       <section class="table-card">
         <div v-if="isLoadingTopUsers" class="table-state">Loading…</div>
         <div v-else-if="!topUsers.length" class="table-state">No usage recorded for this selection.</div>
-        <table v-else class="data-table">
-          <thead>
-            <tr>
-              <th>#</th>
-              <th>User</th>
-              <th class="num">Input</th>
-              <th class="num">Output</th>
-              <th class="num">Total</th>
-              <th class="num">Calls</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(u, i) in topUsers" :key="u.user_id">
-              <td class="rank">{{ i + 1 }}</td>
-              <td class="user-cell">{{ u.username }}</td>
-              <td class="num">{{ formatCompact(u.prompt_tokens) }}</td>
-              <td class="num">{{ formatCompact(u.completion_tokens) }}</td>
-              <td class="num strong">{{ formatCompact(u.total_tokens) }}</td>
-              <td class="num">{{ formatCompact(u.calls) }}</td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-else class="accordion">
+          <div
+            v-for="(u, i) in topUsers"
+            :key="u.user_id"
+            class="accordion-item"
+            :class="{ open: isUserExpanded(u.user_id) }"
+          >
+            <!-- Header row: clickable to toggle the per-user usage chart -->
+            <button
+              type="button"
+              class="accordion-header"
+              @click="toggleUserRow(u.user_id)"
+              :aria-expanded="isUserExpanded(u.user_id)"
+            >
+              <span class="acc-rank">{{ i + 1 }}</span>
+              <span class="acc-caret" :class="{ rotated: isUserExpanded(u.user_id) }">
+                <svg viewBox="0 0 20 20" fill="currentColor" width="14" height="14"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 11.17l3.71-3.94a.75.75 0 1 1 1.08 1.04l-4.25 4.5a.75.75 0 0 1-1.08 0l-4.25-4.5a.75.75 0 0 1 .02-1.06Z" clip-rule="evenodd"/></svg>
+              </span>
+              <span class="acc-user">{{ u.username }}</span>
+              <span class="acc-metrics">
+                <span class="acc-metric"><span class="acc-mlabel">In</span> {{ formatCompact(u.prompt_tokens) }}</span>
+                <span class="acc-metric"><span class="acc-mlabel">Out</span> {{ formatCompact(u.completion_tokens) }}</span>
+                <span class="acc-metric"><span class="acc-mlabel">Total</span> <strong>{{ formatCompact(u.total_tokens) }}</strong></span>
+                <span class="acc-metric"><span class="acc-mlabel">Calls</span> {{ formatCompact(u.calls) }}</span>
+              </span>
+            </button>
+
+            <!-- Lazy-loaded body: usage over time chart -->
+            <div v-if="isUserExpanded(u.user_id)" class="accordion-body">
+              <div v-if="isTimelineLoading(u.user_id)" class="table-state small">Loading usage over time…</div>
+              <div v-else-if="!userTimeline(u.user_id).length" class="table-state small">
+                No time-series data for this selection.
+              </div>
+              <UserUsageChart v-else :points="userTimeline(u.user_id)" :metric="topMetric" />
+            </div>
+          </div>
+        </div>
       </section>
     </div>
 
@@ -432,7 +447,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, shallowRef } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted, shallowRef } from 'vue';
 import { useAdminStore } from '../../stores/admin';
 import { useRouter } from 'vue-router';
 import apiClient from '../../services/api';
@@ -451,6 +466,7 @@ import IconCog from '../../assets/icons/IconCog.vue';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconTasks from '../../assets/icons/IconTasks.vue';
+import UserUsageChart from './UserUsageChart.vue';
 
 const adminStore = useAdminStore();
 const router = useRouter();
@@ -744,9 +760,47 @@ const topSource = computed(() => topUsersParams.value.source || 'all');
 const topMetric = computed(() => topUsersParams.value.metric || 'total_tokens');
 const topDays = computed(() => topUsersParams.value.days ?? 0);
 
-function onTopSource(val) { adminStore.fetchTopUsers({ source: val === 'all' ? null : val }); }
-function onTopMetric(val) { adminStore.fetchTopUsers({ metric: val }); }
-function onTopDays(val) { adminStore.fetchTopUsers({ days: Number(val) }); }
+// ── Top Users accordion ───────────────────────────────────────────────────
+// Each expanded user lazily loads their usage-over-time series; the cache lives
+// in the store keyed by user_id. Filter changes invalidate both the leaderboard
+// and every cached per-user series so the expansion always matches the filters.
+const expandedUsers = ref(new Set());
+
+function isUserExpanded(userId) {
+  return expandedUsers.value.has(userId);
+}
+
+function toggleUserRow(userId) {
+  const next = new Set(expandedUsers.value);
+  if (next.has(userId)) {
+    next.delete(userId);
+  } else {
+    next.add(userId);
+    // Lazy load on first expansion (store caches subsequent opens).
+    adminStore.fetchUserUsageTimeline(userId);
+  }
+  expandedUsers.value = next;
+}
+
+function userTimeline(userId) {
+  return adminStore.userUsageTimelines?.[userId] || [];
+}
+
+function isTimelineLoading(userId) {
+  return Boolean(adminStore.userUsageTimelineLoading?.[userId]);
+}
+
+function reloadTopUsers(overrides) {
+  // A filter pivot changes every downstream series — drop expanded state and
+  // cached timelines so the next expansion recomputes from scratch.
+  expandedUsers.value = new Set();
+  adminStore.clearUserUsageTimelines();
+  adminStore.fetchTopUsers(overrides);
+}
+
+function onTopSource(val) { reloadTopUsers({ source: val === 'all' ? null : val }); }
+function onTopMetric(val) { reloadTopUsers({ metric: val }); }
+function onTopDays(val) { reloadTopUsers({ days: Number(val) }); }
 
 // ── Models tab ──
 const modelUsage = computed(() => adminStore.modelUsageStats || []);
@@ -800,10 +854,27 @@ function refreshActiveTab() {
   if (activeTab.value === 'models') adminStore.fetchModelUsageStats();
 }
 
+// Lazily load a tab's data the first time it becomes active. Without this,
+// the "Top Users"/"Models" tabs render their empty state forever because
+// nothing ever calls the corresponding store action (only the manual
+// refreshActiveTab button did). Each tab owns its own fetch so switching
+// tabs always shows real data.
+watch(activeTab, (tab) => {
+  if (tab === 'topusers') adminStore.fetchTopUsers();
+  else if (tab === 'models') adminStore.fetchModelUsageStats();
+  else if (tab === 'consumption') adminStore.fetchGlobalGenerationStats();
+});
+
 onMounted(() => {
   adminStore.fetchDashboardStats();
   adminStore.fetchAlertSummary();
   adminStore.fetchGlobalGenerationStats();
+  // The active tab's own data must load on mount too. The `watch(activeTab)`
+  // only fires on a *change*, so mounting directly on a non-default tab (or
+  // re-mounting Dashboard while it is already on 'topusers'/'models') left the
+  // panel empty forever. Fetch the initial tab's data explicitly here.
+  if (activeTab.value === 'topusers') adminStore.fetchTopUsers();
+  else if (activeTab.value === 'models') adminStore.fetchModelUsageStats();
   loadPendingUsers();
   loadLogs();
   loadOpenAlerts();
@@ -1212,4 +1283,80 @@ onUnmounted(() => {
 .data-table td.strong { font-weight: 700; }
 .data-table td.rank { color: #94a3b8; font-weight: 700; }
 .data-table td.user-cell { font-weight: 600; }
+
+/* ── Top Users accordion ── */
+.accordion { display: flex; flex-direction: column; }
+.accordion-item { border-bottom: 1px solid var(--border-color, #f1f5f9); }
+.accordion-item:last-child { border-bottom: none; }
+.accordion-item.open { background: var(--bg-hover, #f8fafc); }
+
+.accordion-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 16px;
+  background: transparent;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-primary, #334155);
+  font-size: 0.85rem;
+  transition: background 0.12s ease;
+}
+.accordion-header:hover { background: var(--bg-hover, #f8fafc); }
+
+.acc-rank {
+  width: 22px;
+  flex-shrink: 0;
+  color: #94a3b8;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.acc-caret {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: #94a3b8;
+  transition: transform 0.18s ease;
+}
+.acc-caret.rotated { transform: rotate(180deg); }
+.acc-user {
+  font-weight: 700;
+  min-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.acc-metrics {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-left: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.acc-metric {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary, #334155);
+  white-space: nowrap;
+}
+.acc-metric strong { color: #16a34a; }
+.acc-mlabel {
+  font-size: 0.66rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #94a3b8;
+  margin-right: 3px;
+}
+
+.accordion-body {
+  padding: 2px 16px 14px 48px;
+}
+.table-state.small { padding: 12px 0; font-size: 0.8rem; }
+
+@media (max-width: 640px) {
+  .acc-metrics { gap: 8px; }
+  .acc-mlabel { display: none; }
+  .accordion-body { padding-left: 16px; }
+}
 </style>

@@ -1026,6 +1026,129 @@ async def get_top_users(
     ]
 
 
+class UserUsageTimelinePoint(BaseModel):
+    """One time bucket of a single user's token usage.
+
+    ``bucket`` is a sortable ISO-like string (``YYYY-MM-DD`` for daily,
+    ``YYYY-MM-DD HH:00`` for hourly) that doubles as the chart's x label so the
+    frontend never has to reformat dates.
+    """
+    bucket: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    calls: int = 0
+
+
+@system_management_router.get("/top-users/{user_id}/timeline", response_model=List[UserUsageTimelinePoint])
+async def get_user_usage_timeline(
+    user_id: int,
+    source: Optional[str] = Query(None, description="Filter by source: 'chat'/'webui', 'api', or omit for all"),
+    metric: str = Query("total_tokens", description="Ranking-independent; accepted for parity with /top-users"),
+    days: int = Query(0, ge=0, le=3650, description="Restrict to the last N days. 0 = all time."),
+    granularity: str = Query("day", description="'day' or 'hour'"),
+    db: Session = Depends(get_db),
+):
+    """Return one user's usage over time as a dense, gap-filled series.
+
+    This powers the per-user expansion chart in the admin "Top Users" accordion.
+    The heavy lifting (SUM/COUNT grouped by a time bucket) is done in SQL; the
+    endpoint then *fills gaps* so the chart line is continuous instead of
+    jumping over days the user was inactive.
+
+    ``granularity='hour'`` is only sensible for short windows; callers should
+    pass ``days`` accordingly (the frontend clamps this).
+    """
+    from backend.db.models.generation_metric import GenerationMetric
+
+    gran = (granularity or "day").strip().lower()
+    if gran not in ("day", "hour"):
+        raise HTTPException(status_code=400, detail="Unsupported granularity. Valid values: day, hour.")
+
+    # SQLite-friendly bucket expression that sorts lexicographically.
+    if gran == "hour":
+        bucket_expr = func.strftime("%Y-%m-%d %H:00", GenerationMetric.created_at)
+    else:
+        bucket_expr = func.strftime("%Y-%m-%d", GenerationMetric.created_at)
+
+    query = db.query(
+        bucket_expr.label("bucket"),
+        func.coalesce(func.sum(GenerationMetric.prompt_tokens), 0).label("prompt_tokens"),
+        func.coalesce(func.sum(GenerationMetric.completion_tokens), 0).label("completion_tokens"),
+        func.coalesce(func.sum(GenerationMetric.total_tokens), 0).label("total_tokens"),
+        func.count(GenerationMetric.id).label("calls"),
+    ).filter(GenerationMetric.user_id == user_id)
+
+    if source:
+        source_norm = source.strip().lower()
+        if source_norm in ("webui", "chat"):
+            query = query.filter(GenerationMetric.source == "chat")
+        elif source_norm == "api":
+            query = query.filter(GenerationMetric.source != "chat")
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported source '{source}'. Valid values: 'webui', 'chat', 'api'.",
+            )
+
+    if days and days > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        query = query.filter(GenerationMetric.created_at >= cutoff)
+
+    rows = query.group_by(bucket_expr).order_by(bucket_expr).all()
+
+    by_bucket = {
+        str(bucket): {
+            "bucket": str(bucket),
+            "prompt_tokens": int(prompt_tokens or 0),
+            "completion_tokens": int(completion_tokens or 0),
+            "total_tokens": int(total_tokens or 0),
+            "calls": int(calls or 0),
+        }
+        for bucket, prompt_tokens, completion_tokens, total_tokens, calls in rows
+        if bucket is not None
+    }
+
+    # Gap-filling: build a continuous bucket range from the first to last point
+    # that has data. Without this a user with activity on the 1st and 30th but
+    # nothing in between would render as a two-point line, hiding the gap.
+    if not by_bucket:
+        return []
+
+    def _parse(bucket: str) -> datetime:
+        fmt = "%Y-%m-%d %H:00" if gran == "hour" else "%Y-%m-%d"
+        return datetime.strptime(bucket, fmt)
+
+    def _fmt(dt: datetime) -> str:
+        return dt.strftime("%Y-%m-%d %H:00" if gran == "hour" else "%Y-%m-%d")
+
+    keys = sorted(by_bucket.keys())
+    start_dt = _parse(keys[0])
+    end_dt = _parse(keys[-1])
+    step = timedelta(hours=1) if gran == "hour" else timedelta(days=1)
+
+    series: List[UserUsageTimelinePoint] = []
+    cursor = start_dt
+    # Safety cap so a pathological window (e.g. hourly over 10 years) cannot
+    # materialise millions of points and OOM the server.
+    max_points = 5000
+    count = 0
+    while cursor <= end_dt and count < max_points:
+        key = _fmt(cursor)
+        data = by_bucket.get(key) or {
+            "bucket": key,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "calls": 0,
+        }
+        series.append(UserUsageTimelinePoint(**data))
+        cursor += step
+        count += 1
+
+    return series
+
+
 @system_management_router.get("/system/consumption-analytics/export")
 def export_consumption_analytics(
     format: str = Query("html", pattern="^(html|pdf|docx|xlsx)$"),
