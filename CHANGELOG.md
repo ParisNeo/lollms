@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-11-29 05:08]
+
+- fix: update binding management and openai session configuration
+
 ## [2026-11-26 05:25]
 
 - Fixing module dependencies for frontend assets

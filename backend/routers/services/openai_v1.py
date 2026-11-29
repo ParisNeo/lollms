@@ -37,7 +37,7 @@ from backend.db.models.personality import Personality as DBPersonality
 from backend.security import verify_api_key
 from backend.session import (
     user_sessions, build_lollms_client_from_params, get_user_data_root, 
-    find_model_by_alias, resolve_model_name, invalidate_model_cache,
+    find_model_by_alias, resolve_model_name,
     get_universal_model_profile, _build_universal_profiles_for_modality, reset_client_state,
     cancel_client_generation, evict_client_from_registry
 )

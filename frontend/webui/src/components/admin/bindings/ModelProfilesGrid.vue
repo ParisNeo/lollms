@@ -350,8 +350,13 @@ async function loadEditorSchema() {
             alreadyRendered.add('has_vision');
             alreadyRendered.add('vision_enabled');
         }
+        // Defense-in-depth: even if a binding/server still returns selection-tier
+        // fields (``group === 'model'``) or structural keys, never render them in
+        // the per-model configuration form — they belong to model selection, not
+        // per-model launch config. This keeps the editor leak-free across both
+        // older servers and bindings whose schema endpoint is more permissive.
         editorSchemaFields.value = (Array.isArray(data?.fields) ? data.fields : [])
-            .filter((f) => f && f.name && !alreadyRendered.has(f.name));
+            .filter((f) => f && f.name && f.group !== 'model' && !alreadyRendered.has(f.name));
         // Seed any missing profile values with the schema defaults so the form
         // starts from sane, binding-declared values (e.g. ctx_size, flash_attn).
         if (isEditorOpen.value) {
@@ -661,6 +666,22 @@ async function saveEditor() {
         } else if (alias.vision_enabled !== undefined) {
             alias.has_vision = Boolean(alias.vision_enabled);
         }
+
+        // Fuse the two context-size inputs into ONE authoritative value and
+        // write it back to BOTH keys. The editor exposes "Context Size" and
+        // "Forced Context" separately; if the admin fills only one, the saved
+        // profile must still carry the same window under both names so the
+        // backend resolver (and the model loader's set_forced_ctx_size) never
+        // see a null on the key it happens to read first.
+        const pickPositiveInt = (v) => {
+            if (v === undefined || v === null || v === '') return null;
+            const n = Number(v);
+            return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+        };
+        let fusedCtx = pickPositiveInt(alias.ctx_size);
+        if (fusedCtx === null) fusedCtx = pickPositiveInt(alias.forced_context_size);
+        alias.ctx_size = fusedCtx;
+        alias.forced_context_size = fusedCtx;
     }
 
     // On EDIT, when the model was changed, ``originalModelName`` is the NEW
@@ -974,18 +995,19 @@ watch(
                 <li
                     v-for="row in detectedRows"
                     :key="row.connectionId + '::' + row.name"
-                    class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-blue-50/60 dark:hover:bg-blue-900/20 transition-colors"
+                    @click="createProfileForDetected(row)"
+                    class="group flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-blue-50/60 dark:hover:bg-blue-900/20 transition-colors cursor-pointer"
+                    :title="`Create a profile named ${row.connectionAlias}_${row.name}`"
                 >
                     <div class="grow min-w-0">
                         <p class="text-xs font-mono font-bold text-gray-800 dark:text-gray-100 truncate">{{ row.name }}</p>
                         <p class="text-[10px] text-gray-400 font-mono truncate">{{ row.connectionAlias }}</p>
                     </div>
                     <button
-                        @click="createProfileForDetected(row)"
+                        @click.stop="createProfileForDetected(row)"
                         :disabled="quickCreatingName === row.name || isBulkBuilding"
                         type="button"
-                        class="p-1.5 rounded-lg text-gray-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors shrink-0 disabled:opacity-40"
-                        :title="`Create a profile named ${row.connectionAlias}_${row.name}`"
+                        class="p-1.5 rounded-lg text-gray-400 group-hover:text-blue-600 group-hover:bg-blue-50 dark:group-hover:bg-blue-900/30 transition-colors shrink-0 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
                     >
                         <IconAnimateSpin v-if="quickCreatingName === row.name" class="w-3.5 h-3.5 animate-spin" />
                         <IconPlus v-else class="w-3.5 h-3.5" />
@@ -1071,7 +1093,7 @@ watch(
                     <IconTrash class="w-3.5 h-3.5" />
                     <span>Delete ({{ selectedCount }})</span>
                 </button>
-                <button type="button" class="text-xs text-gray-500 hover:underline cursor-pointer" @click="clearSelection">
+                <button type="button" class="text-xs text-gray-500 hover:text-red-500 hover:underline cursor-pointer" @click="clearSelection">
                     Clear
                 </button>
             </div>
@@ -1110,10 +1132,12 @@ watch(
             <div
                 v-for="p in filteredProfiles"
                 :key="p.key"
-                class="bg-white dark:bg-gray-850 rounded-2xl border shadow-xs hover:shadow-md transition-all p-4 flex flex-col gap-3 cursor-pointer"
+                @click="toggleSelect(p.key)"
+                class="group bg-white dark:bg-gray-850 rounded-2xl border shadow-xs hover:shadow-lg hover:-translate-y-0.5 transition-all duration-200 p-4 flex flex-col gap-3 cursor-pointer select-none"
                 :class="isSelected(p.key)
                     ? 'border-purple-400 ring-2 ring-purple-400/30'
-                    : 'border-gray-200/80 dark:border-gray-700/70'"
+                    : 'border-gray-200/80 dark:border-gray-700/70 hover:border-purple-300 dark:hover:border-purple-700/60'"
+                :title="isSelected(p.key) ? 'Deselect profile' : 'Select profile'"
             >
                 <div class="flex items-start justify-between gap-2">
                     <div class="min-w-0 flex items-start gap-2">
@@ -1122,6 +1146,7 @@ watch(
                             class="mt-0.5 h-4 w-4 rounded border-gray-300 text-purple-600 focus:ring-purple-500 cursor-pointer shrink-0"
                             :checked="isSelected(p.key)"
                             :title="`Select profile '${p.title}'`"
+                            @click.stop
                             @change="toggleSelect(p.key)"
                         />
                         <div class="min-w-0">
@@ -1133,14 +1158,14 @@ watch(
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
                         <button
-                            @click="openEdit(p)"
+                            @click.stop="openEdit(p)"
                             class="p-1.5 rounded-lg text-gray-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/30 transition-colors cursor-pointer"
                             title="Edit profile"
                         >
                             <IconPencil class="w-3.5 h-3.5" />
                         </button>
                         <button
-                            @click="deleteProfile(p)"
+                            @click.stop="deleteProfile(p)"
                             class="p-1.5 rounded-lg text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30 transition-colors cursor-pointer"
                             title="Delete profile"
                         >
@@ -1154,7 +1179,7 @@ watch(
                 </p>
                 <p v-else class="text-xs text-gray-400 dark:text-gray-500 italic">No description.</p>
 
-                <div class="flex flex-wrap gap-1.5 mt-auto pt-2 border-t border-gray-100 dark:border-gray-700/60">
+                <div class="flex flex-wrap items-center gap-1.5 mt-auto pt-2 border-t border-gray-100 dark:border-gray-700/60">
                     <span
                         v-if="p.alias?.vision_enabled || p.alias?.has_vision"
                         class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300"
@@ -1171,6 +1196,9 @@ watch(
                         class="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300"
                     >
                         {{ p.bindingAlias }}
+                    </span>
+                    <span class="ml-auto text-[10px] font-bold text-purple-500 opacity-0 group-hover:opacity-100 transition-opacity inline-flex items-center gap-1">
+                        <IconPencil class="w-3 h-3" /> Edit
                     </span>
                 </div>
             </div>
@@ -1200,7 +1228,7 @@ watch(
                             <label class="block text-xs font-bold uppercase text-gray-500 mb-1">Binding</label>
                             <select
                                 v-model="editorForm.bindingId"
-                                class="input-field text-xs"
+                                class="input-field text-xs cursor-pointer"
                             >
                                 <option v-for="b in editorBindingOptions" :key="b.id" :value="b.id">
                                     {{ b.alias }} ({{ b.name }})
@@ -1237,7 +1265,7 @@ watch(
                             <select
                                 v-else-if="editorModelOptions.length > 0"
                                 v-model="editorForm.originalModelName"
-                                class="input-field text-xs font-mono"
+                                class="input-field text-xs font-mono cursor-pointer"
                             >
                                 <option value="" disabled>Select a model…</option>
                                 <option v-for="name in editorModelOptions" :key="name" :value="name">{{ name }}</option>
@@ -1334,7 +1362,7 @@ watch(
                                         v-else-if="field.type === 'select'"
                                         :value="editorForm.profile[field.name]"
                                         @change="setSchemaValue(field, $event.target.value)"
-                                        class="input-field text-xs"
+                                        class="input-field text-xs cursor-pointer"
                                         :title="field.description"
                                     >
                                         <option value="">—</option>
@@ -1409,4 +1437,19 @@ watch(
 
 <style scoped>
 @reference "tailwindcss";
+
+/* Guarantee hand-cursor feedback across every interactive affordance in this
+   grid, even when a global utility class omits it. Non-interactive elements
+   keep the default arrow. */
+button:not(:disabled),
+select,
+label[for],
+summary,
+[role="button"] {
+    cursor: pointer;
+}
+
+button:disabled {
+    cursor: not-allowed;
+}
 </style>

@@ -126,16 +126,34 @@ def _apply_runtime(lc: LollmsClient, runtime: Dict[str, Any]) -> None:
 
 def _configure_client(lc: LollmsClient, ctx: int, runtime: Dict[str, Any]) -> None:
     llm = getattr(lc, "llm", None)
-    if llm:
+    # Normalise the context window to a positive int so a null/zero/string
+    # value can never silently disable the forced window (the engine would
+    # then fall back to its own default, e.g. llama-server's 4096).
+    try:
+        safe_ctx = int(ctx)
+    except (ValueError, TypeError):
+        safe_ctx = 0
+    if llm and safe_ctx > 1:
         setter = getattr(llm, "set_forced_ctx_size", None)
         if callable(setter):
             try:
-                setter(ctx)
-            except Exception:
-                pass
-        for attr in ("forced_context_size", "ctx_size"):
+                setter(safe_ctx)
+            except Exception as ctx_err:
+                # Do NOT swallow: a failed ctx push (e.g. the llama-server
+                # restart could not complete) leaves the engine on its old
+                # window and is the exact cause of "exceeds context size"
+                # 400s. Surface it so it is diagnosable.
+                ASCIIColors.warning(
+                    f"[ctx] set_forced_ctx_size({safe_ctx}) failed on "
+                    f"{type(llm).__name__}: {ctx_err} — the running engine may "
+                    f"still use a smaller context window."
+                )
+        for attr in ("forced_context_size", "ctx_size", "n_ctx"):
             if hasattr(llm, attr):
-                setattr(llm, attr, ctx)
+                try:
+                    setattr(llm, attr, safe_ctx)
+                except Exception:
+                    pass
     _apply_runtime(lc, runtime)
 
 def reset_client_state(lc: Optional[LollmsClient]) -> None:
@@ -1273,9 +1291,46 @@ def build_lollms_client_from_params(
 
         actual_model = (active_prof.get("model_name") if active_prof else None) or target_model_name or (primary_binding.default_model_name if primary_binding else "")
 
-        active_ctx = forced_ctx
+        def _positive_int(value: Any) -> Optional[int]:
+            """Parse a positive integer context size or return None."""
+            if value is None or value == "":
+                return None
+            try:
+                parsed = int(value)
+            except (ValueError, TypeError):
+                return None
+            return parsed if parsed > 1 else None
+
+        # ── Resolve the effective context window ────────────────────────────
+        # PRECEDENCE (highest first):
+        #   1. Global god-mode force (`forced_ctx`) — wins over everything.
+        #   2. Caller-supplied per-request override (`llm_params`, e.g. the
+        #      profile editor / get_active_client). This is the value the admin
+        #      just set on the profile; it MUST reach set_forced_ctx_size so the
+        #      engine spawns with a matching window.
+        #   3. The stored model profile's ctx_size / forced_context_size.
+        #   4. The primary binding's raw connection config ctx_size.
+        #   5. Hard default.
+        #
+        # The override (step 2) is resolved HERE, before it is merged into
+        # `active_prof` below, so the value passed to _configure_client is the
+        # same one the caller asked for — not the stale DB value.
+        active_ctx = _positive_int(forced_ctx)
+
+        override_ctx = None
+        if not active_ctx and isinstance(llm_params, dict):
+            override_ctx = (
+                _positive_int(llm_params.get("ctx_size"))
+                or _positive_int(llm_params.get("forced_context_size"))
+            )
+        if not active_ctx and override_ctx:
+            active_ctx = override_ctx
+
         if not active_ctx and active_prof:
-            active_ctx = active_prof.get("forced_context_size") or active_prof.get("ctx_size")
+            active_ctx = (
+                _positive_int(active_prof.get("forced_context_size"))
+                or _positive_int(active_prof.get("ctx_size"))
+            )
         # Last-resort fallback: read ctx_size from the primary binding's raw
         # connection config. The profile chain is authoritative (§3, §12);
         # this branch only fires when neither a forced value nor a profile
@@ -1283,14 +1338,9 @@ def build_lollms_client_from_params(
         # the target alias doesn't resolve to an active LLMBinding row.
         if not active_ctx and primary_binding is not None:
             primary_config = primary_binding.config or {}
-            if isinstance(primary_config, dict) and primary_config.get("ctx_size"):
-                try:
-                    parsed_c = int(primary_config["ctx_size"])
-                    if parsed_c > 1:
-                        active_ctx = parsed_c
-                except (ValueError, TypeError):
-                    pass
-        if not active_ctx or active_ctx <= 1:
+            if isinstance(primary_config, dict):
+                active_ctx = _positive_int(primary_config.get("ctx_size"))
+        if not active_ctx:
             active_ctx = 32000
 
         # The connection tier carries ONLY connection settings. `model_name`,
@@ -1301,19 +1351,50 @@ def build_lollms_client_from_params(
         # Per-user params that are NOT overridden by a locked model profile
         # are stored on the model profile entry; the binding config keeps the
         # raw DB connection settings untouched.
+        # Some bindings (e.g. llama_cpp_server) launch their engine process from
+        # the ``ctx_size`` CONSTRUCTOR kwarg and expose NO runtime setter for the
+        # context window. For those engines, resolving ``active_ctx`` after the
+        # binding was built is too late: the server is already running with its
+        # own default (llama-server's 4096), which is the exact cause of the
+        # "exceeds the available context size (4096 tokens)" 400.
+        #
+        # The ONLY channel that reaches the constructor is the binding profile's
+        # ``binding_config``. We therefore inject the resolved per-model window
+        # there IN-MEMORY (this dict is rebuilt every request and never persisted,
+        # so DB connection config stays clean per doctrine §9). Because
+        # ``llm_binding_profiles`` is part of the registry key, a ctx change also
+        # yields a fresh registry key → a freshly-built engine with the new window.
+        if target_binding_alias and active_ctx:
+            _bp = llm_binding_profiles.get(target_binding_alias)
+            if isinstance(_bp, dict):
+                _bp_cfg = _bp.get("binding_config")
+                if not isinstance(_bp_cfg, dict):
+                    _bp_cfg = {}
+                    _bp["binding_config"] = _bp_cfg
+                _bp_cfg["ctx_size"] = active_ctx
+                _bp_cfg["n_ctx"] = active_ctx
+
         if active_prof is not None:
             active_prof["model_name"] = actual_model
             active_prof["forced_context_size"] = active_ctx
             active_prof["ctx_size"] = active_ctx
             if not active_prof.get("allow_parameters_override", True):
-                # Locked profile: user params are ignored downstream.
+                # Locked profile: user params are ignored downstream, but the
+                # resolved ctx still stands (it came from the profile itself).
                 pass
             else:
                 for param_k, param_v in final_user_params.items():
+                    # ctx_size/forced_context_size were already folded into
+                    # `active_ctx` above; skip them so a lower-precedence value
+                    # can't silently overwrite the fresh one we resolved.
+                    if param_k in ("ctx_size", "forced_context_size"):
+                        continue
                     if param_v is not None:
                         active_prof[param_k] = param_v
                 if llm_params:
                     for param_k, param_v in llm_params.items():
+                        if param_k in ("ctx_size", "forced_context_size"):
+                            continue
                         if param_v is not None:
                             active_prof[param_k] = param_v
 
@@ -1545,7 +1626,14 @@ def build_lollms_client_from_params(
             # Fast path: cached client, no build lock.
             lc = _registry_get(registry_key)
             if lc is not None:
-                _apply_runtime(lc, runtime)
+                # Re-assert the resolved context window on the cached client.
+                # _apply_runtime alone never touches ctx, so a client cached
+                # before the profile's ctx was resolved (or built at a stale
+                # binding default such as 4096) would keep serving with the
+                # wrong window on every subsequent request. _configure_client
+                # calls set_forced_ctx_size(active_ctx), which restarts the
+                # llama-server binding when its running ctx differs.
+                _configure_client(lc, active_ctx, runtime)
                 if callback:
                     callback("⚡ Universal Engine cached - Instant access enabled.", 28, {})
                 return lc
@@ -1562,7 +1650,10 @@ def build_lollms_client_from_params(
                 # Another thread may have finished the build while we waited.
                 lc = _registry_get(registry_key)
                 if lc is not None:
-                    _apply_runtime(lc, runtime)
+                    # Same reasoning as the fast path: always re-assert the
+                    # resolved ctx on the cached client so a stale window can
+                    # never leak into a new request.
+                    _configure_client(lc, active_ctx, runtime)
                     return lc
 
                 try:
@@ -1913,13 +2004,8 @@ def find_model_by_alias(db: Session, alias_title: str) -> Tuple[Optional[str], O
     binding_alias, profile_key, _ = get_universal_model_profile(db, alias_title, modality="llm")
     return binding_alias, profile_key
 
-def invalidate_model_cache(db: Session):
-    db.query(GlobalConfig).filter(GlobalConfig.key == "cache_available_models").delete()
-    db.commit()
-    _registry_clear()
 
-    from backend.ws_manager import manager
-    manager.broadcast_internal_event_sync("global_model_cache_invalidate", {})
+
 
 def resolve_model_name(db: Session, requested_model: str, fallback_to_default: bool = True) -> Tuple[str, str]:
     binding_alias, profile_key, _ = get_universal_model_profile(db, requested_model, modality="llm")

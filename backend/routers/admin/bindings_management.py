@@ -44,8 +44,50 @@ from backend.session import (
     user_sessions,
     get_user_lollms_client,
     build_lollms_client_from_params,
-    invalidate_model_cache
 )
+
+
+def invalidate_model_cache(db: Session) -> None:
+    """Invalidate the cached list of available models.
+
+    Historically lived in ``backend.session``. It is defined locally here so the
+    admin bindings router does not depend on a symbol that module no longer
+    exports. The available-models endpoint caches its result under the
+    ``cache_available_models`` key via ``get_system_cache`` / ``set_system_cache``;
+    clearing that key forces the next request to rebuild the list from the live
+    bindings. Any other per-user client caches are handled separately by
+    ``_purge_user_client_caches``.
+    """
+    try:
+        # ``get_available_models`` only consumes the cache when it is truthy
+        # (``if cached_models:``). Writing an empty list therefore forces a
+        # rebuild on the next request while staying compatible with every
+        # ``set_system_cache`` implementation.
+        set_system_cache(db, "cache_available_models", [])
+    except Exception as e:
+        trace_exception(e)
+
+
+def _purge_user_client_caches(db: Session) -> None:
+    """Force every live user session to rebuild its LLM client.
+
+    ``invalidate_model_cache(db)`` only clears the *system* model list cache; it
+    deliberately leaves each user's in-memory ``lollms_clients_cache`` intact.
+    That is fine for cosmetic profile edits, but a context-size (``ctx_size`` /
+    ``n_ctx``) change is NOT cosmetic: the ``llama-server`` process is spawned
+    (or the client constructed) with the context window it had at build time.
+    If we keep the cached client, a profile edited from 4096 to, say, 32768
+    keeps serving requests against a 4096-token server and every longer prompt
+    fails with ``exceed_context_size_error``.
+
+    Clearing the per-user cache is cheap (the entries are lazily rebuilt on the
+    next request) and guarantees the freshly-saved profile — including its
+    context window — is actually applied.
+    """
+    for session_data in user_sessions.values():
+        if isinstance(session_data, dict):
+            session_data["lollms_clients_cache"] = {}
+
 from backend.settings import settings
 from backend.ws_manager import manager
 from backend.task_manager import task_manager, Task
@@ -1064,6 +1106,9 @@ async def update_binding(binding_id: int, update_data: LLMBindingUpdate, db: Ses
         db.commit()
         db.refresh(binding_to_update)
         invalidate_model_cache(db)
+        # Config (server args, default ctx, etc.) changed on the binding record:
+        # purge per-user clients so they reconnect with the new settings.
+        _purge_user_client_caches(db)
         manager.broadcast_sync({"type": "bindings_updated"})
         return binding_to_update
     except Exception as e:
@@ -1265,10 +1310,14 @@ def _normalize_model_profile_fields(desc: Dict[str, Any]) -> List[Dict[str, Any]
                 "group": group_name,
             })
 
-    # Profiles knobs first (the ones an admin tunes per model), then the minimal
-    # model-selection fields, so the form leads with the interesting settings.
+    # Only the per-model launch knobs (``model_profiles_input_parameters``) belong
+    # in a per-model configuration form. The ``model_input_parameters`` tier is the
+    # *model-selection* tier (``model_name`` + companions) — surfacing it here would
+    # leak selection-only fields into the per-model config UI, which is exactly the
+    # "leaked model configuration content" bug. ``model_name`` is rendered by the
+    # dedicated Model picker, and the rest of the selection tier is intentionally
+    # omitted.
     _emit(desc.get("model_profiles_input_parameters"), "profile")
-    _emit(desc.get("model_input_parameters"), "model")
     return merged
 
 
@@ -1364,6 +1413,10 @@ async def update_model_alias(binding_id: int, payload: ModelAliasUpdate, db: Ses
     db.commit()
     db.refresh(binding)
     invalidate_model_cache(db)
+    # Context size (and other launch-time knobs) live on the alias. A cached
+    # per-user client would keep talking to a server started with the OLD
+    # context window, so purge the per-user client caches to force a rebuild.
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 
@@ -1380,6 +1433,7 @@ async def delete_model_alias(binding_id: int, payload: ModelAliasDelete, db: Ses
     db.commit()
     db.refresh(binding)
     invalidate_model_cache(db)
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 
@@ -1789,6 +1843,7 @@ async def update_tti_model_alias(
     db.commit()
     db.refresh(binding)
     invalidate_model_cache(db)
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 
@@ -1815,6 +1870,7 @@ async def delete_tti_model_alias(
     db.commit()
     db.refresh(binding)
     invalidate_model_cache(db)
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 
@@ -2021,6 +2077,7 @@ async def update_tts_model_alias(
     db.commit()
     db.refresh(binding)
     invalidate_model_cache(db)
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 
@@ -2047,6 +2104,7 @@ async def delete_tts_model_alias(
     db.commit()
     db.refresh(binding)
     invalidate_model_cache(db)
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 
@@ -2321,6 +2379,8 @@ async def update_stt_model_alias(binding_id: int, payload: SttModelAliasUpdate, 
     binding.model_aliases[payload.original_model_name] = payload.alias.model_dump()
     flag_modified(binding, "model_aliases")
     db.commit(); db.refresh(binding)
+    invalidate_model_cache(db)
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 
@@ -2332,6 +2392,8 @@ async def delete_stt_model_alias(binding_id: int, payload: ModelAliasDelete, db:
         del binding.model_aliases[payload.original_model_name]
         flag_modified(binding, "model_aliases")
     db.commit(); db.refresh(binding)
+    invalidate_model_cache(db)
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 
@@ -2506,6 +2568,8 @@ async def update_ttv_model_alias(binding_id: int, payload: TtvModelAliasUpdate, 
     binding.model_aliases[payload.original_model_name] = payload.alias.model_dump()
     flag_modified(binding, "model_aliases")
     db.commit(); db.refresh(binding)
+    invalidate_model_cache(db)
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 
@@ -2517,6 +2581,8 @@ async def delete_ttv_model_alias(binding_id: int, payload: ModelAliasDelete, db:
         del binding.model_aliases[payload.original_model_name]
         flag_modified(binding, "model_aliases")
     db.commit(); db.refresh(binding)
+    invalidate_model_cache(db)
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 
@@ -2691,6 +2757,8 @@ async def update_ttm_model_alias(binding_id: int, payload: TtmModelAliasUpdate, 
     binding.model_aliases[payload.original_model_name] = payload.alias.model_dump()
     flag_modified(binding, "model_aliases")
     db.commit(); db.refresh(binding)
+    invalidate_model_cache(db)
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 
@@ -2702,6 +2770,8 @@ async def delete_ttm_model_alias(binding_id: int, payload: ModelAliasDelete, db:
         del binding.model_aliases[payload.original_model_name]
         flag_modified(binding, "model_aliases")
     db.commit(); db.refresh(binding)
+    invalidate_model_cache(db)
+    _purge_user_client_caches(db)
     manager.broadcast_sync({"type": "bindings_updated"})
     return binding
 

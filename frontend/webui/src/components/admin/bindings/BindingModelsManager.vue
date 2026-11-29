@@ -85,6 +85,22 @@ const searchTerm = ref('');
 const modelParameters = ref([]);
 const allUniversalProfiles = ref({});
 
+// Context-size field aliases across bindings' description.yaml. Every one of
+// these is a synonym for the standard "Forced Context Window" control, so:
+//   * they must never render a second, duplicate input in the dynamic schema,
+//   * their stored value must be mirrored onto ctx_size/forced_context_size so
+//     the model loader (and /v1/context_size) see the fused value,
+//   * the drawer must read them back into ctx_size/forced_context_size when a
+//     profile was written with only the alias key set.
+const CTX_FIELD_ALIASES = [
+    'ctx_size',
+    'forced_context_size',
+    'n_ctx',
+    'context_size',
+    'ctx_length',
+    'n_ctx_train',
+];
+
 const isSmartRouter = computed(() => {
     const b = currentActiveBinding.value;
     return b?.name === 'smart_router' || b?.alias === 'smart_router';
@@ -411,7 +427,18 @@ const filteredModels = computed(() => {
 });
 
 const filteredModelParameters = computed(() => {
-    return modelParameters.value.filter(param => param.name !== 'model_name' && param.name !== 'model');
+    return modelParameters.value.filter(
+        param =>
+            param.name !== 'model_name' &&
+            param.name !== 'model' &&
+            // Only per-model launch knobs (profile tier) belong in the per-model
+            // configuration form. Selection-tier fields (group === 'model') must
+            // never leak here.
+            param.group !== 'model' &&
+            // Context-size aliases are driven exclusively by the standard
+            // "Forced Context Window" input — never render a duplicate.
+            !CTX_FIELD_ALIASES.includes(param.name)
+    );
 });
 
 function selectModelByName(modelName) {
@@ -551,6 +578,23 @@ function selectModel(model) {
     }
 
     const rawAlias = (model.alias && typeof model.alias === 'object') ? model.alias : {};
+
+    // Fuse the standard context-size fields with any alias key a binding may
+    // have written instead (n_ctx / context_size / n_ctx_train / …). Without
+    // this, a profile saved via a dynamic schema field shows an empty context
+    // window in the standard control even though the engine uses it.
+    const rawCtxFromAliases = CTX_FIELD_ALIASES.reduce((acc, key) => {
+        if (acc !== null) return acc;
+        const v = rawAlias[key];
+        if (v === undefined || v === null || v === '') return acc;
+        const n = Number(v);
+        return Number.isFinite(n) ? n : acc;
+    }, null);
+    const resolvedCtxSize = rawAlias.forced_context_size
+        ?? rawAlias.ctx_size
+        ?? rawCtxFromAliases
+        ?? null;
+
     const newForm = { 
         ...getInitialFormState(), 
         ...rawAlias,
@@ -558,8 +602,8 @@ function selectModel(model) {
         model_name: rawAlias.model_name || model.original_model_name,
         has_vision: rawAlias.vision_enabled ?? rawAlias.has_vision ?? false,
         vision_enabled: rawAlias.vision_enabled ?? rawAlias.has_vision ?? false,
-        ctx_size: rawAlias.forced_context_size ?? rawAlias.ctx_size ?? null,
-        forced_context_size: rawAlias.forced_context_size ?? rawAlias.ctx_size ?? null,
+        ctx_size: resolvedCtxSize,
+        forced_context_size: resolvedCtxSize,
         routing_strategy: rawAlias.routing_strategy || 'balanced',
         selected_model_profiles: Array.isArray(rawAlias.selected_model_profiles) ? [...rawAlias.selected_model_profiles] : [],
         routing_config: {
@@ -656,9 +700,38 @@ async function saveAlias() {
     try {
         const payload = { ...form.value };
         payload.vision_enabled = Boolean(payload.has_vision);
-        const ctxVal = (payload.ctx_size !== '' && payload.ctx_size !== null && !isNaN(Number(payload.ctx_size))) ? Number(payload.ctx_size) : null;
+
+        // Resolve the effective context window from every possible source:
+        //   1. the standard ctx_size input (primary),
+        //   2. the forced_context_size input (kept in sync by the UI),
+        //   3. any alias key a binding may write to (n_ctx / context_size / …).
+        // Then write back ALL of them so the backend, the universal profile
+        // resolver and the model loader (set_forced_ctx_size) all see the same
+        // fused value instead of a mix of null/aliased keys.
+        const pickCtx = (v) => {
+            if (v === undefined || v === null || v === '') return null;
+            const n = Number(v);
+            return Number.isFinite(n) && n > 0 ? n : null;
+        };
+        let ctxVal = pickCtx(payload.ctx_size);
+        if (ctxVal === null) ctxVal = pickCtx(payload.forced_context_size);
+        if (ctxVal === null) {
+            for (const key of CTX_FIELD_ALIASES) {
+                ctxVal = pickCtx(payload[key]);
+                if (ctxVal !== null) break;
+            }
+        }
         payload.ctx_size = ctxVal;
         payload.forced_context_size = ctxVal;
+        // Mirror onto every alias key that is already present on the form so a
+        // binding that reads its native parameter name (n_ctx, n_ctx_train, …)
+        // gets the same authoritative value.
+        for (const key of CTX_FIELD_ALIASES) {
+            if (key === 'ctx_size' || key === 'forced_context_size') continue;
+            if (Object.prototype.hasOwnProperty.call(payload, key)) {
+                payload[key] = ctxVal;
+            }
+        }
 
         const targetModel = form.value.model_name || selectedModel.value.original_model_name;
         payload.model_name = targetModel;
