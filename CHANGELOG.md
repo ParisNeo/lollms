@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-11-29 23:27]
+
+- fix(webui): update artefact import wizard and dashboard components
+
 ## [2026-11-29 17:46]
 
 - fix(frontend): correct BindingCard.vue file path

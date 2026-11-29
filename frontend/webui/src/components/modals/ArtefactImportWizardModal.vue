@@ -1,3 +1,4 @@
+
 <script setup>
 import { ref, computed } from 'vue';
 import { useNotebookStore } from '../../stores/notebooks';
@@ -25,6 +26,50 @@ const notebookId = computed(() => modalData.value?.notebookId);
 const activeTab = ref('files');
 const isProcessing = ref(false);
 const isSearchingArxiv = ref(false);
+
+// ── Import progress (whole-import bar) ───────────────────────────────────
+// The import walks start → read → parse → transcribe → add → commit → done
+// stages. We surface them here as a live bar/label so a slow PDF/DOCX/audio/
+// bundle import never looks frozen. `null` means idle (nothing shown).
+const progress = ref(null); // { stage, fraction, info } | null
+
+// Human-readable label for each stage the backend/stores can report.
+const STAGE_LABELS = {
+    start: 'Starting import…',
+    read: 'Reading source…',
+    parse: 'Parsing content…',
+    transcribe: 'Transcribing audio…',
+    add: 'Registering artefact…',
+    commit: 'Saving versions…',
+    done: 'Import complete',
+    error: 'Import failed',
+};
+
+function onImportProgress(evt) {
+    if (!evt || typeof evt !== 'object') return;
+    const fraction = Number.isFinite(Number(evt.fraction))
+        ? Math.max(0, Math.min(1, Number(evt.fraction)))
+        : 0;
+    progress.value = {
+        stage: evt.stage || 'working',
+        fraction,
+        info: evt.info || STAGE_LABELS[evt.stage] || '',
+    };
+}
+
+const progressPercent = computed(() => {
+    const f = progress.value?.fraction;
+    if (!Number.isFinite(f)) return 0;
+    return Math.round(Math.max(0, Math.min(1, f)) * 100);
+});
+
+const progressLabel = computed(() => {
+    if (!progress.value) return '';
+    const stageText = STAGE_LABELS[progress.value.stage] || progress.value.stage;
+    const info = progress.value.info;
+    // Avoid duplicating the stage label when info already says the same thing.
+    return info && info !== stageText ? `${stageText} · ${info}` : (info || stageText);
+});
 
 // Arxiv search state
 const arxivQuery = ref('');
@@ -123,36 +168,94 @@ const hasContent = computed(() => {
 async function handleImport() {
     if (!notebookId.value) return;
     isProcessing.value = true;
+    // Prime the progress bar before any network I/O so the wizard instantly
+    // acknowledges the click (the first stage will overwrite this).
+    progress.value = { stage: 'start', fraction: 0.0, info: STAGE_LABELS.start };
+
+    // The total item count drives a smooth global fraction. Each unit of work
+    // (one file, one URL, one manual entry, one arxiv selection) maps to one
+    // slice of [0.0, 0.95]; the final 5% is reserved for the "done" beat so
+    // the bar reaches the right edge only when everything has finished.
+    const totalUnits =
+        form.value.urls.length +
+        form.value.wikipedia_urls.length +
+        form.value.youtube_configs.length +
+        form.value.files.length +
+        ((form.value.manual_title.trim() && form.value.manual_content.trim()) ? 1 : 0) +
+        arxivSelected.value.length;
+
+    let doneUnits = 0;
+    const advance = (extra = {}) => {
+        doneUnits += 1;
+        const frac = totalUnits > 0
+            ? Math.min(0.95, (doneUnits / totalUnits) * 0.95)
+            : 0.5;
+        progress.value = {
+            stage: extra.stage || 'add',
+            fraction: frac,
+            info: extra.info || `Processed ${doneUnits} of ${totalUnits} item(s)…`,
+        };
+    };
+
     try {
         // 1. Process List-based imports (URLs, Wiki, YouTube)
         if (form.value.urls.length || form.value.wikipedia_urls.length || form.value.youtube_configs.length) {
+            progress.value = { stage: 'read', fraction: progress.value.fraction, info: 'Fetching web sources…' };
             await notebookStore.importSources({
                 urls: form.value.urls,
                 wikipedia_urls: form.value.wikipedia_urls,
                 youtube_configs: form.value.youtube_configs
             });
+            // The store batches URLs/wiki/youtube in a single call; advance the
+            // bar by however many units that batch covered.
+            const batchUnits =
+                form.value.urls.length +
+                form.value.wikipedia_urls.length +
+                form.value.youtube_configs.length;
+            for (let i = 0; i < batchUnits; i++) advance({ info: 'Web sources queued…' });
         }
 
         // 2. Process Files
-        for (const file of form.value.files) {
+        for (let i = 0; i < form.value.files.length; i++) {
+            const file = form.value.files[i];
+            progress.value = {
+                stage: 'read',
+                fraction: progress.value.fraction,
+                info: `Reading ${file.name} (${i + 1}/${form.value.files.length})…`,
+            };
             await notebookStore.uploadSource(file, true);
+            advance({ info: `${file.name} queued…` });
         }
 
         // 3. Process Manual Text
         if (form.value.manual_title && form.value.manual_content) {
+            progress.value = { stage: 'add', fraction: progress.value.fraction, info: 'Saving manual notes…' };
             await notebookStore.createManualArtefact(form.value.manual_title, form.value.manual_content);
+            advance({ info: 'Manual entry saved…' });
         }
 
         // 4. Process Arxiv selections
         if (arxivSelected.value.length > 0) {
+            progress.value = { stage: 'parse', fraction: progress.value.fraction, info: 'Importing arXiv papers…' };
             await notebookStore.importSources({
                 arxiv_selected: arxivSelected.value
             });
+            for (let i = 0; i < arxivSelected.value.length; i++) advance({ info: 'arXiv papers queued…' });
         }
 
+        // Finish: reach the right edge only after everything succeeded.
+        progress.value = { stage: 'done', fraction: 1.0, info: STAGE_LABELS.done };
         uiStore.addNotification("Knowledge import tasks started.", "success");
-        uiStore.closeModal('artefactImportWizard');
+        // Small delay so the "done" state is visible before the modal closes.
+        setTimeout(() => {
+            uiStore.closeModal('artefactImportWizard');
+        }, 250);
     } catch (e) {
+        progress.value = {
+            stage: 'error',
+            fraction: progress.value?.fraction || 0,
+            info: e?.response?.data?.detail || e?.message || 'Import failed.',
+        };
         uiStore.addNotification("Import failed.", "error");
     } finally {
         isProcessing.value = false;
@@ -313,12 +416,39 @@ const tabs = [
                 </div>
 
                 <!-- Footer -->
-                <div class="p-6 border-t dark:border-gray-700 flex justify-end items-center gap-3 bg-gray-50 dark:bg-gray-800/30">
-                    <button @click="uiStore.closeModal('artefactImportWizard')" class="btn btn-secondary px-6">Cancel</button>
-                    <button @click="handleImport" :disabled="!hasContent || isProcessing" class="btn btn-primary px-10 relative shadow-lg shadow-blue-500/20 font-black uppercase text-xs tracking-widest">
-                        <IconAnimateSpin v-if="isProcessing" class="w-4 h-4 mr-2 animate-spin" />
-                        Start Ingestion
-                    </button>
+                <div class="p-6 border-t dark:border-gray-700 bg-gray-50 dark:bg-gray-800/30 flex flex-col gap-3">
+                    <!-- Live import progress: only shown while the ingestion is in flight.
+                         Renders the whole-import stage (start -> read -> parse -> transcribe
+                         -> add -> commit -> done) with a monotonic fill so long PDF/DOCX/
+                         audio/bundle imports never feel frozen. -->
+                    <div v-if="isProcessing" class="w-full">
+                        <div class="flex items-center justify-between mb-1.5 gap-3">
+                            <span class="text-[10px] font-bold uppercase tracking-widest text-blue-600 dark:text-blue-400 flex items-center gap-1.5 min-w-0">
+                                <IconAnimateSpin class="w-3.5 h-3.5 animate-spin shrink-0" />
+                                <span class="truncate">{{ progressLabel }}</span>
+                            </span>
+                            <span class="text-[10px] font-mono font-black text-gray-500 dark:text-gray-400 shrink-0">
+                                {{ progressPercent }}%
+                            </span>
+                        </div>
+                        <div class="w-full h-1.5 rounded-full bg-gray-200 dark:bg-gray-700 overflow-hidden">
+                            <div
+                                class="h-full rounded-full transition-all duration-200 ease-out"
+                                :class="progress?.stage === 'error'
+                                    ? 'bg-rose-500'
+                                    : (progress?.stage === 'done' ? 'bg-emerald-500' : 'bg-blue-500')"
+                                :style="{ width: progressPercent + '%' }"
+                            ></div>
+                        </div>
+                    </div>
+
+                    <div class="flex justify-end items-center gap-3">
+                        <button @click="uiStore.closeModal('artefactImportWizard')" class="btn btn-secondary px-6" :disabled="isProcessing">Cancel</button>
+                        <button @click="handleImport" :disabled="!hasContent || isProcessing" class="btn btn-primary px-10 relative shadow-lg shadow-blue-500/20 font-black uppercase text-xs tracking-widest">
+                            <IconAnimateSpin v-if="isProcessing" class="w-4 h-4 mr-2 animate-spin" />
+                            {{ isProcessing ? 'Ingesting…' : 'Start Ingestion' }}
+                        </button>
+                    </div>
                 </div>
             </div>
         </template>
@@ -333,12 +463,10 @@ const tabs = [
 
 /* Toggle Checkbox Styling */
 .toggle-checkbox:checked {
-  @apply: right-0 border-blue-600;
   right: 0;
   border-color: #2563EB;
 }
 .toggle-checkbox:checked + .toggle-label {
-  @apply: bg-blue-600;
   background-color: #2563EB;
 }
 </style>

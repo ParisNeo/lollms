@@ -206,16 +206,16 @@
           </header>
 
           <div class="log-filter-bar">
-            <select class="log-filter-select" :value="processLogLevel" @change="onProcessLogLevel($event.target.value)">
-              <option :value="null">All levels</option>
+            <select class="log-filter-select" :value="levelToSelect(processLogLevel)" @change="onProcessLogLevel($event.target.value)">
+              <option :value="ALL_SENTINEL">All levels</option>
               <option value="DEBUG">Debug</option>
               <option value="INFO">Info</option>
               <option value="WARNING">Warning</option>
               <option value="ERROR">Error</option>
               <option value="CRITICAL">Critical</option>
             </select>
-            <select class="log-filter-select" :value="processLogSource" @change="onProcessLogSource($event.target.value)">
-              <option :value="null">All sources</option>
+            <select class="log-filter-select" :value="sourceToSelect(processLogSource)" @change="onProcessLogSource($event.target.value)">
+              <option :value="ALL_SENTINEL">All sources</option>
               <option value="stdout">stdout</option>
               <option value="stderr">stderr</option>
               <option value="app">app</option>
@@ -223,14 +223,18 @@
             <span class="log-count-badge">{{ processLogsMeta.count }} shown · {{ processLogsMeta.total_in_buffer }} in buffer</span>
           </div>
 
-          <div v-if="isLoadingProcessLogs && processLogs.length === 0" class="table-state">Loading logs…</div>
-          <div v-else-if="processLogs.length === 0" class="table-state">No log entries in this window.</div>
-          <div v-else class="log-stream" ref="logStreamRef">
-            <div v-for="(log, i) in processLogs" :key="log.timestamp + i" class="log-row">
-              <span class="log-time">{{ formatTime(log.timestamp) }}</span>
-              <span class="log-level" :class="logLevelClass(log.level)">{{ log.level }}</span>
-              <span class="log-source" :class="'src-' + log.source">{{ log.source }}</span>
-              <span class="log-msg">{{ log.message }}</span>
+          <!-- Single, STABLE render tree: never tear down the stream on a poll.
+               The empty/loading states overlay the stream instead of replacing
+               it, so a background refresh can't make the panel blink or vanish. -->
+          <div class="log-stream" ref="logStreamRef">
+            <div v-for="entry in keyedProcessLogs" :key="entry.key" class="log-row">
+              <span class="log-time">{{ formatTime(entry.log.timestamp) }}</span>
+              <span class="log-level" :class="logLevelClass(entry.log.level)">{{ entry.log.level }}</span>
+              <span class="log-source" :class="'src-' + entry.log.source">{{ entry.log.source }}</span>
+              <span class="log-msg">{{ entry.log.message }}</span>
+            </div>
+            <div v-if="keyedProcessLogs.length === 0" class="table-state">
+              {{ isLoadingProcessLogs ? 'Loading logs…' : 'No log entries match the current filters.' }}
             </div>
           </div>
         </section>
@@ -305,30 +309,31 @@
           </div>
         </header>
         <div class="log-filter-bar">
-          <select class="log-filter-select" :value="processLogLevel" @change="onProcessLogLevel($event.target.value)">
-            <option :value="null">All levels</option>
+          <select class="log-filter-select" :value="levelToSelect(processLogLevel)" @change="onProcessLogLevel($event.target.value)">
+            <option :value="ALL_SENTINEL">All levels</option>
             <option value="DEBUG">Debug</option>
             <option value="INFO">Info</option>
             <option value="WARNING">Warning</option>
             <option value="ERROR">Error</option>
             <option value="CRITICAL">Critical</option>
           </select>
-          <select class="log-filter-select" :value="processLogSource" @change="onProcessLogSource($event.target.value)">
-            <option :value="null">All sources</option>
+          <select class="log-filter-select" :value="sourceToSelect(processLogSource)" @change="onProcessLogSource($event.target.value)">
+            <option :value="ALL_SENTINEL">All sources</option>
             <option value="stdout">stdout</option>
             <option value="stderr">stderr</option>
             <option value="app">app</option>
           </select>
           <span class="log-count-badge">{{ processLogsMeta.count }} shown · {{ processLogsMeta.total_in_buffer }} in buffer</span>
         </div>
-        <div v-if="isLoadingProcessLogs && processLogs.length === 0" class="table-state">Loading logs…</div>
-        <div v-else-if="processLogs.length === 0" class="table-state">No log entries in this window.</div>
-        <div v-else class="log-stream log-stream-tall" ref="logStreamRef">
-          <div v-for="(log, i) in processLogs" :key="log.timestamp + i" class="log-row">
-            <span class="log-time">{{ formatTime(log.timestamp) }}</span>
-            <span class="log-level" :class="logLevelClass(log.level)">{{ log.level }}</span>
-            <span class="log-source" :class="'src-' + log.source">{{ log.source }}</span>
-            <span class="log-msg">{{ log.message }}</span>
+        <div class="log-stream log-stream-tall" ref="logStreamRef">
+          <div v-for="entry in keyedProcessLogs" :key="entry.key" class="log-row">
+            <span class="log-time">{{ formatTime(entry.log.timestamp) }}</span>
+            <span class="log-level" :class="logLevelClass(entry.log.level)">{{ entry.log.level }}</span>
+            <span class="log-source" :class="'src-' + entry.log.source">{{ entry.log.source }}</span>
+            <span class="log-msg">{{ entry.log.message }}</span>
+          </div>
+          <div v-if="keyedProcessLogs.length === 0" class="table-state">
+            {{ isLoadingProcessLogs ? 'Loading logs…' : 'No log entries match the current filters.' }}
           </div>
         </div>
       </section>
@@ -610,48 +615,151 @@ const logStreamRef = ref(null);
 let logPollTimer = null;
 let processLogRequestSeq = 0;
 
+// Normalise a raw dropdown value into the real filter value. HTML <select>
+// values are ALWAYS strings, so an option bound with :value="null" arrives as
+// the literal string "null" (and "" when empty). We must translate both back
+// to a real null, otherwise we send level=null / source=null which the backend
+// rejects → empty payload → the panel content vanishes on every selection.
+function _nullifySelectValue(raw) {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw);
+  if (s === '' || s === 'null' || s === 'undefined') return null;
+  return s;
+}
+
+// The real bug: an <option :value="null"> can never round-trip through an HTML
+// <select> (options only carry string values). Vue binds the select's value to
+// a string, so a null state renders as a BLANK select and can never re-match
+// its "All" option. We therefore drive the selects with string sentinels
+// ('__all__' = "no filter"), keeping the real filter state as null internally.
+const ALL_SENTINEL = '__all__';
+
+function levelToSelect(level) {
+  return level == null ? ALL_SENTINEL : String(level);
+}
+function selectToLevel(val) {
+  return (val === ALL_SENTINEL || val == null || val === '') ? null : String(val);
+}
+function sourceToSelect(source) {
+  return source == null ? ALL_SENTINEL : String(source);
+}
+function selectToSource(val) {
+  return (val === ALL_SENTINEL || val == null || val === '') ? null : String(val);
+}
+
+// Structural equality check so a poll that returns identical data does NOT
+// reassign the ref (a new array reference re-renders the whole list → flicker).
+function _logsEqual(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.timestamp !== y.timestamp ||
+      x.level !== y.level ||
+      x.source !== y.source ||
+      x.message !== y.message
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Position-independent, collision-safe keys for the log list. A log line's
+// identity is its own content (timestamp+source+level+message). Positions shift
+// when the window filter trims old lines from the front, so a key MUST NOT embed
+// the array index (that re-keys every surviving row and makes the whole panel
+// flicker). Genuinely identical duplicate lines are disambiguated with a
+// per-signature occurrence counter — stable because duplicates are always
+// emitted in the same order.
+function _buildLogKeyer() {
+  const seen = new Map();
+  return (log) => {
+    const sig = `${log.timestamp || ''}\u0000${log.source || ''}\u0000${log.level || ''}\u0000${log.message || ''}`;
+    const n = seen.get(sig) || 0;
+    seen.set(sig, n + 1);
+    return `${sig}\u0000#${n}`;
+  };
+}
+
+// Render list: [{ key, log }] with stable keys. Recomputes only when the
+// underlying processLogs array reference changes (guarded by _logsEqual so a
+// no-op poll never triggers it).
+const keyedProcessLogs = computed(() => {
+  const keyer = _buildLogKeyer();
+  return processLogs.value.map((log) => ({ key: keyer(log), log }));
+});
+
 async function fetchProcessLogs(overrides = {}) {
-  // Merge any per-call overrides (window/level/source) into the active state
-  // so the select boxes reflect the query that produced the current rows.
-  if (Object.prototype.hasOwnProperty.call(overrides, 'hours')) processLogWindow.value = Number(overrides.hours);
-  if (Object.prototype.hasOwnProperty.call(overrides, 'level')) processLogLevel.value = overrides.level || null;
-  if (Object.prototype.hasOwnProperty.call(overrides, 'source')) processLogSource.value = overrides.source || null;
+  // Merge per-call overrides into the active state so the select boxes reflect
+  // the query that produced the current rows. Everything is coerced through
+  // _nullifySelectValue so "null"/"" never leak to the backend.
+  if (Object.prototype.hasOwnProperty.call(overrides, 'hours')) {
+    processLogWindow.value = Number(overrides.hours) || 0;
+  }
+  if (Object.prototype.hasOwnProperty.call(overrides, 'level')) {
+    processLogLevel.value = _nullifySelectValue(overrides.level);
+  }
+  if (Object.prototype.hasOwnProperty.call(overrides, 'source')) {
+    processLogSource.value = _nullifySelectValue(overrides.source);
+  }
 
   const params = { hours: processLogWindow.value, limit: 500 };
   if (processLogLevel.value) params.level = processLogLevel.value;
   if (processLogSource.value) params.source = processLogSource.value;
 
   const seq = ++processLogRequestSeq;
-  isLoadingProcessLogs.value = true;
+  // Only show the loading state when there is genuinely nothing to display
+  // yet. A background poll MUST NEVER flip this flag once data exists — doing
+  // so re-evaluates the empty-state branch on every tick and causes the panel
+  // to blink. We track whether this is the very first load separately.
+  const hadData = processLogs.value.length > 0;
+  if (!hadData) isLoadingProcessLogs.value = true;
   try {
     const { data } = await apiClient.get('/api/admin/system/process-logs', { params });
     // Drop stale responses: a slow earlier request must not overwrite a newer one.
     if (seq !== processLogRequestSeq) return;
-    processLogs.value = Array.isArray(data?.entries) ? data.entries : [];
-    processLogsMeta.value = {
-      count: data?.count ?? processLogs.value.length,
-      total_in_buffer: data?.total_in_buffer ?? processLogs.value.length,
+    const incoming = Array.isArray(data?.entries) ? data.entries : [];
+    const nextMeta = {
+      count: data?.count ?? incoming.length,
+      total_in_buffer: data?.total_in_buffer ?? incoming.length,
     };
+    // Preserve the existing array reference when nothing changed, so Vue does
+    // not re-render the list on every poll tick (fixes the flicker).
+    if (!_logsEqual(processLogs.value, incoming)) {
+      processLogs.value = incoming;
+    }
+    if (
+      processLogsMeta.value.count !== nextMeta.count ||
+      processLogsMeta.value.total_in_buffer !== nextMeta.total_in_buffer
+    ) {
+      processLogsMeta.value = nextMeta;
+    }
   } catch (e) {
     if (seq !== processLogRequestSeq) return;
-    processLogs.value = [];
-    processLogsMeta.value = { count: 0, total_in_buffer: 0 };
+    // IMPORTANT: on a transient poll failure we must NOT wipe already-shown
+    // logs (that made the content disappear when a filter selection hiccupped).
+    // Only clear when there was genuinely nothing displayed to begin with.
+    if (!hadData) {
+      processLogs.value = [];
+      processLogsMeta.value = { count: 0, total_in_buffer: 0 };
+    }
   } finally {
     if (seq === processLogRequestSeq) isLoadingProcessLogs.value = false;
   }
 }
 
-function loadProcessLogs() {
-  return fetchProcessLogs();
-}
 function onProcessLogWindow(val) {
   fetchProcessLogs({ hours: Number(val) });
 }
 function onProcessLogLevel(val) {
-  fetchProcessLogs({ level: val || null });
+  // val is the raw <select> string (ALL_SENTINEL or "DEBUG", …).
+  fetchProcessLogs({ level: selectToLevel(val) });
 }
 function onProcessLogSource(val) {
-  fetchProcessLogs({ source: val || null });
+  fetchProcessLogs({ source: selectToSource(val) });
 }
 function clearProcessLogs() {
   adminStore.clearProcessLogs()
@@ -667,10 +775,13 @@ function startLogPolling() {
   stopLogPolling();
   logPollTimer = setInterval(() => {
     // Only poll the process logs while the overview/operations tab is visible.
+    // fetchProcessLogs() now no-ops the ref reassignment when data is unchanged
+    // (see _logsEqual), so a steady-state poll produces zero re-renders → no
+    // more flicker. A slightly longer interval also keeps the console calm.
     if (activeTab.value === 'overview' || activeTab.value === 'operations') {
       fetchProcessLogs();
     }
-  }, 5000);
+  }, 8000);
 }
 function stopLogPolling() {
   if (logPollTimer) {

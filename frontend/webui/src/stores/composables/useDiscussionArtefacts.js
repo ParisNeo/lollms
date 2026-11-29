@@ -1,3 +1,4 @@
+
 // frontend/webui/src/stores/composables/useDiscussionArtefacts.js
 import apiClient from '../../services/api';
 
@@ -17,6 +18,42 @@ export function useDiscussionArtefacts(composableState, stores, getActions) {
 
 
     const { uiStore, tasksStore } = stores;
+
+    // ── Import progress helpers ──────────────────────────────────────────────
+    // Imports (read bytes, parse PDF/DOCX, speech-to-text, unpack bundles) can
+    // run long. Callers pass an `onProgress` callback and we normalise whatever
+    // the backend/axios gives us into a single `{stage, fraction, info}` shape
+    // so the UI can render one consistent live bar regardless of transport.
+    function _normalizeProgressEvent(raw, fallbackStage = 'working') {
+        if (Array.isArray(raw)) {
+            const [fraction, info] = raw;
+            return { stage: fallbackStage, fraction: Number(fraction) || 0, info: String(info || '') };
+        }
+        if (raw && typeof raw === 'object') {
+            const value = Number(raw.fraction);
+            return {
+                stage: raw.stage || fallbackStage,
+                fraction: Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0,
+                info: raw.info || '',
+            };
+        }
+        if (typeof raw === 'number') {
+            return { stage: fallbackStage, fraction: Math.max(0, Math.min(1, raw)), info: '' };
+        }
+        return { stage: fallbackStage, fraction: 0, info: '' };
+    }
+
+    function _makeProgressRelay(onProgress, fallbackStage = 'working') {
+        if (typeof onProgress !== 'function') return null;
+        return (raw) => {
+            try {
+                onProgress(_normalizeProgressEvent(raw, fallbackStage));
+            } catch (e) {
+                // Progress reporting must never abort an import.
+                console.warn('[progress] callback threw:', e);
+            }
+        };
+    }
 
     function _handleArtefactAndDataZoneUpdate(response) {
         // Sync the versioned artefacts list
@@ -155,7 +192,7 @@ export function useDiscussionArtefacts(composableState, stores, getActions) {
         }
     }
 
-    async function addArtefact({ discussionId, file, extractImages = true, pdfMode = 'text_and_embedded_images', auto_load = true }) {
+    async function addArtefact({ discussionId, file, extractImages = true, pdfMode = 'text_and_embedded_images', auto_load = true, onProgress = null }) {
         if (!discussionId) return;
         const formData = new FormData();
         formData.append('file', file);
@@ -163,23 +200,44 @@ export function useDiscussionArtefacts(composableState, stores, getActions) {
         formData.append('pdf_mode', pdfMode);
         formData.append('auto_load', auto_load ? 'true' : 'false');
 
+        // Emit an initial event so the wizard's bar jumps to life before the
+        // (potentially slow) upload completes.
+        const emitProgress = _makeProgressRelay(onProgress, 'read');
+        if (emitProgress) {
+            emitProgress({ stage: 'read', fraction: 0.0, info: `Uploading ${file.name}…` });
+        }
+
         try {
             // CRITICAL: Explicitly set artefact_type to 'file' for uploads
             const response = await apiClient.post(`/api/discussions/${discussionId}/artefacts`, formData, {
                 headers: { 'Content-Type': 'multipart/form-data' },
-                params: { artefact_type: 'file' }
+                params: { artefact_type: 'file' },
+                // Real transfer progress (0..1) while the multipart body uploads.
+                onUploadProgress: emitProgress
+                    ? (e) => {
+                        if (e.total) {
+                            const frac = e.loaded / e.total;
+                            // Map upload progress into the 0..0.2 part of "read".
+                            emitProgress({ stage: 'read', fraction: Math.min(0.2, frac * 0.2), info: `Uploading ${file.name}…` });
+                        }
+                    }
+                    : undefined,
             });
             
             const task = response.data;
             if (task && task.id) {
                 activeAiTasks.value[discussionId] = { taskId: task.id, type: 'import_file' };
                 tasksStore.addTask(task);
+                if (emitProgress) {
+                    emitProgress({ stage: 'parse', fraction: 0.25, info: 'Document queued for parsing…' });
+                }
             }
             
             return task;
         } catch (error) {
             console.error("Failed to add artefact:", error);
             uiStore.addNotification(`Failed to upload ${file.name}`, 'error');
+            if (emitProgress) emitProgress({ stage: 'error', fraction: 0.0, info: error?.message || 'Upload failed' });
             throw error;
         }
     }
@@ -351,59 +409,106 @@ export function useDiscussionArtefacts(composableState, stores, getActions) {
         uiStore.addNotification(`Importing from URL started (Depth: ${depth}).`, 'info');
     }
 
-    async function importWikipediaArtefact(discussionId, query) {
-        if (!discussionId) return;
+    // ── Progress-aware synchronous import helper ─────────────────────────────
+    // Wikipedia / GitHub / StackOverflow / YouTube imports run in one HTTP
+    // round-trip and then resolve. We surface synthetic stage events at the
+    // network boundaries (start -> read -> add -> done) plus real byte-transfer
+    // progress when the server streams it, so the wizard's bar never looks
+    // frozen during long scrapes/parses.
+    async function _runSyncImport({ url, body, config = {}, onProgress = null, successMessage = '', errorPrefix = 'Import failed', labels = {} }) {
+        const relay = _makeProgressRelay(onProgress, 'start');
+        const stageAt = (fraction, stage, info) => {
+            if (relay) relay({ stage, fraction, info });
+        };
+
+        stageAt(0.0, 'start', labels.start || 'Starting import…');
         try {
-            const response = await apiClient.post(`/api/discussions/${discussionId}/artefacts/wikipedia`, { query });
-            _handleArtefactAndDataZoneUpdate(response);
-            uiStore.addNotification('Wikipedia article imported and loaded.', 'success');
+            const mergedConfig = { ...config };
+            mergedConfig.responseType = mergedConfig.responseType || 'json';
+            if (relay) {
+                mergedConfig.onDownloadProgress = (e) => {
+                    if (e.total) {
+                        const frac = e.loaded / e.total;
+                        // Reserve 0..0.4 for transfer; add/parse happen after.
+                        if (frac < 1) {
+                            stageAt(Math.min(0.4, frac * 0.4), 'read', labels.read || 'Fetching content…');
+                        }
+                    }
+                };
+            }
+
+            const response = await apiClient.post(url, body, mergedConfig);
+
+            // If the server already streamed progress events, replay them.
+            const streamedEvents = response?.data?.progress_events;
+            if (relay && Array.isArray(streamedEvents)) {
+                for (const evt of streamedEvents) relay(evt);
+            }
+
+            stageAt(0.9, 'add', labels.add || 'Registering artefact…');
+            if (response?.data?.artefacts !== undefined || response?.data?.artefact_id || response?.data?.skipped) {
+                _handleArtefactAndDataZoneUpdate(response);
+            }
+            stageAt(1.0, 'done', labels.done || 'Import complete.');
+            if (successMessage) uiStore.addNotification(successMessage, 'success');
+            return response;
         } catch (error) {
-            console.error(error);
-            uiStore.addNotification(error.response?.data?.detail || 'Failed to import Wikipedia article.', 'error');
+            console.error(`${errorPrefix}:`, error);
+            const detail = error?.response?.data?.detail || `${errorPrefix}.`;
+            uiStore.addNotification(detail, 'error');
+            stageAt(0.0, 'error', detail);
             throw error;
         }
     }
 
-    async function importGithubArtefact(discussionId, url) {
+    async function importWikipediaArtefact(discussionId, query, onProgress = null) {
         if (!discussionId) return;
-        try {
-            const response = await apiClient.post(`/api/discussions/${discussionId}/artefacts/github`, { url, auto_load: true });
-            _handleArtefactAndDataZoneUpdate(response);
-            uiStore.addNotification('GitHub content imported and loaded.', 'success');
-        } catch (error) {
-            console.error(error);
-            uiStore.addNotification(error.response?.data?.detail || 'Failed to import GitHub content.', 'error');
-            throw error;
-        }
+        return _runSyncImport({
+            url: `/api/discussions/${discussionId}/artefacts/wikipedia`,
+            body: { query },
+            onProgress,
+            successMessage: 'Wikipedia article imported and loaded.',
+            errorPrefix: 'Failed to import Wikipedia article',
+            labels: { read: 'Fetching Wikipedia article…', add: 'Adding to workspace…' },
+        });
     }
 
-    async function importStackOverflowArtefact(discussionId, url) {
+    async function importGithubArtefact(discussionId, url, onProgress = null) {
         if (!discussionId) return;
-        try {
-            const response = await apiClient.post(`/api/discussions/${discussionId}/artefacts/stackoverflow`, { url, auto_load: true });
-            _handleArtefactAndDataZoneUpdate(response);
-            uiStore.addNotification('StackOverflow content imported and loaded.', 'success');
-        } catch (error) {
-            console.error(error);
-            uiStore.addNotification(error.response?.data?.detail || 'Failed to import StackOverflow content.', 'error');
-            throw error;
-        }
+        return _runSyncImport({
+            url: `/api/discussions/${discussionId}/artefacts/github`,
+            body: { url, auto_load: true },
+            onProgress,
+            successMessage: 'GitHub content imported and loaded.',
+            errorPrefix: 'Failed to import GitHub content',
+            labels: { read: 'Cloning GitHub content…', add: 'Adding to workspace…' },
+        });
     }
 
-    async function importYoutubeTranscript(discussionId, videoUrl, language) {
+    async function importStackOverflowArtefact(discussionId, url, onProgress = null) {
+        if (!discussionId) return;
+        return _runSyncImport({
+            url: `/api/discussions/${discussionId}/artefacts/stackoverflow`,
+            body: { url, auto_load: true },
+            onProgress,
+            successMessage: 'StackOverflow content imported and loaded.',
+            errorPrefix: 'Failed to import StackOverflow content',
+            labels: { read: 'Scraping StackOverflow answer…', add: 'Adding to workspace…' },
+        });
+    }
+
+    async function importYoutubeTranscript(discussionId, videoUrl, language, onProgress = null) {
         if (!discussionId) return;
         const payload = { video_url: videoUrl };
         if (language) payload.language = language;
-
-        try {
-            const response = await apiClient.post(`/api/discussions/${discussionId}/artefacts/youtube`, payload);
-            _handleArtefactAndDataZoneUpdate(response);
-            uiStore.addNotification('YouTube transcript imported and loaded.', 'success');
-        } catch (error) {
-            console.error(error);
-            uiStore.addNotification(error.response?.data?.detail || 'Failed to import YouTube transcript.', 'error');
-            throw error;
-        }
+        return _runSyncImport({
+            url: `/api/discussions/${discussionId}/artefacts/youtube`,
+            body: payload,
+            onProgress,
+            successMessage: 'YouTube transcript imported and loaded.',
+            errorPrefix: 'Failed to import YouTube transcript',
+            labels: { read: 'Fetching transcript…', add: 'Storing transcript…' },
+        });
     }
     
     async function loadAllArtefactsToDataZone(discussionId) {
@@ -482,22 +587,38 @@ export function useDiscussionArtefacts(composableState, stores, getActions) {
         }
     }
 
-    async function importStandaloneArchive({ discussionId, file, activate = true }) {
+    async function importStandaloneArchive({ discussionId, file, activate = true, onProgress = null }) {
         const formData = new FormData();
         formData.append('file', file);
         uiStore.addNotification('Ingesting archive history...', 'info');
+
+        // Structured progress so a caller (import wizard) can render a live bar.
+        const relay = _makeProgressRelay(onProgress, 'read');
+        if (relay) relay({ stage: 'read', fraction: 0.0, info: `Uploading ${file.name}…` });
+
         try {
             await apiClient.post(
                 `/api/discussions/${discussionId}/artefacts/import_archive`,
                 formData,
                 {
                     headers: { 'Content-Type': 'multipart/form-data' },
-                    params: { activate }
+                    params: { activate },
+                    onUploadProgress: relay
+                        ? (e) => {
+                            if (e.total) {
+                                const frac = e.loaded / e.total;
+                                relay({ stage: 'read', fraction: Math.min(0.4, frac * 0.4), info: `Uploading ${file.name}…` });
+                            }
+                        }
+                        : undefined,
                 }
             );
+            if (relay) relay({ stage: 'add', fraction: 0.75, info: 'Restoring version history…' });
             await fetchArtefacts(discussionId);
             uiStore.addNotification('Archive imported successfully.', 'success');
+            if (relay) relay({ stage: 'done', fraction: 1.0, info: 'Archive imported.' });
         } catch (e) {
+            if (relay) relay({ stage: 'error', fraction: 0.0, info: e?.response?.data?.detail || 'Archive import failed' });
             uiStore.addNotification('Failed to import archive.', 'error');
         }
     }
@@ -525,22 +646,39 @@ export function useDiscussionArtefacts(composableState, stores, getActions) {
         }
     }
 
-    async function importLinkedBundle({ discussionId, file, activate = true }) {
+    async function importLinkedBundle({ discussionId, file, activate = true, onProgress = null }) {
         const formData = new FormData();
         formData.append('file', file);
         uiStore.addNotification('Ingesting linked bundle...', 'info');
+
+        // Structured progress mirror: read -> add -> done, plus byte-level
+        // upload progress mapped into the first 40% of the read stage.
+        const relay = _makeProgressRelay(onProgress, 'read');
+        if (relay) relay({ stage: 'read', fraction: 0.0, info: `Uploading ${file.name}…` });
+
         try {
             await apiClient.post(
                 `/api/discussions/${discussionId}/artefacts/import_bundle`,
                 formData,
                 {
                     headers: { 'Content-Type': 'multipart/form-data' },
-                    params: { activate }
+                    params: { activate },
+                    onUploadProgress: relay
+                        ? (e) => {
+                            if (e.total) {
+                                const frac = e.loaded / e.total;
+                                relay({ stage: 'read', fraction: Math.min(0.4, frac * 0.4), info: `Uploading ${file.name}…` });
+                            }
+                        }
+                        : undefined,
                 }
             );
+            if (relay) relay({ stage: 'add', fraction: 0.75, info: 'Registering bundled files…' });
             await fetchArtefacts(discussionId);
             uiStore.addNotification('Bundle ingested successfully.', 'success');
+            if (relay) relay({ stage: 'done', fraction: 1.0, info: 'Bundle ingested.' });
         } catch (e) {
+            if (relay) relay({ stage: 'error', fraction: 0.0, info: e?.response?.data?.detail || 'Bundle import failed' });
             uiStore.addNotification('Failed to import bundle.', 'error');
         }
     }
@@ -855,7 +993,6 @@ export function useDiscussionArtefacts(composableState, stores, getActions) {
     }
 
     async function deleteArtefactImage({ discussionId, artefactTitle, imageIndex }) {
-        const uiStore = useUiStore();
         try {
             await apiClient.delete(`/api/discussions/${discussionId}/artefacts/${encodeURIComponent(artefactTitle)}/images/${imageIndex}`);
 
@@ -872,21 +1009,6 @@ export function useDiscussionArtefacts(composableState, stores, getActions) {
         } catch (error) {
             console.error("Failed to delete artefact image:", error);
             uiStore.addNotification('Failed to remove image.', 'error');
-        }
-    }
-
-    async function shareArtefact(discussionId, artefactTitle, targetUsername) {
-        try {
-            await apiClient.post(`/api/discussions/${discussionId}/artefacts/${encodeURIComponent(artefactTitle)}/share`, {
-                target_username: targetUsername
-            });
-            uiStore.addNotification(`Artefact shared with ${targetUsername}`, 'success');
-            if (discussionId && discussionId !== 'saved') {
-                await fetchArtefacts(discussionId);
-            }
-            await fetchAllUserArtefacts();
-        } catch (error) {
-            uiStore.addNotification(error.response?.data?.detail || 'Failed to share artefact', 'error');
         }
     }
 
