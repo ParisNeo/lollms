@@ -252,57 +252,211 @@ async function executeCommand(cmd) {
 function refreshAfterProfilesChange() {
     emit('saved');
 }
+
+// Card summary helpers ----------------------------------------
+// Shape the binding into at-a-glance summary stats so the card communicates
+// far more than "alias + engine" without opening the modal. Values are
+// defensively parsed because model_aliases can arrive as a JSON string.
+const modelAliasMap = computed(() => {
+    let aliases = props.binding?.model_aliases;
+    if (typeof aliases === 'string') {
+        try { aliases = JSON.parse(aliases); } catch { aliases = {}; }
+    }
+    return aliases && typeof aliases === 'object' && !Array.isArray(aliases) ? aliases : {};
+});
+
+const profileCount = computed(() => Object.keys(modelAliasMap.value).length);
+
+const visionProfileCount = computed(() => {
+    let count = 0;
+    for (const entry of Object.values(modelAliasMap.value)) {
+        const cfg = entry && typeof entry === 'object' ? (entry.alias || entry) : {};
+        if (cfg.vision_enabled || cfg.has_vision) count += 1;
+    }
+    return count;
+});
+
+const defaultModelName = computed(() => props.binding?.default_model_name || '');
+
+const isActive = computed(() => props.binding?.is_active !== false);
+
+const hasVisionSupport = computed(() => !!cfg.value?.supportsVision);
+
+const hasAnyParamCount = computed(() => {
+    const desc = selectedTypeDescriptor.value;
+    if (!desc) return 0;
+    const sources = [desc.global_input_parameters, desc.input_parameters, desc.parameters];
+    let n = 0;
+    for (const src of sources) {
+        if (Array.isArray(src)) n += src.filter(p => p && p.name && p.name !== 'model_name' && p.name !== 'model').length;
+    }
+    return n;
+});
+
+// One-click shortcut from the card into a specific modal tab. Opens the modal
+// pre-focused so the admin doesn't have to hunt for the tab.
+function openAndSelectTab(tab) {
+    openDrawer(tab);
+}
 </script>
 
 <template>
     <div
-        class="bg-white dark:bg-gray-800/90 p-5 rounded-2xl shadow-xs border border-gray-200/80 dark:border-gray-700/80 flex flex-col justify-between hover:border-blue-500 transition-all group"
+        class="binding-card group relative flex flex-col rounded-2xl border bg-white shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:shadow-lg dark:bg-gray-800/90"
+        :class="isActive
+            ? 'border-gray-200/80 dark:border-gray-700/80 hover:border-blue-400 dark:hover:border-blue-500/70'
+            : 'border-gray-200/60 dark:border-gray-700/50 opacity-95'"
     >
-        <div>
-            <div class="flex items-start justify-between gap-3 mb-3">
+        <!-- Status ribbon -->
+        <div
+            class="absolute left-0 top-0 h-full w-1 rounded-l-2xl transition-colors"
+            :class="isActive ? 'bg-gradient-to-b from-emerald-400 to-emerald-600' : 'bg-gray-300 dark:bg-gray-600'"
+            aria-hidden="true"
+        ></div>
+
+        <div class="p-5 pl-6 flex flex-col gap-4 grow">
+            <!-- Header: icon + identity + toggle -->
+            <div class="flex items-start justify-between gap-3">
                 <button
                     @click="openDrawer('settings')"
-                    class="flex items-center gap-3 grow min-w-0 text-left"
+                    class="flex items-center gap-3 grow min-w-0 text-left focus:outline-none"
+                    :title="`Open '${binding.alias}' settings`"
                 >
-                    <div class="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
-                         :class="binding.is_active
-                             ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400'
-                             : 'bg-gray-100 dark:bg-gray-700 text-gray-400'">
+                    <div
+                        class="w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ring-1 transition-all"
+                        :class="isActive
+                            ? 'bg-gradient-to-br from-blue-50 to-indigo-50 text-blue-600 ring-blue-200/70 dark:from-blue-900/40 dark:to-indigo-900/30 dark:text-blue-300 dark:ring-blue-800/60'
+                            : 'bg-gray-100 text-gray-400 ring-gray-200 dark:bg-gray-700/60 dark:ring-gray-700'"
+                    >
                         <IconCpuChip class="w-5 h-5" />
                     </div>
                     <div class="min-w-0">
-                        <h4 class="font-bold text-sm text-gray-900 dark:text-white truncate">{{ binding.alias }}</h4>
-                        <p class="text-[10px] text-gray-500 font-mono capitalize truncate">{{ binding.name }}</p>
+                        <div class="flex items-center gap-2 min-w-0">
+                            <h4 class="font-black text-sm text-gray-900 dark:text-white truncate">
+                                {{ binding.alias }}
+                            </h4>
+                            <span
+                                class="shrink-0 inline-flex items-center gap-1 text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-full"
+                                :class="isActive
+                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                                    : 'bg-gray-100 text-gray-500 dark:bg-gray-700 dark:text-gray-400'"
+                            >
+                                <span
+                                    class="w-1.5 h-1.5 rounded-full"
+                                    :class="isActive ? 'bg-emerald-500 animate-pulse' : 'bg-gray-400'"
+                                ></span>
+                                {{ isActive ? 'Active' : 'Off' }}
+                            </span>
+                        </div>
+                        <p class="text-[10px] text-gray-500 dark:text-gray-400 font-mono capitalize truncate mt-0.5">
+                            {{ binding.name }}
+                        </p>
                     </div>
                 </button>
+
                 <button
                     @click.stop="toggleActive"
                     :disabled="isTogglingActive"
                     type="button"
-                    :class="[binding.is_active ? 'bg-blue-600' : 'bg-gray-300 dark:bg-gray-600', 'relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors disabled:opacity-50']"
-                    :title="binding.is_active ? 'Deactivate' : 'Activate'"
+                    :class="[isActive ? 'bg-blue-600' : 'bg-gray-300 dark:bg-gray-600', 'relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-blue-400/50']"
+                    :title="isActive ? 'Deactivate binding' : 'Activate binding'"
+                    role="switch"
+                    :aria-checked="isActive"
                 >
-                    <span :class="[binding.is_active ? 'translate-x-4' : 'translate-x-0', 'pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out']"></span>
+                    <span :class="[isActive ? 'translate-x-4' : 'translate-x-0', 'pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out']"></span>
                 </button>
             </div>
 
-            <div class="p-3 bg-gray-50 dark:bg-gray-900/50 rounded-xl border dark:border-gray-700/60 text-xs space-y-1.5 font-mono">
-                <div class="flex justify-between items-center text-[10px]">
-                    <span class="text-gray-400">Profiles:</span>
-                    <span class="font-bold text-blue-500">{{ Object.keys(binding.model_aliases || {}).length }}</span>
+            <!-- Stats grid -->
+            <div class="grid grid-cols-3 gap-2">
+                <div class="rounded-xl border border-gray-100 dark:border-gray-700/60 bg-gray-50/80 dark:bg-gray-900/40 px-2.5 py-2">
+                    <div class="text-[9px] font-black uppercase tracking-wider text-gray-400">Profiles</div>
+                    <div class="mt-0.5 text-lg font-black font-mono leading-none"
+                         :class="profileCount > 0 ? 'text-blue-600 dark:text-blue-400' : 'text-gray-400 dark:text-gray-500'">
+                        {{ profileCount }}
+                    </div>
                 </div>
-                <div v-if="binding.default_model_name" class="flex justify-between items-center text-[10px] truncate">
-                    <span class="text-gray-400">Default:</span>
-                    <span class="font-bold text-gray-700 dark:text-gray-300 truncate max-w-[140px]">{{ binding.default_model_name }}</span>
+                <div v-if="hasVisionSupport" class="rounded-xl border border-gray-100 dark:border-gray-700/60 bg-gray-50/80 dark:bg-gray-900/40 px-2.5 py-2">
+                    <div class="text-[9px] font-black uppercase tracking-wider text-gray-400">Vision</div>
+                    <div class="mt-0.5 text-lg font-black font-mono leading-none"
+                         :class="visionProfileCount > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-gray-400 dark:text-gray-500'">
+                        {{ visionProfileCount }}
+                    </div>
                 </div>
+                <div v-else class="rounded-xl border border-gray-100 dark:border-gray-700/60 bg-gray-50/80 dark:bg-gray-900/40 px-2.5 py-2">
+                    <div class="text-[9px] font-black uppercase tracking-wider text-gray-400">Params</div>
+                    <div class="mt-0.5 text-lg font-black font-mono leading-none text-gray-600 dark:text-gray-300">
+                        {{ hasAnyParamCount }}
+                    </div>
+                </div>
+                <div class="rounded-xl border border-gray-100 dark:border-gray-700/60 bg-gray-50/80 dark:bg-gray-900/40 px-2.5 py-2">
+                    <div class="text-[9px] font-black uppercase tracking-wider text-gray-400">Tier</div>
+                    <div class="mt-0.5 text-[11px] font-black uppercase truncate"
+                         :class="cfg?.supportsVision ? 'text-indigo-600 dark:text-indigo-400' : 'text-purple-600 dark:text-purple-400'">
+                        {{ cfg?.label || cfg?.key || 'Binding' }}
+                    </div>
+                </div>
+            </div>
+
+            <!-- Default model line -->
+            <div
+                class="flex items-center gap-2 text-[11px] px-1 min-w-0"
+                :title="defaultModelName ? `Default model: ${defaultModelName}` : 'No default model set'"
+            >
+                <span class="shrink-0 font-black uppercase tracking-wider text-[9px] text-gray-400">Default</span>
+                <span
+                    v-if="defaultModelName"
+                    class="truncate font-mono font-semibold text-gray-700 dark:text-gray-200"
+                >{{ defaultModelName }}</span>
+                <span v-else class="italic text-gray-400 dark:text-gray-500">not set</span>
             </div>
         </div>
 
-        <div class="border-t dark:border-gray-700/60 pt-3 mt-4 flex justify-between items-center text-xs">
-            <button @click="openDrawer('settings')" class="text-blue-500 font-bold text-[10px] uppercase tracking-wider hover:underline">
-                Configure &rarr;
+        <!-- Quick-actions footer -->
+        <div class="flex items-center gap-1 border-t border-gray-100 dark:border-gray-700/60 px-3 py-2">
+            <button
+                @click="openAndSelectTab('settings')"
+                class="quick-action flex items-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-wider text-gray-600 hover:bg-blue-50 hover:text-blue-600 dark:text-gray-300 dark:hover:bg-blue-900/30 dark:hover:text-blue-300 transition-colors"
+                title="Configure connection settings"
+            >
+                <IconCog class="w-3.5 h-3.5" />
+                <span>Settings</span>
             </button>
-            <button @click="deleteBinding" class="text-rose-500 hover:text-rose-700 font-bold text-[10px] uppercase">Delete</button>
+            <button
+                @click="openAndSelectTab('models')"
+                class="quick-action flex items-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-wider text-gray-600 hover:bg-purple-50 hover:text-purple-600 dark:text-gray-300 dark:hover:bg-purple-900/30 dark:hover:text-purple-300 transition-colors"
+                title="Manage model profiles"
+            >
+                <IconDatabase class="w-3.5 h-3.5" />
+                <span>Profiles</span>
+            </button>
+            <button
+                v-if="hasCommands"
+                @click="openAndSelectTab('commands')"
+                class="quick-action flex items-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-wider text-gray-600 hover:bg-amber-50 hover:text-amber-600 dark:text-gray-300 dark:hover:bg-amber-900/30 dark:hover:text-amber-300 transition-colors"
+                title="Run binding commands"
+            >
+                <IconTerminal class="w-3.5 h-3.5" />
+                <span>Cmd</span>
+            </button>
+            <button
+                v-if="hasZoo"
+                @click="openAndSelectTab('zoo')"
+                class="quick-action flex items-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-wider text-gray-600 hover:bg-emerald-50 hover:text-emerald-600 dark:text-gray-300 dark:hover:bg-emerald-900/30 dark:hover:text-emerald-300 transition-colors"
+                title="Browse and install models from the zoo"
+            >
+                <IconPlus class="w-3.5 h-3.5" />
+                <span>Zoo</span>
+            </button>
+
+            <div class="grow"></div>
+            <button
+                @click="deleteBinding"
+                class="flex items-center justify-center w-7 h-7 rounded-lg text-gray-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-900/30 transition-colors"
+                title="Delete binding"
+            >
+                <IconTrash class="w-3.5 h-3.5" />
+            </button>
         </div>
 
         <!-- ── Detail Modal (centered) ── -->
