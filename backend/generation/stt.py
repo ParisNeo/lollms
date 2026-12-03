@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from ascii_colors import ASCIIColors, trace_exception
 
 from backend.session import get_current_active_user, async_build_lollms_client_from_params
-from backend.models.auth import UserAuthDetails
+from backend.models.user import UserAuthDetails
 
 
 def _call_transcribe(method, payload, language=None):
