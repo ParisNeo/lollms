@@ -1,6 +1,6 @@
 
 <script setup>
-import { computed } from 'vue';
+import { computed, onMounted, watch } from 'vue';
 import { Bar, Doughnut } from 'vue-chartjs';
 import {
   Chart as ChartJS, Title, Tooltip, Legend, BarElement, CategoryScale,
@@ -215,6 +215,29 @@ const topModelsChartOptions = computed(() => {
 });
 
 const hasSplit = computed(() => (Number(totals.value.webui_tokens) || 0) + (Number(totals.value.api_tokens) || 0) > 0);
+
+// ── Self-loading ──────────────────────────────────────────────────────────
+// The panel is mounted/unmounted when the parent toggles it, but nothing else
+// in the app guaranteed a fetch before it rendered — so `consolidated` stayed
+// null and the panel showed the "No consumption data" state even when token
+// usage existed on the server. Fetch on mount, and re-fetch whenever the panel
+// becomes visible again with no cached data (e.g. after switching tabs).
+onMounted(() => {
+  if (!adminStore.consumptionAnalytics) {
+    adminStore.fetchConsumptionAnalytics();
+  }
+});
+
+watch(
+  () => adminStore.consumptionAnalytics,
+  (val) => {
+    // If another view cleared the cache while this panel stayed mounted, pull
+    // fresh data instead of silently showing the empty state.
+    if (!val && !adminStore.isLoadingConsumptionAnalytics) {
+      adminStore.fetchConsumptionAnalytics();
+    }
+  }
+);
 </script>
 
 <template>

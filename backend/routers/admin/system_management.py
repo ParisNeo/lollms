@@ -1196,59 +1196,241 @@ def export_consumption_analytics(
     by_user = data.get("by_user", [])
 
     if format == "html":
-        rows = "".join(
-            f"<tr><td>{b.get('label','')}</td><td>{_num(b.get('input_tokens',0))}</td>"
-            f"<td>{_num(b.get('output_tokens',0))}</td><td>{_num(b.get('total_tokens',0))}</td>"
-            f"<td>{_num(b.get('calls',0))}</td></tr>"
-            for b in buckets
+        import json as _json
+        COL_WEBUI = "#6366f1"
+        COL_API = "#f59e0b"
+        COL_INPUT = "#0ea5e9"
+        COL_OUTPUT = "#f43f5e"
+        COL_TOTAL = "#10b981"
+
+        def _hnum(n):
+            try:
+                v = float(n or 0)
+            except (TypeError, ValueError):
+                v = 0.0
+            a = abs(v)
+            if a >= 1e9:
+                return f"{v / 1e9:.1f}B"
+            if a >= 1e6:
+                return f"{v / 1e6:.1f}M"
+            if a >= 1e3:
+                return f"{v / 1e3:.1f}K"
+            return f"{v:.0f}"
+
+        tot = data.get("totals") or {}
+        t_in = int(tot.get("input_tokens", 0) or 0)
+        t_out = int(tot.get("output_tokens", 0) or 0)
+        t_tot = int(tot.get("total_tokens", 0) or 0)
+        t_calls = int(tot.get("calls", 0) or 0)
+        w_tok = int(tot.get("webui_tokens", 0) or 0)
+        a_tok = int(tot.get("api_tokens", 0) or 0)
+        energy = tot.get("energy_kwh", 0) or 0
+        co2 = tot.get("co2_g", 0) or 0
+        split_base = (w_tok + a_tok) or 1
+        w_pct = round(w_tok / split_base * 100)
+        a_pct = round(a_tok / split_base * 100)
+
+        cards = [
+            {"label": "Total tokens", "value": _hnum(t_tot),
+             "sub": f"In {_hnum(t_in)} / Out {_hnum(t_out)}", "accent": COL_TOTAL},
+            {"label": "Total calls", "value": _hnum(t_calls),
+             "sub": f"{data.get('avg_tokens_per_call', 0)} tok / call", "accent": COL_INPUT},
+            {"label": "WebUI / API", "value": f"{w_pct}% / {a_pct}%",
+             "sub": f"{_hnum(w_tok)} / {_hnum(a_tok)} tokens", "accent": COL_WEBUI},
+            {"label": "Peak bucket", "value": str(data.get("peak_bucket") or "—"),
+             "sub": "highest volume in window", "accent": COL_API},
+        ]
+        cards_html = "".join(
+            f'<div class="tc-kpi">'
+            f'<div class="tc-kpi-head"><span class="tc-dot" style="background:{c["accent"]}"></span>'
+            f'<span class="tc-kpi-label">{c["label"]}</span></div>'
+            f'<div class="tc-kpi-value">{c["value"]}</div>'
+            f'<div class="tc-kpi-sub">{c["sub"]}</div></div>'
+            for c in cards
         )
-        model_rows = "".join(
-            f"<tr><td>{m.get('model_name','')}</td><td>{_num(m.get('input_tokens',0))}</td>"
-            f"<td>{_num(m.get('output_tokens',0))}</td><td>{_num(m.get('total_tokens',0))}</td>"
-            f"<td>{m.get('percentage',0)}%</td></tr>"
-            for m in by_model
-        )
-        user_rows = "".join(
-            f"<tr><td>{u.get('username','')}</td><td>{_num(u.get('input_tokens',0))}</td>"
-            f"<td>{_num(u.get('output_tokens',0))}</td><td>{_num(u.get('total_tokens',0))}</td>"
-            f"<td>{u.get('percentage',0)}%</td></tr>"
-            for u in by_user
-        )
-        kpi = (
-            f"<div class='kpi'><b>Total tokens:</b> {_num(totals.get('total_tokens',0))} "
-            f"(<span style='color:#2563eb'>{_num(totals.get('input_tokens',0))} in</span> · "
-            f"<span style='color:#059669'>{_num(totals.get('output_tokens',0))} out</span>)</div>"
-            f"<div class='kpi'><b>Calls:</b> {_num(totals.get('calls',0))}</div>"
-            f"<div class='kpi'><b>WebUI / API tokens:</b> {_num(totals.get('webui_tokens',0))} / {_num(totals.get('api_tokens',0))}</div>"
-            f"<div class='kpi'><b>Energy:</b> {totals.get('energy_kwh',0)} kWh · {totals.get('co2_g',0)} g CO₂</div>"
-        )
-        html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{title}</title>
+
+        def _svg_area(series, grad, height=150):
+            n = len(buckets) or 1
+            W, H = 720, height
+            px, pt, pb = 10, 12, 24
+            iw, ih = W - px * 2, H - pt - pb
+            all_v = [v for s in series for v in s["values"]] or [0]
+            mx = max(all_v) or 1
+            zero = H - pb
+
+            def x_at(k):
+                return (px + iw / 2) if n <= 1 else (px + (k / (n - 1)) * iw)
+
+            def y_at(v):
+                return pt + (1 - (v / mx)) * ih
+
+            defs = "".join(
+                f'<linearGradient id="{grad}-{gi}" x1="0" y1="0" x2="0" y2="1">'
+                f'<stop offset="0%" stop-color="{s["color"]}" stop-opacity="0.32"/>'
+                f'<stop offset="100%" stop-color="{s["color"]}" stop-opacity="0.02"/>'
+                f'</linearGradient>'
+                for gi, s in enumerate(series)
+            )
+            paths = []
+            for gi, s in enumerate(series):
+                vals = s["values"]
+                line = " ".join(f'{"M" if k == 0 else "L"} {x_at(k):.1f} {y_at(vals[k]):.1f}' for k in range(n))
+                area = f"M {x_at(0):.1f} {zero} " + " ".join(f"L {x_at(k):.1f} {y_at(vals[k]):.1f}" for k in range(n)) + f" L {x_at(n - 1):.1f} {zero} Z"
+                paths.append(
+                    f'<path d="{area}" fill="url(#{grad}-{gi})" class="tc-area"/>'
+                    f'<path d="{line}" fill="none" stroke="{s["color"]}" stroke-width="2" '
+                    f'stroke-linejoin="round" stroke-linecap="round" class="tc-line"/>'
+                )
+            step = max(1, n // 8)
+            labels = "".join(
+                f'<text x="{x_at(k):.1f}" y="{H - 7}" class="tc-axis" text-anchor="middle">'
+                f'{str(buckets[k].get("label", ""))[:10]}</text>'
+                for k in range(0, n, step)
+            )
+            legend = "".join(
+                f'<span class="tc-lg"><span class="tc-dot" style="background:{s["color"]}"></span>{s["label"]}</span>'
+                for s in series
+            )
+            return (
+                f'<div class="tc-chart"><div class="tc-legend">{legend}</div>'
+                f'<svg viewBox="0 0 {W} {H}" preserveAspectRatio="none" class="tc-svg">'
+                f'<defs>{defs}</defs><line x1="{px}" y1="{zero}" x2="{W - px}" y2="{zero}" class="tc-base"/>'
+                f'{"".join(paths)}{labels}</svg></div>'
+            )
+
+        labels_ = [b.get("label", "") for b in buckets]
+        vol_chart = _svg_area([
+            {"label": "Input", "color": COL_INPUT, "values": [int(b.get("input_tokens", 0) or 0) for b in buckets]},
+            {"label": "Output", "color": COL_OUTPUT, "values": [int(b.get("output_tokens", 0) or 0) for b in buckets]},
+        ], "gvol")
+        chan_chart = _svg_area([
+            {"label": "WebUI", "color": COL_WEBUI, "values": [int(b.get("webui_tokens", 0) or 0) for b in buckets]},
+            {"label": "API", "color": COL_API, "values": [int(b.get("api_tokens", 0) or 0) for b in buckets]},
+        ], "gchan")
+
+        def _bar_rows(items, key, label_key):
+            if not items:
+                return '<div class="tc-empty">No data recorded.</div>'
+            mx = max((float(x.get(key, 0) or 0) for x in items), default=1) or 1
+            out = []
+            for x in items:
+                v = float(x.get(key, 0) or 0)
+                pct = round(v / mx * 100, 1) if mx else 0
+                name = x.get(label_key) or x.get("model_name") or x.get("username") or "unknown"
+                share = x.get("percentage")
+                sub = f" · {share}% share" if share is not None else ""
+                out.append(
+                    f'<div class="tc-row"><span class="tc-row-name">{name}</span>'
+                    f'<span class="tc-row-val">{_hnum(v)}{sub}</span>'
+                    f'<span class="tc-bar"><span class="tc-bar-fill" style="width:{pct}%"></span></span></div>'
+                )
+            return "".join(out)
+
+        models_html = _bar_rows(data.get("by_model") or [], "total_tokens", "model_name")
+        users_html = _bar_rows(data.get("by_user") or [], "total_tokens", "username")
+
+        window_lbl = f"{data.get('window_start') or '—'} → {data.get('window_end') or '—'}"
+
+        report_html = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Consumption Report</title>
 <style>
-body{{font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;margin:32px;color:#1f2937;}}
-h1{{font-size:22px;margin:0 0 4px;}} .sub{{color:#6b7280;font-size:12px;margin-bottom:20px;}}
-.kpi{{padding:6px 0;font-size:13px;border-bottom:1px solid #eee;}}
-table{{border-collapse:collapse;width:100%;margin:12px 0 24px;font-size:12px;}}
-th,td{{border:1px solid #e5e7eb;padding:6px 8px;text-align:left;}}
-th{{background:#f3f4f6;font-weight:700;}}
-h2{{font-size:15px;margin:24px 0 4px;}}
-</style></head><body>
-<h1>{title}</h1><div class="sub">{subtitle}</div>
-<div>{kpi}</div>
-<h2>Consumption over time ({granularity})</h2>
-<table><thead><tr><th>Period</th><th>Input</th><th>Output</th><th>Total</th><th>Calls</th></tr></thead>
-<tbody>{rows or '<tr><td colspan="5">No data</td></tr>'}</tbody></table>
-<h2>Top models</h2>
-<table><thead><tr><th>Model</th><th>Input</th><th>Output</th><th>Total</th><th>Share</th></tr></thead>
-<tbody>{model_rows or '<tr><td colspan="5">No data</td></tr>'}</tbody></table>
-<h2>Top users</h2>
-<table><thead><tr><th>User</th><th>Input</th><th>Output</th><th>Total</th><th>Share</th></tr></thead>
-<tbody>{user_rows or '<tr><td colspan="5">No data</td></tr>'}</tbody></table>
-</body></html>"""
-        from fastapi import Response as _Resp
+  :root {{ --bg:#f8fafc; --card:#fff; --border:#e5e7eb; --text:#1f2937; --dim:#6b7280; --accent:#6366f1; }}
+  * {{ box-sizing:border-box; }}
+  body {{ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+         margin:0; padding:32px; background:var(--bg); color:var(--text); line-height:1.5; }}
+  .tc-shell {{ max-width:1080px; margin:0 auto; display:flex; flex-direction:column; gap:20px; }}
+  h1 {{ font-size:1.5rem; font-weight:800; margin:0; }}
+  .tc-sub {{ color:var(--dim); font-size:.8rem; margin-top:2px; }}
+  .tc-muted {{ color:var(--dim); font-weight:500; }}
+  .tc-kpi-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:14px; }}
+  .tc-kpi {{ background:var(--card); border:1px solid var(--border); border-radius:16px; padding:16px 18px; }}
+  .tc-kpi-head {{ display:flex; align-items:center; gap:7px; }}
+  .tc-dot {{ width:8px; height:8px; border-radius:50%; display:inline-block; }}
+  .tc-kpi-label {{ text-transform:uppercase; font-size:.62rem; font-weight:800; letter-spacing:.06em; color:var(--dim); }}
+  .tc-kpi-value {{ font-size:1.55rem; font-weight:800; font-family:ui-monospace,monospace; margin-top:4px; }}
+  .tc-kpi-sub {{ font-size:.68rem; color:var(--dim); font-family:ui-monospace,monospace; margin-top:2px;
+                 overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+  .tc-card {{ background:var(--card); border:1px solid var(--border); border-radius:16px; padding:16px 18px; }}
+  .tc-card-head {{ display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; gap:12px; }}
+  .tc-card-head h3 {{ margin:0; font-size:.9rem; font-weight:800; }}
+  .tc-legend {{ display:flex; gap:16px; margin-bottom:6px; }}
+  .tc-lg {{ display:inline-flex; align-items:center; gap:6px; font-size:.72rem; font-weight:600; }}
+  .tc-svg {{ display:block; width:100%; height:150px; }}
+  .tc-base {{ stroke:var(--border); stroke-width:1; vector-effect:non-scaling-stroke; }}
+  .tc-axis {{ font-size:9px; fill:var(--dim); font-family:ui-monospace,monospace; }}
+  .tc-row {{ display:grid; grid-template-columns:1fr auto; gap:4px 12px; padding:6px 0; font-size:.78rem;
+             border-bottom:1px solid #f3f4f6; align-items:center; }}
+  .tc-row:last-child {{ border-bottom:none; }}
+  .tc-row-name {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:ui-monospace,monospace; }}
+  .tc-row-val {{ font-family:ui-monospace,monospace; color:var(--dim); }}
+  .tc-bar {{ grid-column:1 / -1; height:6px; background:#f1f5f9; border-radius:4px; overflow:hidden; }}
+  .tc-bar-fill {{ display:block; height:100%; background:linear-gradient(90deg,#6366f1,#10b981); border-radius:4px; }}
+  .tc-two {{ display:grid; grid-template-columns:1fr 1fr; gap:16px; }}
+  @media (max-width:760px) {{ .tc-two {{ grid-template-columns:1fr; }} }}
+  .tc-empty {{ padding:20px; text-align:center; color:var(--dim); font-size:.8rem; }}
+  @keyframes tc-fade {{ from {{ opacity:0; transform:translateY(14px); }} to {{ opacity:1; transform:translateY(0); }} }}
+  @keyframes tc-draw {{ from {{ stroke-dashoffset:2200; }} to {{ stroke-dashoffset:0; }} }}
+  @keyframes tc-fill {{ from {{ opacity:0; }} to {{ opacity:1; }} }}
+  @keyframes tc-grow {{ from {{ width:0; }} to {{ width:var(--w,100%); }} }}
+  .tc-kpi, .tc-card {{ animation:tc-fade .5s ease both; }}
+  .tc-kpi:nth-child(1) {{ animation-delay:.05s; }}
+  .tc-kpi:nth-child(2) {{ animation-delay:.12s; }}
+  .tc-kpi:nth-child(3) {{ animation-delay:.19s; }}
+  .tc-kpi:nth-child(4) {{ animation-delay:.26s; }}
+  .tc-area {{ opacity:0; animation:tc-fill .8s ease .3s forwards; }}
+  .tc-line {{ stroke-dasharray:2200; stroke-dashoffset:2200; animation:tc-draw 1.2s ease .2s forwards; }}
+  .tc-bar-fill {{ animation:tc-grow .7s cubic-bezier(.22,1,.36,1) both; }}
+  @media (prefers-reduced-motion:reduce) {{ * {{ animation:none !important; }} .tc-area{{opacity:1;}} .tc-line{{stroke-dashoffset:0;}} }}
+  @media print {{ body {{ padding:12px; background:#fff; }} * {{ animation:none !important; }}
+                 .tc-card,.tc-kpi {{ break-inside:avoid; }} .tc-area{{opacity:1;}} .tc-line{{stroke-dashoffset:0;}} }}
+</style></head>
+<body>
+<div class="tc-shell">
+  <header>
+    <h1>Token Consumption Report</h1>
+    <div class="tc-sub">{granularity.title()} granularity · {source} source · {days or 'all'} day window · {window_lbl}</div>
+  </header>
+
+  <div class="tc-kpi-grid">{cards_html}</div>
+
+  <section class="tc-card">
+    <div class="tc-card-head">
+      <h3>Volume over time <span class="tc-muted">(input vs output)</span></h3>
+      <span class="tc-muted" style="font-family:ui-monospace,monospace">Total {_hnum(t_tot)}</span>
+    </div>
+    {vol_chart}
+  </section>
+
+  <section class="tc-card">
+    <div class="tc-card-head">
+      <h3>WebUI vs API over time</h3>
+      <span class="tc-muted" style="font-family:ui-monospace,monospace">{w_pct}% / {a_pct}%</span>
+    </div>
+    {chan_chart}
+  </section>
+
+  <div class="tc-two">
+    <section class="tc-card"><div class="tc-card-head"><h3>Top models</h3></div>{models_html}</section>
+    <section class="tc-card"><div class="tc-card-head"><h3>Top users</h3></div>{users_html}</section>
+  </div>
+
+  <section class="tc-card">
+    <div class="tc-card-head"><h3>Energy footprint</h3></div>
+    <div class="tc-kpi-grid">
+      <div class="tc-kpi"><div class="tc-kpi-label">Energy</div><div class="tc-kpi-value">{energy} kWh</div></div>
+      <div class="tc-kpi"><div class="tc-kpi-label">CO₂</div><div class="tc-kpi-value">{co2} g</div></div>
+      <div class="tc-kpi"><div class="tc-kpi-label">In : Out ratio</div><div class="tc-kpi-value">{data.get('input_output_ratio', '—')}</div></div>
+    </div>
+  </section>
+</div>
+</body></html>""".strip()
+
         return _Resp(
-            content=html.encode("utf-8"),
+            content=report_html.encode("utf-8"),
             media_type="text/html",
-            headers={"Content-Disposition": f'attachment; filename=\"token_consumption_{_dt.now().strftime("%Y%m%d_%H%M%S")}.html\"'},
+            headers={"Content-Disposition": f'attachment; filename="token_consumption_{_dt.now().strftime("%Y%m%d_%H%M%S")}.html"'},
         )
 
     if format == "xlsx":
