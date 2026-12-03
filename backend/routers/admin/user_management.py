@@ -633,8 +633,486 @@ async def get_user_stats(
     )
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Rich, animated HTML report — mirrors the admin UserStatsModal UI 1:1.
+# ──────────────────────────────────────────────────────────────────────────────
+# The report is intentionally a *single source of truth*: the same HTML is used
+# for the ``html`` download and (through the shared conversion helpers) for the
+# ``pdf`` and ``docx`` exports, so every format matches the on-screen modal.
+# Charts are rendered as inline, responsive SVG (no PNG / matplotlib) so they
+# keep the exact UI look and can animate on load.
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _ustats_number(n: Any) -> str:
+    try:
+        return f"{int(n):,}"
+    except (TypeError, ValueError):
+        return str(n)
+
+
+def _ustats_compact(n: Any) -> str:
+    try:
+        v = float(n or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    a = abs(v)
+    if a >= 1e9:
+        return f"{v / 1e9:.1f}B"
+    if a >= 1e6:
+        return f"{v / 1e6:.1f}M"
+    if a >= 1e3:
+        return f"{v / 1e3:.1f}K"
+    return f"{v:.0f}"
+
+
+def _ustats_daily_map(series: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Normalise a ``[{date, count}]`` series into an ordered ``{iso_day: n}``."""
+    out: Dict[str, int] = {}
+    for entry in (series or []):
+        if not isinstance(entry, dict):
+            continue
+        day = entry.get("date")
+        if day is None:
+            continue
+        key = str(day)[:10]
+        try:
+            out[key] = int(entry.get("count") or 0)
+        except (TypeError, ValueError):
+            out[key] = 0
+    return out
+
+
+def _ustats_trailing_days(*maps: Dict[str, int], window: int = 30) -> List[str]:
+    """Union of the series' days, sorted. Falls back to a trailing window."""
+    keys: set = set()
+    for m in maps:
+        keys.update(m.keys())
+    if not keys:
+        today = datetime.utcnow().date()
+        return [(today - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(window - 1, -1, -1)]
+    return sorted(keys)
+
+
+def _ustats_svg_area(days: List[str], series: List[Dict[str, Any]],
+                     gradient_id: str, height: int = 120) -> str:
+    """Render a stacked/overlaid SVG area+line chart from multiple series.
+
+    Each series is ``{"label", "color", "values": [ints aligned to ``days``]}``.
+    Uses a fixed viewBox with ``preserveAspectRatio="none"`` so it stretches to
+    any container width. Bars/points are animated via CSS (see the <style>).
+    """
+    n = len(days)
+    W, H = 640, height
+    pad_x, pad_top, pad_bottom = 6, 10, 22
+    inner_w = W - pad_x * 2
+    inner_h = H - pad_top - pad_bottom
+    all_vals = [v for s in series for v in (s.get("values") or [])] or [0]
+    max_v = max(all_vals) or 1
+    zero_y = H - pad_bottom
+
+    def x_at(i: int) -> float:
+        if n <= 1:
+            return pad_x + inner_w / 2
+        return pad_x + (i / (n - 1)) * inner_w
+
+    def y_at(v: float) -> float:
+        return pad_top + (1 - (v / max_v)) * inner_h
+
+    # Gradient defs (one per series colour).
+    defs = "".join(
+        f'<linearGradient id="{gradient_id}-{idx}" x1="0" y1="0" x2="0" y2="1">'
+        f'<stop offset="0%" stop-color="{s["color"]}" stop-opacity="0.30"/>'
+        f'<stop offset="100%" stop-color="{s["color"]}" stop-opacity="0.02"/>'
+        f'</linearGradient>'
+        for idx, s in enumerate(series)
+    )
+
+    base_line = f'<line x1="{pad_x}" y1="{zero_y}" x2="{W - pad_x}" y2="{zero_y}" class="u-baseline"/>'
+
+    paths = []
+    for idx, s in enumerate(series):
+        vals = s.get("values") or [0] * n
+        line_pts = " ".join(
+            f'{"M" if i == 0 else "L"} {x_at(i):.2f} {y_at(vals[i]):.2f}'
+            for i in range(n)
+        )
+        area_pts = f"M {x_at(0):.2f} {zero_y} " + " ".join(
+            f"L {x_at(i):.2f} {y_at(vals[i]):.2f}" for i in range(n)
+        ) + f" L {x_at(n - 1):.2f} {zero_y} Z"
+        paths.append(
+            f'<path d="{area_pts}" fill="url(#{gradient_id}-{idx})" class="u-area"/>'
+            f'<path d="{line_pts}" fill="none" stroke="{s["color"]}" stroke-width="2" '
+            f'stroke-linejoin="round" stroke-linecap="round" class="u-line"/>'
+        )
+
+    # Sparse x-axis labels.
+    step = max(1, n // 7)
+    labels = []
+    for i in range(0, n, step):
+        labels.append(
+            f'<text x="{x_at(i):.2f}" y="{H - 6}" class="u-axis-label" '
+            f'text-anchor="middle">{days[i][5:]}</text>'
+        )
+
+    legend = "".join(
+        f'<span class="u-legend-item"><span class="u-legend-dot" '
+        f'style="background:{s["color"]}"></span>{s["label"]}</span>'
+        for s in series
+    )
+
+    return (
+        f'<div class="u-chart-wrap">'
+        f'<div class="u-legend">{legend}</div>'
+        f'<svg viewBox="0 0 {W} {H}" preserveAspectRatio="none" class="u-svg">'
+        f'<defs>{defs}</defs>{base_line}{"".join(paths)}{"".join(labels)}'
+        f'</svg>'
+        f'</div>'
+    )
+
+
+def _ustats_svg_bars(labels: List[str], values: List[float], color: str,
+                     height: int = 160) -> str:
+    """Vertical bar chart as inline SVG (used for the weekday profile)."""
+    n = max(len(labels), 1)
+    W, H = 640, height
+    pad_x, pad_top, pad_bottom = 12, 12, 26
+    inner_w = W - pad_x * 2
+    inner_h = H - pad_top - pad_bottom
+    max_v = max([v for v in values] or [0]) or 1
+    zero_y = H - pad_bottom
+    bar_slot = inner_w / n
+    bar_w = max(6, bar_slot * 0.55)
+    bars = []
+    for i, (label, v) in enumerate(zip(labels, values)):
+        cx = pad_x + bar_slot * (i + 0.5)
+        h = inner_h * (float(v) / max_v) if max_v else 0
+        y = zero_y - h
+        bars.append(
+            f'<rect x="{cx - bar_w / 2:.2f}" y="{y:.2f}" width="{bar_w:.2f}" '
+            f'height="{h:.2f}" rx="4" fill="{color}" class="u-bar" '
+            f'style="transform-origin:{cx:.2f}px {zero_y:.2f}px"/>'
+            f'<text x="{cx:.2f}" y="{H - 8}" class="u-axis-label" '
+            f'text-anchor="middle">{label}</text>'
+        )
+    return (
+        f'<div class="u-chart-wrap">'
+        f'<svg viewBox="0 0 {W} {H}" preserveAspectRatio="none" class="u-svg">'
+        f'<line x1="{pad_x}" y1="{zero_y}" x2="{W - pad_x}" y2="{zero_y}" class="u-baseline"/>'
+        f'{"".join(bars)}</svg></div>'
+    )
+
+
+def _render_user_stats_report_html(
+    data: Dict[str, Any],
+    user: Any,
+    subtitle: str,
+) -> str:
+    """Build the full animated HTML report mirroring the admin stats modal."""
+    COL_WEBUI = "#6366f1"
+    COL_API = "#f59e0b"
+    COL_TOTAL = "#10b981"
+    COL_INPUT = "#0ea5e9"
+    COL_OUTPUT = "#f43f5e"
+
+    sb = data.get("source_breakdown") or {}
+    username = getattr(user, "username", "user")
+    role = "Admin" if getattr(user, "is_admin", False) else (
+        "Moderator" if getattr(user, "is_moderator", False) else "User"
+    )
+    status = getattr(user, "status", "—") or "—"
+    email = getattr(user, "email", None) or "—"
+    uid = getattr(user, "id", "—")
+
+    created = getattr(user, "created_at", None)
+    last_seen = getattr(user, "last_activity_at", None)
+    joined_str = created.strftime("%m/%d/%Y") if isinstance(created, datetime) else "—"
+    last_seen_str = last_seen.strftime("%m/%d/%Y %H:%M:%S") if isinstance(last_seen, datetime) else "Never"
+
+    # ── Summary cards (mirror the modal) ────────────────────────────────────
+    webui_ratio = sb.get("webui_ratio", 0) or 0
+    api_ratio = sb.get("api_ratio", 0) or 0
+    cards = [
+        {
+            "label": "Tokens · 7d",
+            "value": _ustats_number(data.get("tokens_last_7d", 0)),
+            "sub": f"{_ustats_number(data.get('generations_last_7d', 0))} generations",
+            "accent": COL_TOTAL,
+        },
+        {
+            "label": "Tokens · 30d",
+            "value": _ustats_number(data.get("tokens_last_30d", 0)),
+            "sub": f"{_ustats_number(data.get('generations_last_30d', 0))} generations",
+            "accent": COL_WEBUI,
+        },
+        {
+            "label": "Lifetime tokens",
+            "value": _ustats_number(data.get("total_tokens", 0)),
+            "sub": f"Prompt {_ustats_number(data.get('total_prompt_tokens', 0))} · "
+                   f"Completion {_ustats_number(data.get('total_completion_tokens', 0))}",
+            "accent": COL_API,
+        },
+        {
+            "label": "WebUI / API split",
+            "value": f"{round(webui_ratio)}% / {round(api_ratio)}%",
+            "sub": f"{_ustats_number(sb.get('webui_requests', 0))} / "
+                   f"{_ustats_number(sb.get('api_requests', 0))} requests",
+            "accent": COL_WEBUI,
+        },
+    ]
+    cards_html = "".join(
+        f'<div class="u-kpi">'
+        f'<div class="u-kpi-head"><span class="u-kpi-dot" style="background:{c["accent"]}"></span>'
+        f'<span class="u-kpi-label">{c["label"]}</span></div>'
+        f'<div class="u-kpi-value">{c["value"]}</div>'
+        f'<div class="u-kpi-sub">{c["sub"]}</div>'
+        f'</div>'
+        for c in cards
+    )
+
+    # ── Charts ───────────────────────────────────────────────────────────────
+    webui_map = _ustats_daily_map(data.get("webui_tokens_per_day"))
+    api_map = _ustats_daily_map(data.get("api_tokens_per_day"))
+    prompt_map = _ustats_daily_map(data.get("prompt_tokens_per_day"))
+    completion_map = _ustats_daily_map(data.get("completion_tokens_per_day"))
+    gens_map = _ustats_daily_map(data.get("messages_per_day"))
+
+    days_io = _ustats_trailing_days(prompt_map, completion_map)
+    input_output_chart = ""
+    if prompt_map or completion_map:
+        input_output_chart = f'''
+        <section class="u-card u-anim">
+          <div class="u-card-head">
+            <h3>Input vs Output tokens <span class="u-muted">(30d)</span></h3>
+            <span class="u-muted u-mono">Prompt {_ustats_number(data.get('total_prompt_tokens', 0))} ·
+              Completion {_ustats_number(data.get('total_completion_tokens', 0))}</span>
+          </div>
+          {_ustats_svg_area(days_io, [
+              {"label": "Input (prompt)", "color": COL_INPUT, "values": [prompt_map.get(d, 0) for d in days_io]},
+              {"label": "Output (completion)", "color": COL_OUTPUT, "values": [completion_map.get(d, 0) for d in days_io]},
+          ], gradient_id="gradIO")}
+        </section>'''
+
+    days_tok = _ustats_trailing_days(webui_map, api_map)
+    tokens_chart = _ustats_svg_area(days_tok, [
+        {"label": "WebUI tokens", "color": COL_WEBUI, "values": [webui_map.get(d, 0) for d in days_tok]},
+        {"label": "API tokens", "color": COL_API, "values": [api_map.get(d, 0) for d in days_tok]},
+    ], gradient_id="gradTok")
+
+    days_gens = _ustats_trailing_days(gens_map)
+    gens_chart = _ustats_svg_area(days_gens, [
+        {"label": "Generations", "color": COL_TOTAL, "values": [gens_map.get(d, 0) for d in days_gens]},
+    ], gradient_id="gradGens")
+
+    weekday_order = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    weekday_mean = data.get("weekday_generation_mean") or {}
+    weekday_vals = [float(weekday_mean.get(d) or 0) for d in weekday_order]
+    weekday_chart = _ustats_svg_bars(
+        [d[:3] for d in weekday_order], weekday_vals, COL_WEBUI
+    ) if any(weekday_vals) else '<div class="u-empty">No weekday activity recorded.</div>'
+
+    # ── Top models ──────────────────────────────────────────────────────────
+    top_models = data.get("top_models") or []
+    top_models_html = ""
+    if top_models:
+        rows = "".join(
+            f'<div class="u-row"><span class="u-mono u-trunc">{m.get("model_name") or "unknown"}</span>'
+            f'<span class="u-mono u-muted">{_ustats_number(m.get("total_tokens", 0))} tokens '
+            f'<span class="u-dim">· {_ustats_number(m.get("count", 0))} gens</span></span></div>'
+            for m in top_models
+        )
+        top_models_html = f'''
+        <section class="u-card u-anim">
+          <div class="u-card-head"><h3>Top models</h3></div>
+          <div class="u-list">{rows}</div>
+        </section>'''
+
+    # ── Carbon footprint ─────────────────────────────────────────────────────
+    co2_eq = data.get("co2_equivalents") or {}
+    co2_cells = (
+        f'<div class="u-co2-cell"><div class="u-co2-label">Energy</div>'
+        f'<div class="u-co2-value">{data.get("total_energy_kwh", 0)} kWh</div></div>'
+        f'<div class="u-co2-cell"><div class="u-co2-label">CO₂</div>'
+        f'<div class="u-co2-value">{data.get("total_co2_g", 0)} g</div></div>'
+    ) + "".join(
+        f'<div class="u-co2-cell"><div class="u-co2-label">{str(k).replace("_", " ")}</div>'
+        f'<div class="u-co2-value">{v}</div></div>'
+        for k, v in co2_eq.items()
+    )
+
+    return f'''<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>User Statistics — {username}</title>
+<style>
+  :root {{
+    --bg: #f8fafc; --card: #ffffff; --border: #e5e7eb;
+    --text: #1f2937; --dim: #6b7280; --accent: #6366f1;
+    --radius: 16px;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    margin: 0; padding: 32px; background: var(--bg); color: var(--text);
+    line-height: 1.5;
+  }}
+  .u-shell {{ max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }}
+  h1 {{ font-size: 1.5rem; font-weight: 800; margin: 0; }}
+  .u-sub {{ color: var(--dim); font-size: .8rem; margin-top: 2px; }}
+  .u-muted {{ color: var(--dim); font-weight: 500; }}
+  .u-dim {{ opacity: .6; }}
+  .u-mono {{ font-family: ui-monospace, "SF Mono", Consolas, monospace; }}
+
+  /* Identity block */
+  .u-identity {{
+    display: flex; flex-wrap: wrap; align-items: center; gap: 18px;
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px 20px;
+  }}
+  .u-avatar {{
+    width: 42px; height: 42px; border-radius: 50%; background: var(--accent); color: #fff;
+    display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 1rem;
+    flex-shrink: 0;
+  }}
+  .u-identity-name {{ font-weight: 800; font-size: .95rem; }}
+  .u-identity-id {{ font-size: .7rem; color: var(--dim); font-family: ui-monospace, monospace; }}
+  .u-identity-meta {{ display: flex; flex-wrap: wrap; gap: 18px; font-size: .72rem; }}
+  .u-identity-meta span.k {{ text-transform: uppercase; font-size: .62rem; font-weight: 800; letter-spacing: .06em; color: var(--dim); }}
+  .u-identity-meta b {{ margin-left: 4px; }}
+
+  /* KPI cards */
+  .u-kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; }}
+  .u-kpi {{
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px 18px;
+  }}
+  .u-kpi-head {{ display: flex; align-items: center; gap: 7px; }}
+  .u-kpi-dot {{ width: 8px; height: 8px; border-radius: 50%; }}
+  .u-kpi-label {{ text-transform: uppercase; font-size: .62rem; font-weight: 800; letter-spacing: .06em; color: var(--dim); }}
+  .u-kpi-value {{ font-size: 1.55rem; font-weight: 800; font-family: ui-monospace, monospace; margin-top: 4px; }}
+  .u-kpi-sub {{ font-size: .68rem; color: var(--dim); font-family: ui-monospace, monospace; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+
+  /* Cards / charts */
+  .u-card {{ background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; }}
+  .u-card-head {{ display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; gap: 12px; }}
+  .u-card-head h3 {{ margin: 0; font-size: .9rem; font-weight: 800; }}
+  .u-chart-wrap {{ width: 100%; }}
+  .u-legend {{ display: flex; gap: 16px; margin-bottom: 6px; }}
+  .u-legend-item {{ display: inline-flex; align-items: center; gap: 6px; font-size: .72rem; font-weight: 600; color: var(--text); }}
+  .u-legend-dot {{ width: 9px; height: 9px; border-radius: 50%; display: inline-block; }}
+  .u-svg {{ display: block; width: 100%; height: 120px; }}
+  .u-baseline {{ stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }}
+  .u-axis-label {{ font-size: 9px; fill: var(--dim); font-family: ui-monospace, monospace; }}
+  .u-row {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 4px 0; font-size: .78rem; border-bottom: 1px solid #f3f4f6; }}
+  .u-row:last-child {{ border-bottom: none; }}
+  .u-trunc {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+  .u-list {{ display: flex; flex-direction: column; }}
+  .u-empty {{ padding: 24px; text-align: center; color: var(--dim); font-size: .8rem; }}
+
+  /* Carbon */
+  .u-co2-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px; }}
+  .u-co2-label {{ text-transform: uppercase; font-size: .6rem; font-weight: 800; letter-spacing: .06em; color: var(--dim); }}
+  .u-co2-value {{ font-family: ui-monospace, monospace; font-weight: 700; margin-top: 2px; }}
+
+  /* ── Animations ─────────────────────────────────────────────────────── */
+  @keyframes u-fade-up {{ from {{ opacity: 0; transform: translateY(14px); }} to {{ opacity: 1; transform: translateY(0); }} }}
+  @keyframes u-draw {{ from {{ stroke-dashoffset: var(--len); }} to {{ stroke-dashoffset: 0; }} }}
+  @keyframes u-grow-bar {{ from {{ transform: scaleY(0); }} to {{ transform: scaleY(1); }} }}
+  @keyframes u-fill-in {{ from {{ opacity: 0; }} to {{ opacity: 1; }} }}
+  @keyframes u-pulse {{ 0%,100% {{ box-shadow: 0 0 0 0 rgba(99,102,241,.4); }} 50% {{ box-shadow: 0 0 0 6px rgba(99,102,241,0); }} }}
+
+  .u-anim {{ animation: u-fade-up .5s ease both; }}
+  .u-kpi {{ animation: u-fade-up .5s ease both; }}
+  .u-kpi:nth-child(1) {{ animation-delay: .05s; }}
+  .u-kpi:nth-child(2) {{ animation-delay: .12s; }}
+  .u-kpi:nth-child(3) {{ animation-delay: .19s; }}
+  .u-kpi:nth-child(4) {{ animation-delay: .26s; }}
+  .u-area {{ opacity: 0; animation: u-fill-in .8s ease .3s forwards; }}
+  .u-line {{
+    stroke-dasharray: 2000; stroke-dashoffset: 2000;
+    animation: u-draw 1.2s ease .2s forwards;
+  }}
+  .u-bar {{ transform: scaleY(0); animation: u-grow-bar .6s cubic-bezier(.22,1,.36,1) both; transform-box: fill-box; }}
+  .u-bar:nth-child(1) {{ animation-delay: .05s; }}
+  .u-bar:nth-child(2) {{ animation-delay: .1s; }}
+  .u-bar:nth-child(3) {{ animation-delay: .15s; }}
+  .u-bar:nth-child(4) {{ animation-delay: .2s; }}
+  .u-bar:nth-child(5) {{ animation-delay: .25s; }}
+  .u-bar:nth-child(6) {{ animation-delay: .3s; }}
+  .u-bar:nth-child(7) {{ animation-delay: .35s; }}
+  .u-avatar {{ animation: u-pulse 2.4s ease-in-out infinite; }}
+
+  @media (prefers-reduced-motion: reduce) {{
+    * {{ animation: none !important; }}
+  }}
+  @media print {{
+    body {{ padding: 12px; background: #fff; }}
+    .u-card, .u-kpi, .u-identity {{ break-inside: avoid; }}
+    * {{ animation: none !important; }}
+    .u-area {{ opacity: 1; }}
+    .u-line {{ stroke-dashoffset: 0; }}
+    .u-bar {{ transform: scaleY(1); }}
+  }}
+</style></head>
+<body>
+<div class="u-shell">
+  <header>
+    <h1>User Statistics — {username}</h1>
+    <div class="u-sub">{subtitle}</div>
+  </header>
+
+  <div class="u-identity">
+    <div class="u-avatar">{(username or "?")[:1].upper()}</div>
+    <div>
+      <div class="u-identity-name">{username}</div>
+      <div class="u-identity-id">ID {uid} · {email}</div>
+    </div>
+    <div class="u-identity-meta">
+      <span><span class="k">Role</span><b>{role}</b></span>
+      <span><span class="k">Status</span><b>{status}</b></span>
+      <span><span class="k">Joined</span><b>{joined_str}</b></span>
+      <span><span class="k">Last seen</span><b>{last_seen_str}</b></span>
+    </div>
+  </div>
+
+  <div class="u-kpi-grid">{cards_html}</div>
+
+  {input_output_chart}
+
+  <section class="u-card u-anim">
+    <div class="u-card-head">
+      <h3>Tokens per day <span class="u-muted">(WebUI vs API · 30d)</span></h3>
+      <span class="u-muted u-mono">Total 30d: {_ustats_number(data.get("tokens_last_30d", 0))}</span>
+    </div>
+    {tokens_chart}
+  </section>
+
+  <div class="u-two-col">
+    <section class="u-card u-anim">
+      <div class="u-card-head">
+        <h3>Generations per day</h3>
+        <span class="u-muted u-mono">Total 30d: {_ustats_number(data.get("total_generations_30d", 0))}</span>
+      </div>
+      {gens_chart}
+    </section>
+    <section class="u-card u-anim">
+      <div class="u-card-head"><h3>Weekday profile</h3><span class="u-muted u-mono">Avg gens / weekday</span></div>
+      {weekday_chart}
+    </section>
+  </div>
+
+  {top_models_html}
+
+  <section class="u-card u-anim">
+    <div class="u-card-head"><h3>Carbon footprint (lifetime)</h3></div>
+    <div class="u-co2-grid">{co2_cells}</div>
+  </section>
+</div>
+</body></html>'''.strip()
+
+
 @user_management_router.get("/users/{user_id}/stats/export")
 async def export_user_stats(
+
     user_id: int,
     format: str = Query("xlsx", pattern="^(xlsx|html|docx|pdf)$"),
     current_admin: UserAuthDetails = Depends(get_current_admin_user),
@@ -666,11 +1144,6 @@ async def export_user_stats(
         f" · Status: {user.status} · Generated: {stamp}"
     )
 
-    def _num(n):
-        try:
-            return f"{int(n):,}"
-        except Exception:
-            return str(n)
 
     sb = data.get("source_breakdown") or {}
     tokens_per_day = data.get("tokens_per_day") or []
@@ -679,68 +1152,15 @@ async def export_user_stats(
     generations_per_day = data.get("messages_per_day") or []
     top_models = data.get("top_models") or []
 
-    # Charts are rendered once (PNG bytes) and reused across HTML/DOCX/PDF.
-    # ``_user_stats_charts`` degrades to an empty list when matplotlib is absent.
-    try:
-        from backend.routers.admin import _user_stats_charts as _charts_mod
-        chart_items = _charts_mod.build_charts(data)
-    except Exception:
-        _charts_mod = None
-        chart_items = []
-
-    def _build_html():
-        rows = "".join(
-            f"<tr><td>{t.get('date','')}</td><td>{_num(t.get('count',0))}</td></tr>"
-            for t in tokens_per_day
-        )
-        model_rows = "".join(
-            f"<tr><td>{m.get('model_name','')}</td><td>{_num(m.get('total_tokens',0))}</td>"
-            f"<td>{_num(m.get('count',0))}</td></tr>"
-            for m in top_models
-        )
-        kpi = (
-            f"<div class='kpi'><b>Total tokens:</b> {_num(data.get('total_tokens',0))} "
-            f"({_num(data.get('total_prompt_tokens',0))} in · {_num(data.get('total_completion_tokens',0))} out)</div>"
-            f"<div class='kpi'><b>Lifetime generations:</b> {_num(data.get('total_generations_30d',0))}</div>"
-            f"<div class='kpi'><b>Tokens (7d / 30d):</b> {_num(data.get('tokens_last_7d',0))} / {_num(data.get('tokens_last_30d',0))}</div>"
-            f"<div class='kpi'><b>WebUI / API tokens:</b> {_num(sb.get('webui_tokens',0))} / {_num(sb.get('api_tokens',0))}</div>"
-            f"<div class='kpi'><b>Energy:</b> {data.get('total_energy_kwh',0)} kWh · {data.get('total_co2_g',0)} g CO₂</div>"
-        )
-        charts_html = ""
-        if chart_items and _charts_mod is not None:
-            blocks = "".join(
-                f"<div class='chart'><div class='chart-title'>{c_title}</div>"
-                f"<img src='{_charts_mod.png_to_data_uri(c_png)}' alt='{c_title}' /></div>"
-                for c_title, c_png in chart_items
-            )
-            charts_html = f"<h2>Charts</h2>{blocks}"
-        return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{title}</title>
-<style>
-body{{font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;margin:32px;color:#1f2937;}}
-h1{{font-size:22px;margin:0 0 4px;}} .sub{{color:#6b7280;font-size:12px;margin-bottom:20px;}}
-.kpi{{padding:6px 0;font-size:13px;border-bottom:1px solid #eee;}}
-table{{border-collapse:collapse;width:100%;margin:12px 0 24px;font-size:12px;}}
-th,td{{border:1px solid #e5e7eb;padding:6px 8px;text-align:left;}}
-th{{background:#f3f4f6;font-weight:700;}}
-h2{{font-size:15px;margin:24px 0 4px;}}
-.chart{{margin:14px 0 22px;page-break-inside:avoid;}}
-.chart-title{{font-size:12px;font-weight:700;color:#374151;margin-bottom:6px;}}
-.chart img{{width:100%;max-width:720px;height:auto;border:1px solid #eef0f3;border-radius:6px;}}
-</style></head><body>
-<h1>{title}</h1><div class="sub">{subtitle}</div>
-<div>{kpi}</div>
-{charts_html}
-<h2>Tokens per day (30 days)</h2>
-<table><thead><tr><th>Date</th><th>Tokens</th></tr></thead>
-<tbody>{rows or '<tr><td colspan="2">No data</td></tr>'}</tbody></table>
-<h2>Top models</h2>
-<table><thead><tr><th>Model</th><th>Tokens</th><th>Calls</th></tr></thead>
-<tbody>{model_rows or '<tr><td colspan="3">No data</td></tr>'}</tbody></table>
-</body></html>"""
+    # The report is a 1:1 mirror of the admin stats modal (same identity block,
+    # KPI cards, and inline-SVG charts with load animations) — rendered ONCE as
+    # HTML and reused verbatim for html / pdf / docx so every format matches the
+    # on-screen UI. No matplotlib / PNG regeneration happens here on purpose.
+    report_html = _render_user_stats_report_html(data, user, subtitle)
 
     if format == "html":
         return _Resp(
-            content=_build_html().encode("utf-8"),
+            content=report_html.encode("utf-8"),
             media_type="text/html",
             headers={"Content-Disposition": f'attachment; filename="{filename_base}.html"'},
         )
@@ -750,22 +1170,22 @@ h2{{font-size:15px;margin:24px 0 4px;}}
     # export). This avoids importing WeasyPrint directly, which raises an
     # ``OSError`` at import time on hosts missing GTK/Pango (libgobject) — that
     # turned every PDF request into a 500. The helpers transparently fall back
-    # to a pure-Python engine, so PDF/DOCX work on any platform.
+    # to a pure-Python engine, so PDF/DOCX work on any platform. Because the
+    # charts are inline SVG, the helpers render them natively (HTML -> DOM)
+    # instead of needing pre-baked PNGs.
     try:
-        from backend.routers.files import (
-            md2_to_html, html_to_docx_bytes, md_to_pdf_bytes, html_to_pdf_bytes,
-        )
+        from backend.routers.files import html_to_docx_bytes, html_to_pdf_bytes
     except Exception:
-        md2_to_html = html_to_docx_bytes = md_to_pdf_bytes = html_to_pdf_bytes = None
+        html_to_docx_bytes = html_to_pdf_bytes = None
 
     if format == "docx":
-        # Prefer a NATIVE python-docx build so chart PNGs embed cleanly via
-        # add_picture (the generic HTML->DOCX converter cannot reliably embed
-        # images). Fall back to the shared HTML helper when python-docx is
-        # unavailable, preserving the previous table-only behaviour.
+        # DOCX needs a NATIVE python-docx build: the shared HTML->DOCX walker
+        # only understands headings/paragraphs/lists/tables and silently drops
+        # inline SVG + CSS, so the animated HTML report would export almost
+        # empty. We therefore build real Word tables from the same data the
+        # HTML/PDF reports use (no charts, which DOCX cannot render as SVG).
         try:
             from docx import Document
-            from docx.shared import Inches
         except Exception:
             Document = None
 
@@ -781,34 +1201,20 @@ h2{{font-size:15px;margin:24px 0 4px;}}
                     summary.style = "Light Grid Accent 1"
                 except Exception:
                     pass
-                metrics = [
-                    ("Total tokens", _num(data.get("total_tokens", 0))),
-                    ("Prompt tokens", _num(data.get("total_prompt_tokens", 0))),
-                    ("Completion tokens", _num(data.get("total_completion_tokens", 0))),
-                    ("Tokens (7d)", _num(data.get("tokens_last_7d", 0))),
-                    ("Tokens (30d)", _num(data.get("tokens_last_30d", 0))),
-                    ("WebUI tokens", _num(sb.get("webui_tokens", 0))),
-                    ("API tokens", _num(sb.get("api_tokens", 0))),
+                for label, value in (
+                    ("Total tokens", f"{int(data.get('total_tokens', 0)):,}"),
+                    ("Prompt tokens", f"{int(data.get('total_prompt_tokens', 0)):,}"),
+                    ("Completion tokens", f"{int(data.get('total_completion_tokens', 0)):,}"),
+                    ("Tokens (7d)", f"{int(data.get('tokens_last_7d', 0)):,}"),
+                    ("Tokens (30d)", f"{int(data.get('tokens_last_30d', 0)):,}"),
+                    ("WebUI tokens", f"{int(sb.get('webui_tokens', 0)):,}"),
+                    ("API tokens", f"{int(sb.get('api_tokens', 0)):,}"),
                     ("Energy (kWh)", str(data.get("total_energy_kwh", 0))),
                     ("CO2 (g)", str(data.get("total_co2_g", 0))),
-                ]
-                for label, value in metrics:
+                ):
                     cells = summary.add_row().cells
                     cells[0].text = str(label)
                     cells[1].text = str(value)
-
-                # Embed charts as images (one section per figure).
-                if chart_items:
-                    doc.add_heading("Charts", level=2)
-                    for c_title, c_png in chart_items:
-                        doc.add_heading(c_title, level=3)
-                        stream = _io.BytesIO(c_png)
-                        stream.seek(0)
-                        try:
-                            doc.add_picture(stream, width=Inches(6.3))
-                        except Exception:
-                            # A malformed image must not sink the whole export.
-                            pass
 
                 doc.add_heading("Top models", level=2)
                 mt = doc.add_table(rows=1, cols=3)
@@ -822,10 +1228,28 @@ h2{{font-size:15px;margin:24px 0 4px;}}
                     for m in top_models:
                         c = mt.add_row().cells
                         c[0].text = str(m.get("model_name") or "unknown")
-                        c[1].text = _num(m.get("total_tokens", 0))
-                        c[2].text = _num(m.get("count", 0))
+                        c[1].text = f"{int(m.get('total_tokens', 0)):,}"
+                        c[2].text = f"{int(m.get('count', 0)):,}"
                 else:
                     mt.add_row().cells[0].text = "No model usage recorded."
+
+                doc.add_heading("Carbon footprint (lifetime)", level=2)
+                co2_eq = data.get("co2_equivalents") or {}
+                ct = doc.add_table(rows=1, cols=2)
+                try:
+                    ct.style = "Light Grid Accent 1"
+                except Exception:
+                    pass
+                chdr = ct.rows[0].cells
+                chdr[0].text, chdr[1].text = "Metric", "Value"
+                co2_rows = [
+                    ("Energy (kWh)", data.get("total_energy_kwh", 0)),
+                    ("CO2 (g)", data.get("total_co2_g", 0)),
+                ] + [(str(k).replace("_", " "), v) for k, v in co2_eq.items()]
+                for label_k, val in co2_rows:
+                    c = ct.add_row().cells
+                    c[0].text = str(label_k)
+                    c[1].text = str(val)
 
                 bio = _io.BytesIO()
                 doc.save(bio)
@@ -837,11 +1261,10 @@ h2{{font-size:15px;margin:24px 0 4px;}}
             if html_to_docx_bytes is None:
                 raise HTTPException(status_code=501, detail="DOCX export is unavailable (helper import failed).")
             try:
-                content = html_to_docx_bytes(_build_html())
+                content = html_to_docx_bytes(report_html)
             except Exception as e:
                 trace_exception(e)
                 raise HTTPException(status_code=500, detail=f"DOCX generation failed: {e}")
-
         return _Resp(
             content=content,
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -849,101 +1272,13 @@ h2{{font-size:15px;margin:24px 0 4px;}}
         )
 
     if format == "pdf":
-        # Prefer a self-contained reportlab build so chart images are drawn as
-        # native Image flowables (guaranteed rendering, cross-platform). When
-        # reportlab is unavailable we fall back to the shared HTML->PDF helper
-        # (charts are inlined as base64 <img>, rendered by engines that support
-        # them; at worst the tabular report still exports).
-        content = None
-        if chart_items:
-            try:
-                from reportlab.lib.pagesizes import A4
-                from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-                from reportlab.lib.units import mm
-                from reportlab.platypus import (
-                    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
-                    Image as RLImage, PageBreak,
-                )
-                from reportlab.lib import colors as rl_colors
-
-                pdf_buf = _io.BytesIO()
-                docpdf = SimpleDocTemplate(
-                    pdf_buf, pagesize=A4,
-                    leftMargin=16 * mm, rightMargin=16 * mm,
-                    topMargin=14 * mm, bottomMargin=14 * mm,
-                    title=title,
-                )
-                styles = getSampleStyleSheet()
-                body_style = ParagraphStyle(
-                    "UsrSub", parent=styles["Normal"], fontSize=8.5,
-                    textColor=rl_colors.HexColor("#6b7280"),
-                )
-                h2_style = ParagraphStyle(
-                    "UsrH2", parent=styles["Heading2"], fontSize=12,
-                    spaceBefore=10, spaceAfter=4,
-                )
-                story = [
-                    Paragraph(title, styles["Title"]),
-                    Paragraph(subtitle, body_style),
-                    Spacer(1, 8),
-                    Paragraph("Summary", h2_style),
-                ]
-                kv_rows = [
-                    ["Total tokens", _num(data.get("total_tokens", 0))],
-                    ["Prompt tokens", _num(data.get("total_prompt_tokens", 0))],
-                    ["Completion tokens", _num(data.get("total_completion_tokens", 0))],
-                    ["Tokens (7d / 30d)", f"{_num(data.get('tokens_last_7d', 0))} / {_num(data.get('tokens_last_30d', 0))}"],
-                    ["WebUI / API tokens", f"{_num(sb.get('webui_tokens', 0))} / {_num(sb.get('api_tokens', 0))}"],
-                    ["Energy (kWh)", str(data.get("total_energy_kwh", 0))],
-                    ["CO2 (g)", str(data.get("total_co2_g", 0))],
-                ]
-                kv_table = Table(kv_rows, colWidths=[70 * mm, 100 * mm])
-                kv_table.setStyle(TableStyle([
-                    ("GRID", (0, 0), (-1, -1), 0.4, rl_colors.HexColor("#e5e7eb")),
-                    ("BACKGROUND", (0, 0), (0, -1), rl_colors.HexColor("#f3f4f6")),
-                    ("FONTSIZE", (0, 0), (-1, -1), 8.5),
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 5),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-                ]))
-                story.append(kv_table)
-                story.append(PageBreak())
-
-                # One chart per page, scaled to the printable width.
-                page_width = A4[0] - 32 * mm
-                for c_title, c_png in chart_items:
-                    story.append(Paragraph(c_title, h2_style))
-                    try:
-                        img = RLImage(_io.BytesIO(c_png))
-                        # Preserve aspect ratio, clamp to page width.
-                        ratio = img.imageHeight / float(img.imageWidth or 1)
-                        img.drawWidth = page_width
-                        img.drawHeight = page_width * ratio
-                        story.append(img)
-                    except Exception:
-                        pass
-                    story.append(Spacer(1, 6))
-                    story.append(PageBreak())
-
-                docpdf.build(story)
-                content = pdf_buf.getvalue()
-            except Exception as e:
-                trace_exception(e)
-                content = None  # fall through to helper path
-
-        if content is None:
-            if html_to_pdf_bytes is None and md_to_pdf_bytes is None:
-                raise HTTPException(status_code=501, detail="PDF export is unavailable (no PDF engine).")
-            html = _build_html()
-            try:
-                content = html_to_pdf_bytes(html) if html_to_pdf_bytes else md_to_pdf_bytes(html)
-            except Exception as e:
-                try:
-                    content = html_to_pdf_bytes(html)
-                except Exception:
-                    trace_exception(e)
-                    raise HTTPException(status_code=500, detail=f"PDF generation failed: {e}")
-
+        if html_to_pdf_bytes is None:
+            raise HTTPException(status_code=501, detail="PDF export is unavailable (no PDF engine).")
+        try:
+            content = html_to_pdf_bytes(report_html)
+        except Exception as e:
+            trace_exception(e)
+            raise HTTPException(status_code=500, detail=f"PDF generation failed: {e}")
         return _Resp(
             content=content,
             media_type="application/pdf",

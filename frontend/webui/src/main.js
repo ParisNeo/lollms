@@ -1,7 +1,9 @@
+
 import { createApp } from 'vue';
 import { createPinia } from 'pinia';
 import App from './App.vue';
 import router from './router';
+import { downloadBlob } from './services/api';
 import './assets/css/main.css';
 
 // Explicitly import all vibes to ensure they are bundled and not tree-shaken
@@ -18,7 +20,7 @@ import '@/assets/css/vibes/sunset.css';
 import '@/assets/css/vibes/lavender.css';
 import '@/assets/css/vibes/monochrome.css';
 
-// NEW: Import Chart.js components
+// Import and register Chart.js components
 import {
   Chart as ChartJS,
   Title,
@@ -32,7 +34,6 @@ import {
   ArcElement
 } from 'chart.js';
 
-// NEW: Register Chart.js components
 ChartJS.register(
   Title,
   Tooltip,
@@ -45,10 +46,48 @@ ChartJS.register(
   ArcElement
 );
 
-
 const app = createApp(App);
 
 app.use(createPinia());
 app.use(router);
+
+/**
+ * Global download delegator.
+ *
+ * Many places in the app render artefact download links as plain
+ * <a href="/api/discussions/{id}/artefacts/{title}/download">. A raw anchor
+ * navigation does NOT carry the JWT Authorization header, so the backend
+ * answers 401 {"detail":"Not authenticated"} - the exact failure users see
+ * when clicking a generated memo/download.
+ *
+ * This single delegated listener intercepts those clicks, prevents the raw
+ * navigation, and routes the request through the authenticated downloadBlob
+ * helper (which attaches the Bearer token and triggers a proper blob save).
+ * Because it is delegated at the document level, it transparently covers every
+ * artefact link - markdown-rendered, memo cards, chat bubbles, etc. - without
+ * requiring each component to migrate to a click handler.
+ */
+document.addEventListener('click', (event) => {
+  const anchor = event.target.closest('a[href]');
+  if (!anchor) return;
+
+  const href = anchor.getAttribute('href') || '';
+  // Only intercept artefact download endpoints (relative or same-origin).
+  if (!href.includes('/artefacts/') || !href.includes('/download')) return;
+
+  // Let users force-download via modifiers (e.g. right-click / ctrl-click).
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.button !== 0) return;
+
+  event.preventDefault();
+
+  const url = new URL(href, window.location.origin);
+  const path = url.pathname + url.search;
+  const filename = anchor.getAttribute('download')
+    || decodeURIComponent(path.split('/').slice(-2, -1)[0] || 'download');
+
+  downloadBlob(path, filename).catch((err) => {
+    console.error('[download] authenticated fetch failed:', err);
+  });
+});
 
 app.mount('#app');

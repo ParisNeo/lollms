@@ -46,7 +46,11 @@ const isSidebarPinned = computed(() => uiStore.isSidebarPinned);
 const logoSrc = computed(() => authStore.welcome_logo_url || logoDefault);
 
 const isTtsConfigured = computed(() => !!user.value?.tts_binding_model_name || (Array.isArray(dataStore.availableTtsModels) && dataStore.availableTtsModels.length > 0));
-const isVoicesStudioAvailable = computed(() => isTtsConfigured.value);
+const isSttConfigured = computed(() => !!user.value?.stt_binding_model_name || (Array.isArray(dataStore.availableSttModels) && dataStore.availableSttModels.length > 0));
+// Voices Studio hosts TTS synthesis, voice cloning, STT transcription AND
+// audio-to-audio translation — so it must appear when EITHER a TTS or an STT
+// engine is configured (the view renders the modes each engine supports).
+const isVoicesStudioAvailable = computed(() => isTtsConfigured.value || isSttConfigured.value);
 const isImageStudioAvailable = computed(() => !!user.value?.tti_binding_model_name || (Array.isArray(dataStore.availableTtiModels) && dataStore.availableTtiModels.length > 0));
 const isMusicStudioAvailable = computed(() => !!user.value?.ttm_binding_model_name || (Array.isArray(dataStore.availableTtmModels) && dataStore.availableTtmModels.length > 0));
 

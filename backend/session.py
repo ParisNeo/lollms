@@ -45,6 +45,10 @@ from backend.config import (
 )
 from backend.settings import settings
 from backend.security import create_access_token
+from backend.resource_coordination import (
+    request_capacity as _coord_request_capacity,
+    mark_used as _coord_mark_used,
+)
 
 try:
     import safe_store
@@ -1587,6 +1591,37 @@ def build_lollms_client_from_params(
                         client_init_params["tools_model_profiles"],
                     )
 
+        # ── Resource-coordination pre-capture ───────────────────────────────
+        # Record the ENGINE ``binding_name`` of every modality this build is
+        # about to lazily load (``load_llm`` / ``load_tti`` / …). Bindings
+        # register themselves under that exact name in the lollms_client
+        # process-wide ResourceManager, so the *alias* is not the right key.
+        # Captured BEFORE ``db.close()`` because we need one lookup per
+        # modality; used afterwards for proactive ``ensure_capacity`` calls.
+        _pending_load_engines: list[str] = []
+        if load_llm and primary_binding is not None and getattr(primary_binding, "name", None):
+            _pending_load_engines.append(primary_binding.name)
+        if load_tti and target_tti_alias:
+            _b = db.query(DBTTIBinding).filter(DBTTIBinding.alias == target_tti_alias).first()
+            if _b is not None and getattr(_b, "name", None):
+                _pending_load_engines.append(_b.name)
+        if load_tts and target_tts_alias:
+            _b = db.query(DBTTSBinding).filter(DBTTSBinding.alias == target_tts_alias).first()
+            if _b is not None and getattr(_b, "name", None):
+                _pending_load_engines.append(_b.name)
+        if load_stt and target_stt_alias:
+            _b = db.query(DBSTTBinding).filter(DBSTTBinding.alias == target_stt_alias).first()
+            if _b is not None and getattr(_b, "name", None):
+                _pending_load_engines.append(_b.name)
+        if load_ttv and target_ttv_alias:
+            _b = db.query(DBTTVBinding).filter(DBTTVBinding.alias == target_ttv_alias).first()
+            if _b is not None and getattr(_b, "name", None):
+                _pending_load_engines.append(_b.name)
+        if load_ttm and target_ttm_alias:
+            _b = db.query(DBTTMBinding).filter(DBTTMBinding.alias == target_ttm_alias).first()
+            if _b is not None and getattr(_b, "name", None):
+                _pending_load_engines.append(_b.name)
+
         # Everything that needs the database is done. Release the connection NOW so a slow
         # model load can't hold a pool slot (the outer finally closing again is harmless).
         db.close()
@@ -1634,6 +1669,11 @@ def build_lollms_client_from_params(
                 # calls set_forced_ctx_size(active_ctx), which restarts the
                 # llama-server binding when its running ctx differs.
                 _configure_client(lc, active_ctx, runtime)
+                # Refresh the idle timers on every modality resolved into this
+                # cached client, so the resource manager keeps this binding
+                # resident for the current burst of requests. Best-effort.
+                for _engine in _pending_load_engines:
+                    _coord_mark_used(_engine)
                 if callback:
                     callback("⚡ Universal Engine cached - Instant access enabled.", 28, {})
                 return lc
@@ -1654,15 +1694,30 @@ def build_lollms_client_from_params(
                     # resolved ctx on the cached client so a stale window can
                     # never leak into a new request.
                     _configure_client(lc, active_ctx, runtime)
+                    for _engine in _pending_load_engines:
+                        _coord_mark_used(_engine)
                     return lc
 
                 try:
+                    # ── Resource coordination (best-effort) ───────────────────
+                    # A fresh LollmsClient build lazily loads every modality
+                    # flagged load_X=True. Before we trigger that load, ask idle
+                    # lower-priority holders to release VRAM/RAM so the new
+                    # binding can allocate. LLM (CRITICAL tier) is protected by
+                    # default; only a CRITICAL requester can evict it. This is
+                    # a no-op when the resource manager is unavailable.
+                    for _engine in _pending_load_engines:
+                        _coord_request_capacity(_engine)
                     lc = LollmsClient(**registry_payload, callback=callback)
                     # Post-construction: push forced ctx + runtime params onto the
                     # live binding (the client's default model is the profile
                     # marked is_default=True in llm_model_profiles).
                     _configure_client(lc, active_ctx, runtime)
                     _registry_put(registry_key, lc)
+                    # Successfully loaded → refresh idle timers on every loaded
+                    # engine so they are not auto-released mid-conversation.
+                    for _engine in _pending_load_engines:
+                        _coord_mark_used(_engine)
                     return lc
                 except Exception as engine_err:
                     binding_alias_to_show = target_binding_alias or 'N/A'

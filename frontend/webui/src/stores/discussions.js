@@ -341,9 +341,10 @@ export const useDiscussionsStore = defineStore('discussions', () => {
         }
     }
 
-    async function transcribeAudio(audioBlob) {
+    async function transcribeAudio(audioBlob, language = null) {
         const formData = new FormData();
         formData.append('file', audioBlob, 'recording.wav');
+        if (language) formData.append('language', language);
         try {
             const response = await apiClient.post('/api/discussions/stt', formData, {
                 headers: { 'Content-Type': 'multipart/form-data' },
@@ -356,6 +357,29 @@ export const useDiscussionsStore = defineStore('discussions', () => {
         }
     }
     
+    async function transcribeAudioDiarized(audioBlob, voiceSamples = [], language = null) {
+        const formData = new FormData();
+        formData.append('file', audioBlob, 'meeting_recording.wav');
+        for (const sample of voiceSamples) {
+            formData.append('voice_samples', sample, sample.name || 'sample.wav');
+        }
+        if (language) formData.append('language', language);
+        try {
+            const response = await apiClient.post('/api/discussions/stt/diarize', formData, {
+                headers: { 'Content-Type': 'multipart/form-data' },
+            });
+            const data = response.data || {};
+            return {
+                text: data.text || '',
+                segments: Array.isArray(data.segments) ? data.segments : [],
+            };
+        } catch (error) {
+            uiStore.addNotification('Diarized transcription failed.', 'error');
+            console.error('STT Diarization Error:', error);
+            return { text: '', segments: [] };
+        }
+    }
+
     function playAudio(messageId, audioElement) {
         if (currentPlayingAudio.value.audio && currentPlayingAudio.value.audio !== audioElement) {
             currentPlayingAudio.value.audio.pause();
@@ -700,6 +724,7 @@ export const useDiscussionsStore = defineStore('discussions', () => {
         generateTTSRaw,
         generateTTSForMessage,
         transcribeAudio,
+        transcribeAudioDiarized,
         playAudio,
         onAudioPausedOrEnded,
         stopCurrentAudio,

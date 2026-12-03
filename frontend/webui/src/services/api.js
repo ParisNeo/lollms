@@ -100,7 +100,10 @@ export async function downloadBlob(url, filename = 'download') {
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
-        URL.revokeObjectURL(link.href);
+        // Revoke on the next tick: some browsers begin reading the blob
+        // asynchronously after the click, and a synchronous revoke can abort
+        // the download silently.
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     } catch (error) {
         console.error("Download failed:", error);
         // Fallback to throwing so UI stores can catch it and show a notification

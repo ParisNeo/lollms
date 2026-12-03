@@ -9,6 +9,7 @@ import { useDiscussionsStore } from '../stores/discussions';
 
 import PageViewLayout from '../components/layout/PageViewLayout.vue';
 import VoiceEditor from '../components/voices/VoiceEditor.vue';
+import MeetingMemo from '../components/voices/MeetingMemo.vue';
 
 // Icons
 import IconMicrophone from '../assets/icons/IconMicrophone.vue';
@@ -24,6 +25,7 @@ import IconCopy from '../assets/icons/IconCopy.vue';
 import IconCheckCircle from '../assets/icons/IconCheckCircle.vue';
 import IconArrowDownTray from '../assets/icons/IconArrowDownTray.vue';
 import IconArrowUpTray from '../assets/icons/IconArrowUpTray.vue';
+import IconDocumentText from '../assets/icons/IconDocumentText.vue';
 
 const voicesStore = useVoicesStore();
 const authStore = useAuthStore();
@@ -35,13 +37,37 @@ const { voices, isLoading } = storeToRefs(voicesStore);
 const { user } = storeToRefs(authStore);
 const { availableTtsModels } = storeToRefs(dataStore);
 
-// Active studio mode: 'generator' | 'library' | 'stt' | 'translation'
+// Active studio mode: 'generator' | 'library' | 'stt' | 'translation'.
+// Initial value is a placeholder; `watch(availableModes)` snaps it to the
+// first supported mode once the user's bindings are known.
 const activeMode = ref('generator');
+
 
 // Capability Flags
 const isTtsActive = computed(() => !!user.value?.tts_binding_model_name);
 const isSttActive = computed(() => !!user.value?.stt_binding_model_name);
 const hasNeither = computed(() => !isTtsActive.value && !isSttActive.value);
+// Speech-to-speech translation needs BOTH a TTS and an STT engine.
+const canTranslate = computed(() => isTtsActive.value && isSttActive.value);
+
+// The set of modes the current bindings actually support. The sidebar and the
+// main viewport are both driven by this list, so an STT-only install never
+// shows the TTS generator (or vice-versa), and the combined audio-to-audio
+// mode only appears when both engines are present.
+const availableModes = computed(() => {
+    const modes = [];
+    if (isTtsActive.value) {
+        modes.push('generator', 'library');
+    }
+    if (isSttActive.value) {
+        modes.push('stt', 'meeting');
+    }
+    if (canTranslate.value) {
+        modes.push('translation');
+    }
+    return modes;
+});
+
 
 // --- Mode 1: Interactive TTS Speech Generator Console State ---
 const synthText = ref('Welcome to LoLLMs Voices Studio. You can synthesize high-fidelity speech, craft voice cloning profiles, and transcribe audio.');
@@ -99,6 +125,20 @@ watch(
         synthSelectedVoiceId.value = newVoiceId;
         if (!s2sSelectedVoiceId.value) {
             s2sSelectedVoiceId.value = newVoiceId;
+        }
+    },
+    { immediate: true }
+);
+
+// Keep the active mode valid for the current bindings. Runs immediately and
+// whenever the user's TTS/STT bindings change (e.g. after configuring them),
+// so the viewport never sits on a mode the install cannot render.
+watch(
+    availableModes,
+    (modes) => {
+        if (modes.length === 0) return;
+        if (!modes.includes(activeMode.value)) {
+            activeMode.value = modes[0];
         }
     },
     { immediate: true }
@@ -411,9 +451,10 @@ onMounted(() => {
             </div>
 
             <div v-else class="h-full flex flex-col min-h-0 space-y-4">
-                <!-- Mode Switcher -->
+                <!-- Mode Switcher (only modes the active bindings support) -->
                 <div class="p-1 bg-gray-100 dark:bg-gray-800 rounded-xl flex flex-col gap-1 shrink-0">
                     <button 
+                        v-if="isTtsActive"
                         @click="activeMode = 'generator'" 
                         class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
                         :class="activeMode === 'generator' ? 'bg-white dark:bg-gray-700 text-blue-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -422,6 +463,7 @@ onMounted(() => {
                         <span>TTS Speech Studio</span>
                     </button>
                     <button 
+                        v-if="isTtsActive"
                         @click="activeMode = 'library'" 
                         class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
                         :class="activeMode === 'library' ? 'bg-white dark:bg-gray-700 text-blue-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -439,7 +481,16 @@ onMounted(() => {
                         <span>STT Transcribe</span>
                     </button>
                     <button 
-                        v-if="isTtsActive && isSttActive"
+                        v-if="isSttActive"
+                        @click="activeMode = 'meeting'" 
+                        class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
+                        :class="activeMode === 'meeting' ? 'bg-white dark:bg-gray-700 text-amber-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
+                    >
+                        <IconDocumentText class="w-4 h-4 text-amber-500" />
+                        <span>Meeting Memo</span>
+                    </button>
+                    <button 
+                        v-if="canTranslate"
                         @click="activeMode = 'translation'" 
                         class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
                         :class="activeMode === 'translation' ? 'bg-white dark:bg-gray-700 text-purple-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -450,7 +501,7 @@ onMounted(() => {
                 </div>
 
                 <!-- Voice Profiles List -->
-                <div class="flex-1 flex flex-col min-h-0">
+                <div v-if="isTtsActive" class="flex-1 flex flex-col min-h-0">
                     <button @click="showAddForm" class="w-full flex items-center space-x-3 text-left px-3 py-2 rounded-xl text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-900/40 transition-colors shrink-0">
                         <IconPlus class="w-4 h-4 shrink-0" />
                         <span>Add Voice Profile</span>
@@ -509,7 +560,7 @@ onMounted(() => {
             </div>
 
             <!-- Mode 1: TTS SPEECH GENERATION STUDIO -->
-            <div v-else-if="activeMode === 'generator'" class="p-6 h-full overflow-y-auto custom-scrollbar">
+            <div v-else-if="activeMode === 'generator' && isTtsActive" class="p-6 h-full overflow-y-auto custom-scrollbar">
                 <div class="max-w-4xl mx-auto space-y-6">
                     <div class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-6">
                         <div class="flex items-center justify-between border-b dark:border-gray-700 pb-4">
@@ -590,7 +641,7 @@ onMounted(() => {
             </div>
 
             <!-- Mode 2: VOICE CLONING & CUSTOM PROFILES LIBRARY -->
-            <div v-else-if="activeMode === 'library'" class="h-full flex flex-col overflow-hidden">
+            <div v-else-if="activeMode === 'library' && isTtsActive" class="h-full flex flex-col overflow-hidden">
                 <!-- Add New Voice Modal/Card -->
                 <div v-if="isAddFormVisible" class="p-6 h-full overflow-y-auto">
                     <div class="bg-white dark:bg-gray-800 p-6 rounded-3xl border dark:border-gray-700 shadow-xl space-y-6 max-w-3xl mx-auto">
@@ -658,7 +709,7 @@ onMounted(() => {
             </div>
 
             <!-- Mode 3: STT TRANSCRIPTION STUDIO -->
-            <div v-else-if="activeMode === 'stt'" class="p-6 h-full overflow-y-auto custom-scrollbar">
+            <div v-else-if="activeMode === 'stt' && isSttActive" class="p-6 h-full overflow-y-auto custom-scrollbar">
                 <div class="max-w-4xl mx-auto space-y-6">
                     <div class="bg-white dark:bg-gray-800 p-6 rounded-3xl border dark:border-gray-700 shadow-md space-y-4">
                         <div class="flex items-center justify-between border-b dark:border-gray-700 pb-3">
@@ -705,16 +756,25 @@ onMounted(() => {
                                     <IconCopy class="w-3.5 h-3.5" /> Copy Text
                                 </button>
                             </div>
-                            <div class="p-4 bg-gray-50 dark:bg-gray-900 rounded-xl border dark:border-gray-700 text-sm leading-relaxed whitespace-pre-wrap font-sans text-gray-800 dark:text-gray-200">
-                                {{ transcribedText }}
-                            </div>
+                            <textarea
+                                v-model="transcribedText"
+                                rows="10"
+                                class="w-full p-4 bg-gray-50 dark:bg-gray-900 rounded-xl border dark:border-gray-700 text-sm leading-relaxed font-sans text-gray-800 dark:text-gray-200 resize-y focus:outline-none focus:ring-2 focus:ring-teal-500/40"
+                                placeholder="Your editable transcript will appear here..."
+                            ></textarea>
+                            <p class="text-[10px] text-gray-400 italic">You can edit the transcript directly before copying or reusing it.</p>
                         </div>
                     </div>
                 </div>
             </div>
 
+            <!-- Mode 3b: MEETING MEMO (transcribe + editable + generate documents) -->
+            <div v-else-if="activeMode === 'meeting' && isSttActive" class="h-full overflow-hidden">
+                <MeetingMemo />
+            </div>
+
             <!-- Mode 4: AUDIO-TO-AUDIO TRANSLATION -->
-            <div v-else-if="activeMode === 'translation'" class="p-6 h-full overflow-y-auto custom-scrollbar">
+            <div v-else-if="activeMode === 'translation' && canTranslate" class="p-6 h-full overflow-y-auto custom-scrollbar">
                 <div class="max-w-4xl mx-auto space-y-6">
                     <div class="bg-white dark:bg-gray-800 p-6 rounded-3xl border dark:border-gray-700 shadow-md space-y-6">
                         <div class="border-b dark:border-gray-700 pb-3">
