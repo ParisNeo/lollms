@@ -1343,6 +1343,63 @@ def build_artefacts_router(router: APIRouter):
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Failed to create artefact from context: {e}")
 
+    @router.post("/{discussion_id}/workspace/{filename}")
+    async def upload_workspace_file(
+        discussion_id: str,
+        filename: str,
+        file: UploadFile = File(...),
+        current_user: UserAuthDetails = Depends(get_current_active_user),
+        db: Session = Depends(get_db)
+    ):
+        """
+        Write a raw file verbatim into the discussion's workspace under an
+        EXACT filename (e.g. ``viz_audio.wav``), overwriting any previous
+        copy.
+
+        This is the deterministic companion to ``serve_workspace_file``:
+        generated HTML that references a relative sibling asset (like a
+        bundled audio file) can rely on the asset existing at a known path,
+        regardless of how the artefact manager would otherwise rename or
+        version an imported file. Only the basename is honoured (no nested
+        directories), and path traversal is rejected.
+        """
+        from backend.session import get_user_discussion_assets_path
+
+        # Reject any path component: only a plain basename is allowed.
+        safe_name = os.path.basename(filename or "")
+        if not safe_name or safe_name in (".", "..") or "/" in safe_name or "\\" in safe_name:
+            raise HTTPException(status_code=400, detail="Invalid filename.")
+
+        discussion_obj, _, _, _ = await get_discussion_and_owner_for_request(
+            discussion_id, current_user, db, 'interact'
+        )
+        if discussion_obj is None:
+            raise HTTPException(status_code=404, detail="Discussion not found.")
+
+        workspace_path = get_user_discussion_assets_path(current_user.username) / discussion_id / "workspace_data"
+        workspace_path.mkdir(parents=True, exist_ok=True)
+
+        dest = (workspace_path / safe_name).resolve()
+        if not dest.is_relative_to(workspace_path.resolve()):
+            raise HTTPException(status_code=400, detail="Access denied.")
+
+        try:
+            data = await file.read()
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Could not read upload: {e}")
+
+        try:
+            with open(dest, "wb") as out:
+                out.write(data)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to write workspace file: {e}")
+
+        return {
+            "filename": safe_name,
+            "size": len(data),
+            "url": f"/api/discussions/{discussion_id}/workspace/{safe_name}",
+        }
+
     @router.get("/{discussion_id}/workspace/{file_path:path}")
     async def serve_workspace_file(
         discussion_id: str,
@@ -1350,7 +1407,7 @@ def build_artefacts_router(router: APIRouter):
         current_user: UserAuthDetails = Depends(get_current_active_user),
         db: Session = Depends(get_db)
     ):
-        """Serves raw files from the user's discussion workspace over HTTP.
+        """
 
         Read-only and jail-checked against the discussion's workspace roots so
         HTML artefacts opened in a real browser tab can resolve relative assets.
@@ -2017,10 +2074,10 @@ def build_artefacts_router(router: APIRouter):
             headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'}
         )
 
-    @router.get("/{discussion_id}/artefact", response_model=ArtefactInfo)
+    @router.get("/{discussion_id}/artefacts/{artefact_title}/info", response_model=ArtefactInfo)
     async def get_discussion_artefact_info(
         discussion_id: str,
-        artefact_title: str = Query(...),
+        artefact_title: str,
         version: Optional[int] = Query(None),
         current_user: UserAuthDetails = Depends(get_current_active_user),
         db: Session = Depends(get_db)
@@ -2104,13 +2161,16 @@ def build_artefacts_router(router: APIRouter):
         return _map_artefact_for_ui(artefact, discussion_id)
 
     @router.delete("/{discussion_id}/artefact", status_code=status.HTTP_200_OK)
+    @router.delete("/{discussion_id}/artefacts/{artefact_title}/delete")
     async def delete_discussion_artefact(
         discussion_id: str,
-        artefact_title: str = Query(...),
         current_user: UserAuthDetails = Depends(get_current_active_user),
-        db: Session = Depends(get_db)
+        db: Session = Depends(get_db),
+        artefact_title: Optional[str] = None,
     ):
-        title = unquote(artefact_title)
+        title = unquote(artefact_title) if artefact_title else ""
+        if not title:
+            raise HTTPException(status_code=400, detail="artefact_title is required.")
         discussion, _, _, _ = await get_discussion_and_owner_for_request(discussion_id, current_user, db, 'interact')
 
         try:

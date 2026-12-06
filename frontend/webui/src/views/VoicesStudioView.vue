@@ -10,6 +10,7 @@ import { useDiscussionsStore } from '../stores/discussions';
 import PageViewLayout from '../components/layout/PageViewLayout.vue';
 import VoiceEditor from '../components/voices/VoiceEditor.vue';
 import MeetingMemo from '../components/voices/MeetingMemo.vue';
+import TextVisualizer from '../components/voices/TextVisualizer.vue';
 
 // Icons
 import IconMicrophone from '../assets/icons/IconMicrophone.vue';
@@ -60,7 +61,7 @@ const availableModes = computed(() => {
         modes.push('generator', 'library');
     }
     if (isSttActive.value) {
-        modes.push('stt', 'meeting');
+        modes.push('stt', 'meeting', 'visualizer');
     }
     if (canTranslate.value) {
         modes.push('translation');
@@ -490,6 +491,15 @@ onMounted(() => {
                         <span>Meeting Memo</span>
                     </button>
                     <button 
+                        v-if="isSttActive"
+                        @click="activeMode = 'visualizer'" 
+                        class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
+                        :class="activeMode === 'visualizer' ? 'bg-white dark:bg-gray-700 text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
+                    >
+                        <IconSparkles class="w-4 h-4 text-indigo-500" />
+                        <span>Text Visualizer</span>
+                    </button>
+                    <button 
                         v-if="canTranslate"
                         @click="activeMode = 'translation'" 
                         class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
@@ -771,6 +781,11 @@ onMounted(() => {
             <!-- Mode 3b: MEETING MEMO (transcribe + editable + generate documents) -->
             <div v-else-if="activeMode === 'meeting' && isSttActive" class="h-full overflow-hidden">
                 <MeetingMemo />
+            </div>
+
+            <!-- Mode 3c: TEXT VISUALIZER (timestamped transcript → synced animated HTML) -->
+            <div v-else-if="activeMode === 'visualizer' && isSttActive" class="h-full overflow-hidden">
+                <TextVisualizer />
             </div>
 
             <!-- Mode 4: AUDIO-TO-AUDIO TRANSLATION -->

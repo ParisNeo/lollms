@@ -380,6 +380,26 @@ export const useDiscussionsStore = defineStore('discussions', () => {
         }
     }
 
+    async function transcribeTimestamped(audioBlob, language = null) {
+        const formData = new FormData();
+        formData.append('file', audioBlob, 'visualizer_audio.wav');
+        if (language) formData.append('language', language);
+        try {
+            const response = await apiClient.post('/api/discussions/stt/timestamps', formData, {
+                headers: { 'Content-Type': 'multipart/form-data' },
+            });
+            const data = response.data || {};
+            return {
+                text: data.text || '',
+                segments: Array.isArray(data.segments) ? data.segments : [],
+            };
+        } catch (error) {
+            uiStore.addNotification('Timestamped transcription failed.', 'error');
+            console.error('STT Timestamped Error:', error);
+            return { text: '', segments: [] };
+        }
+    }
+
     function playAudio(messageId, audioElement) {
         if (currentPlayingAudio.value.audio && currentPlayingAudio.value.audio !== audioElement) {
             currentPlayingAudio.value.audio.pause();
@@ -725,6 +745,7 @@ export const useDiscussionsStore = defineStore('discussions', () => {
         generateTTSForMessage,
         transcribeAudio,
         transcribeAudioDiarized,
+        transcribeTimestamped,
         playAudio,
         onAudioPausedOrEnded,
         stopCurrentAudio,

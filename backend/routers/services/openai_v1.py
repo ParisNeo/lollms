@@ -1661,6 +1661,11 @@ async def chat_completions(
 
                 generation_error = False
                 client_aborted = False
+                # Bound before the tools/streaming branch split so the metric
+                # block in ``finally`` can always read it. The tools path does
+                # not define it further down; only the pure-streaming path
+                # increments it via ``llm_callback``.
+                produced_chars = 0
                 try:
                     _prepare_generation(lc)
                     watcher_task = asyncio.ensure_future(watch_disconnect())
@@ -2072,7 +2077,6 @@ async def chat_completions(
 
                      # ── STREAMING PATH ────────────────────────────────────────────────────
                     in_reasoning = False
-                    produced_chars = 0
 
                     def llm_callback(chunk_text: str, msg_type: MSG_TYPE, **kwargs) -> bool:
                         nonlocal in_reasoning, produced_chars

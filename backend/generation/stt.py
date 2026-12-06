@@ -2,6 +2,7 @@
 # backend/routers/discussion/generation/stt.py
 import asyncio
 import os
+import re
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List
@@ -115,6 +116,171 @@ def _execute_diarization(stt_engine, audio_bytes: bytes, voice_samples=None, lan
     }
 
 
+def _execute_timestamped(stt_engine, audio_bytes: bytes, language: str = None):
+    """Transcribe ``audio_bytes`` into a flat list of timed segments.
+
+    Returns ``{"text": str, "segments": [{"start", "end", "text"}]}`` with
+    ``start``/``end`` expressed in **seconds** (float). This is the timestamping
+    primitive the Text Visualizer relies on to sync HTML animations to speech.
+
+    Strategy (ordered from most to least reliable across bindings):
+      1. **Timestamped text transcription** — the *universal* lollms_client
+         contract. ``transcribe_audio(..., timestamp=True,
+         time_granularity="milliseconds")`` is rendered through the shared
+         ``compose_transcript`` for EVERY binding and yields one fine-grained
+         ``[HH:MM:SS.mmm] text`` line per recognised phrase. This is the path we
+         want: it produces MANY segments, not one blob. Tried first because it
+         degrades gracefully and never collapses the whole clip into a single
+         turn (which is what the visualizer must avoid).
+      2. **Structured diarization** — only used as a fallback when the
+         timestamped text path returned nothing parseable. Native only on the
+         ``whisper`` binding; on other bindings diarization falls back to a
+         *single* whole-clip turn, so it must NOT run before the text path or it
+         would short-circuit and suppress the fine timing.
+      3. Final fallback: a single segment covering the whole clip.
+    """
+    # Strategy 1: timestamped text (universal + fine-grained).
+    for method_name in ("transcribe_audio", "transcribe"):
+        method = getattr(stt_engine, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            text = _call_timestamped_transcribe(method, audio_bytes, language)
+        except Exception:
+            continue
+        parsed = _parse_timestamped_lines(text)
+        if parsed:
+            return {
+                "text": "\n".join(p["text"] for p in parsed).strip(),
+                "segments": parsed,
+            }
+        # No timestamp prefixes but we did get some text: keep it so the
+        # visualizer can still degrade to a single paced segment.
+        if isinstance(text, str) and text.strip():
+            return {
+                "text": text.strip(),
+                "segments": [{"start": 0.0, "end": None, "text": text.strip()}],
+            }
+
+    # Strategy 2: structured diarization (native on whisper; whole-clip turn
+    # elsewhere). Only reached when the text path produced nothing usable.
+    for method_name in ("transcribe_audio_with_diarization", "diarize_audio", "diarize"):
+        method = getattr(stt_engine, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            raw = method(audio_bytes, language=language) if language else method(audio_bytes)
+        except TypeError:
+            try:
+                raw = method(audio_bytes)
+            except Exception:
+                continue
+        except Exception:
+            continue
+        normalized = _normalize_diarization_result(raw)
+        segments = _segments_from_diarization(normalized)
+        if segments:
+            return {
+                "text": normalized.get("text") or " ".join(s["text"] for s in segments).strip(),
+                "segments": segments,
+            }
+
+    # Strategy 3: absolute fallback.
+    text = _execute_transcription(stt_engine, audio_bytes, language)
+    return {
+        "text": text,
+        "segments": [{"start": 0.0, "end": None, "text": text}] if text else [],
+    }
+
+
+def _call_timestamped_transcribe(method, audio_bytes, language):
+    """Invoke an STT method requesting millisecond timestamps, with kwargs
+    fallbacks for engines that don't accept those tuning arguments."""
+    kwargs_options = [
+        {"timestamp": True, "time_granularity": "milliseconds"},
+        {"timestamp": True},
+        {},
+    ]
+    for kwargs in kwargs_options:
+        try:
+            call_kwargs = dict(kwargs)
+            if language:
+                call_kwargs["language"] = language
+            return method(audio_bytes, **call_kwargs)
+        except TypeError:
+            continue
+    return method(audio_bytes)
+
+
+def _segments_from_diarization(normalized: dict):
+    """Convert normalized diarization segments to the flat timed-segment shape,
+    coercing start/end to floats and dropping empty text."""
+    result = []
+    for seg in normalized.get("segments") or []:
+        text = (seg.get("text") or "").strip()
+        if not text:
+            continue
+        start = _coerce_seconds(seg.get("start"))
+        end = _coerce_seconds(seg.get("end"))
+        result.append({"start": start, "end": end, "text": text})
+    return result
+
+
+def _coerce_seconds(value):
+    """Coerce an engine timestamp (float seconds, or ``HH:MM:SS(.mmm)`` string)
+    into a float number of seconds. Returns 0.0 when unparseable."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return round(float(value), 3)
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if ":" in raw:
+        try:
+            parts = raw.split(":")
+            seconds = 0.0
+            for part in parts:
+                seconds = seconds * 60 + float(part)
+            return round(seconds, 3)
+        except (ValueError, TypeError):
+            return None
+    try:
+        return round(float(raw), 3)
+    except (ValueError, TypeError):
+        return None
+
+
+_TIMESTAMP_LINE_RE = re.compile(
+    r"^\s*\[?(\d{1,2}:\d{2}:\d{2}(?:[.,]\d{1,3})?)\]?\s*(.+)$"
+)
+
+
+def _parse_timestamped_lines(text):
+    """Parse ``[HH:MM:SS.mmm] sentence`` lines into timed segments.
+
+    Each segment's ``end`` is inferred from the next segment's ``start``; the
+    last segment is left open (``end=None``) so the visualizer can clamp it to
+    the audio duration.
+    """
+    if not isinstance(text, str):
+        return []
+    parsed = []
+    for line in text.splitlines():
+        match = _TIMESTAMP_LINE_RE.match(line)
+        if not match:
+            continue
+        start = _coerce_seconds(match.group(1).replace(",", "."))
+        body = match.group(2).strip()
+        if body and start is not None:
+            parsed.append({"start": start, "end": None, "text": body})
+    # Infer end from the following start.
+    for idx in range(len(parsed) - 1):
+        if parsed[idx]["end"] is None:
+            parsed[idx]["end"] = parsed[idx + 1]["start"]
+    return parsed
+
+
 def _normalize_diarization_result(raw):
     """Coerce a heterogeneous engine diarization result into the API shape."""
     if isinstance(raw, dict):
@@ -165,9 +331,8 @@ def build_stt_router(router: APIRouter):
         """
         loop = asyncio.get_running_loop()
         try:
-            lc = await loop.run_in_executor(
-                executor,
-                lambda: async_build_lollms_client_from_params(username=current_user.username, load_stt=True)
+            lc = await async_build_lollms_client_from_params(
+                username=current_user.username, load_stt=True
             )
             if not lc or not lc.stt:
                 raise HTTPException(status_code=400, detail="STT service is not configured for this user.")
@@ -201,9 +366,8 @@ def build_stt_router(router: APIRouter):
         """
         loop = asyncio.get_running_loop()
         try:
-            lc = await loop.run_in_executor(
-                executor,
-                lambda: async_build_lollms_client_from_params(username=current_user.username, load_stt=True)
+            lc = await async_build_lollms_client_from_params(
+                username=current_user.username, load_stt=True
             )
             if not lc or not lc.stt:
                 raise HTTPException(status_code=400, detail="STT service is not configured for this user.")
@@ -228,3 +392,38 @@ def build_stt_router(router: APIRouter):
             ASCIIColors.error(f"STT diarization failed: {e}")
             trace_exception(e)
             raise HTTPException(status_code=500, detail=f"STT diarization failed: {e}")
+
+    @router.post("/stt/timestamps")
+    async def speech_to_text_timestamps(
+        file: UploadFile = File(...),
+        language: str = Form(default=None),
+        current_user: UserAuthDetails = Depends(get_current_active_user)
+    ):
+        """
+        Transcribes audio into a flat list of **timed** segments
+        (``{start, end, text}`` in seconds). Used by the Text Visualizer to sync
+        HTML animations against the spoken content. No speaker labels are
+        produced — only timing — so this needs a mere STT binding.
+        """
+        loop = asyncio.get_running_loop()
+        try:
+            lc = await async_build_lollms_client_from_params(
+                username=current_user.username, load_stt=True
+            )
+            if not lc or not lc.stt:
+                raise HTTPException(status_code=400, detail="STT service is not configured for this user.")
+
+            audio_data = await file.read()
+
+            def _exec():
+                return _execute_timestamped(lc.stt, audio_data, language)
+
+            result = await loop.run_in_executor(executor, _exec)
+            return result
+
+        except HTTPException as e:
+            raise e
+        except Exception as e:
+            ASCIIColors.error(f"STT timestamped transcription failed: {e}")
+            trace_exception(e)
+            raise HTTPException(status_code=500, detail=f"STT timestamped transcription failed: {e}")

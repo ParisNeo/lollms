@@ -112,6 +112,29 @@ async function handleCopyDiscussion() {
 }
 
 const isRefreshingModels = ref(false);
+
+// Rebuilds every modality's available-model cache in parallel. While it runs,
+// `refreshBlocked` dims the profile rows, disables the refresh button, and
+// paints the amber glow ring on the panel so users know the menu is locked.
+async function handleRefreshModels() {
+    if (isRefreshingModels.value) return;
+    isRefreshingModels.value = true;
+    try {
+        await Promise.all([
+            dataStore.fetchAvailableLollmsModels(),
+            dataStore.fetchAvailableTtiModels(),
+            dataStore.fetchAvailableTtsModels(),
+            dataStore.fetchAvailableSttModels(),
+            dataStore.fetchAvailableTtvModels(),
+            dataStore.fetchAvailableTtmModels(),
+        ]);
+        uiStore.addNotification('Profiles refreshed.', 'success', 2000);
+    } catch (e) {
+        uiStore.addNotification('Failed to refresh model profiles.', 'error');
+    } finally {
+        isRefreshingModels.value = false;
+    }
+}
 const menuTriggerRef = ref(null);
 const menuFloatingRef = ref(null);
 const isSubmenuActive = ref(false);
@@ -326,6 +349,9 @@ const modelSelectorStatus = computed(() => {
 });
 
 const modelSelectorTooltip = computed(() => {
+    if (isRefreshingModels.value) {
+        return 'Refreshing profiles… selections are temporarily locked.';
+    }
     if (modelSelectorStatus.value === 'red') {
         return 'No LLM model selected. Please select a model profile to chat.';
     }
@@ -335,6 +361,13 @@ const modelSelectorTooltip = computed(() => {
     return 'All universal model profiles active and configured.';
 });
 
+// While a profile refresh is in flight, all selection rows are locked: the
+// consuming actions would race against the cache being rebuilt and could
+// persist a stale/duplicate preference. The menu body receives a dimmed,
+// non-interactive treatment plus a glow ring on the panel so the user
+// understands WHY nothing can be selected right now.
+const refreshBlocked = computed(() => isRefreshingModels.value);
+
 // Filtering Logic
 const filteredAvailableModels = computed(() => modelSearchTerm.value ? formattedAvailableModels.value.map(g => ({...g, items: g.items.filter(i => i.name.toLowerCase().includes(modelSearchTerm.value.toLowerCase()))})).filter(g => g.items.length > 0) : formattedAvailableModels.value);
 const filteredAvailableTtiModels = computed(() => ttiModelSearchTerm.value ? formattedAvailableTtiModels.value.map(g => ({...g, items: g.items.filter(i => i.name.toLowerCase().includes(ttiModelSearchTerm.value.toLowerCase()))})).filter(g => g.items.length > 0) : formattedAvailableTtiModels.value);
@@ -343,6 +376,7 @@ const filteredAvailableSttModels = computed(() => sttModelSearchTerm.value ? for
 const filteredAvailableTtvModels = computed(() => ttvModelSearchTerm.value ? formattedAvailableTtvModels.value.map(g => ({...g, items: g.items.filter(i => i.name.toLowerCase().includes(ttvModelSearchTerm.value.toLowerCase()))})).filter(g => g.items.length > 0) : formattedAvailableTtvModels.value);
 const filteredAvailableTtmModels = computed(() => ttmModelSearchTerm.value ? formattedAvailableTtmModels.value.map(g => ({...g, items: g.items.filter(i => i.name.toLowerCase().includes(ttmModelSearchTerm.value.toLowerCase()))})).filter(g => g.items.length > 0) : formattedAvailableTtmModels.value);
 const filteredAvailablePersonalities = computed(() => personalitySearchTerm.value ? availablePersonalities.value.map(g => ({...g, items: g.items.filter(i => i.name.toLowerCase().includes(personalitySearchTerm.value.toLowerCase()))})).filter(g => g.items.length > 0) : availablePersonalities.value);
+
 
 function selectModel(id) { 
     activeModelName.value = id; 
@@ -401,21 +435,6 @@ onUnmounted(() => {
     eventBusOff('close-all-dropdowns');
     clearTimeout(closeTimer);
 });
-async function handleRefreshModels() {
-    isRefreshingModels.value = true;
-    try {
-        await Promise.allSettled([
-            dataStore.refreshAllModels(),
-            dataStore.fetchPersonalities(),
-            loadActivePersona(),
-        ]);
-        uiStore.addNotification('Models, binding profiles, and personalities refreshed.', 'success');
-    } catch (e) {
-        uiStore.addNotification('Failed to refresh models.', 'error');
-    } finally {
-        isRefreshingModels.value = false;
-    }
-}
 </script>
 
 <template>
@@ -453,9 +472,9 @@ async function handleRefreshModels() {
              </div>
         </router-link>
 
-        <div class="h-6 w-px bg-gray-200 dark:border-gray-700 hidden sm:block"></div>
-
-        <!-- Clean, Single-Avatar Status-Aware Universal Model Selector -->
+        <!-- Clean, Single-Avatar Status-Aware Universal Model Selector
+             (anchored immediately after the logo so the model list lives on the
+             LEFT of the header, not drifting toward the center) -->
         <div class="relative" v-if="user">
             <button ref="menuTriggerRef" @click="isMenuOpen = !isMenuOpen" 
                 class="flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl transition-all group border shadow-xs active:scale-95"
@@ -507,12 +526,21 @@ async function handleRefreshModels() {
                         ref="menuFloatingRef" 
                         :style="floatingStyles" 
                         v-on-click-outside="() => { isMenuOpen = false; isSubmenuActive = false; }"
-                        class="z-[60] w-72 origin-top-left rounded-xl bg-white dark:bg-gray-800 shadow-2xl ring-1 ring-black ring-opacity-5 dark:ring-gray-700 focus:outline-none py-1 flex flex-col max-h-[85vh] border dark:border-gray-700 overflow-hidden"
+                        class="z-[60] w-72 origin-top-left rounded-xl bg-white dark:bg-gray-800 shadow-2xl ring-1 ring-black ring-opacity-5 dark:ring-gray-700 focus:outline-none py-1 flex flex-col max-h-[85vh] border dark:border-gray-700 overflow-hidden transition-all duration-300"
+                        :class="refreshBlocked ? 'ring-2 ring-amber-400/80 shadow-[0_0_28px_rgba(251,191,36,0.55)]' : ''"
                     >
-                         <button @click="handleRefreshModels" class="menu-item flex items-center gap-3 border-b dark:border-gray-700 mb-1 py-3 px-4 hover:bg-gray-50 dark:hover:bg-gray-700" :disabled="isRefreshingModels">
+                         <button @click="handleRefreshModels" class="menu-item flex items-center gap-3 border-b dark:border-gray-700 mb-1 py-3 px-4 hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-60 disabled:cursor-not-allowed" :disabled="isRefreshingModels">
                             <IconRefresh class="h-4 w-4 text-primary" :class="{'animate-spin': isRefreshingModels}" />
-                            <span class="font-bold text-xs uppercase tracking-wider text-gray-600 dark:text-gray-300">Refresh Profiles</span>
+                            <span class="font-bold text-xs uppercase tracking-wider text-gray-600 dark:text-gray-300">
+                                {{ isRefreshingModels ? 'Refreshing…' : 'Refresh Profiles' }}
+                            </span>
                          </button>
+
+                         <!-- Profile rows: locked + dimmed while a refresh runs so no
+                              stale selection can be persisted against a cache that
+                              is being rebuilt. -->
+                         <div class="relative flex flex-col" :class="refreshBlocked ? 'opacity-50' : ''">
+                            <div v-if="refreshBlocked" class="absolute inset-0 z-30 cursor-not-allowed" title="Refreshing profiles… please wait"></div>
 
                          <!-- LLM Model Profile Submenu -->
                          <DropdownSubmenu 
@@ -770,10 +798,14 @@ async function handleRefreshModels() {
                                 </div>
                             </div>
                          </DropdownSubmenu>
+                            <!-- End locked profile-rows wrapper -->
+                         </div>
                      </div>
                 </Transition>
              </Teleport>
         </div>
+
+        <div class="h-6 w-px bg-gray-200 dark:border-gray-700 hidden sm:block"></div>
     </div>
 
     <!-- Center: Dynamic Portal -->
