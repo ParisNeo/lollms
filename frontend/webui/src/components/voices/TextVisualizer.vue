@@ -53,6 +53,7 @@ const {
     transcript,
     segments: timedSegments,
     transcribe,
+    stopTranscription,
 } = useVoiceTranscription();
 
 const sourceAudioUploaded = ref(false);
@@ -781,11 +782,22 @@ watch(() => previewArtefact.value?.updated_at, () => {
                                     <audio :src="recordedAudioUrl" controls class="w-full h-8"></audio>
                                 </div>
 
-                                <!-- Live transcription progress bar -->
+                                <!-- Live transcription progress bar + Stop -->
                                 <div v-if="isTranscribing || (transcribeProgress > 0 && transcribeProgress < 100)" class="space-y-1">
-                                    <div class="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider">
-                                        <span class="text-indigo-500">{{ transcribeStage || 'Transcribing…' }}</span>
-                                        <span class="text-gray-400">{{ Math.round(transcribeProgress) }}%</span>
+                                    <div class="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider gap-2">
+                                        <span class="text-indigo-500 truncate">{{ transcribeStage || 'Transcribing…' }}</span>
+                                        <div class="flex items-center gap-2 shrink-0">
+                                            <span class="text-gray-400">{{ Math.round(transcribeProgress) }}%</span>
+                                            <button
+                                                v-if="isTranscribing"
+                                                @click="stopTranscription"
+                                                class="btn btn-danger btn-xs flex items-center gap-1"
+                                                title="Stop transcription"
+                                            >
+                                                <IconStopCircle class="w-3 h-3" />
+                                                <span>Stop</span>
+                                            </button>
+                                        </div>
                                     </div>
                                     <div class="w-full h-2 rounded-full bg-gray-200 dark:bg-gray-700 overflow-hidden">
                                         <div

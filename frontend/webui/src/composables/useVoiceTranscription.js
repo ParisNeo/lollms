@@ -24,6 +24,9 @@ export function useVoiceTranscription() {
     const progress = ref(0);          // 0..100
     const progressStage = ref('');
     const error = ref('');
+    // Controller for the in-flight STT job so the UI can cancel it.
+    const transcribeAbort = ref(null);
+    const isCancelled = ref(false);
 
     // --- Result state ---
     const transcript = ref('');
@@ -89,6 +92,23 @@ export function useVoiceTranscription() {
         progress.value = 0;
         progressStage.value = '';
         error.value = '';
+        isCancelled.value = false;
+    }
+
+    /**
+     * Cancel the in-flight transcription. Aborts the polling loop in the store
+     * so the UI stops waiting immediately. The background STT thread may keep
+     * running server-side, but its result is discarded and never applied.
+     */
+    function stopTranscription() {
+        if (transcribeAbort.value) {
+            isCancelled.value = true;
+            try { transcribeAbort.value.abort(); } catch (_) { /* noop */ }
+            transcribeAbort.value = null;
+        }
+        isTranscribing.value = false;
+        progressStage.value = 'Cancelled';
+        progress.value = 0;
     }
 
     function _formatDiarized(result) {
@@ -122,13 +142,17 @@ export function useVoiceTranscription() {
         progress.value = 0;
         progressStage.value = 'Starting…';
         error.value = '';
+        isCancelled.value = false;
         transcript.value = '';
         segments.value = [];
+        const controller = new AbortController();
+        transcribeAbort.value = controller;
         try {
             const result = await voicesStore.transcribeJob(recordedAudioBlob.value, {
                 mode,
                 language,
                 voiceSamples,
+                signal: controller.signal,
                 onProgress: ({ fraction, stage }) => {
                     // Reserve the first 4% for the upload/queue phase so the
                     // bar starts moving before the engine reports its first
@@ -163,6 +187,12 @@ export function useVoiceTranscription() {
             }
             return { text: transcript.value, segments: segments.value };
         } catch (e) {
+            // A user-initiated cancel is not an error: discard silently.
+            if (e?.name === 'AbortError' || isCancelled.value) {
+                progressStage.value = 'Cancelled';
+                progress.value = 0;
+                return { text: '', segments: [], cancelled: true };
+            }
             error.value = e?.message || 'Transcription failed.';
             console.error('[useVoiceTranscription] STT job failed:', e);
             // Surface the real error instead of failing silently.
@@ -170,6 +200,7 @@ export function useVoiceTranscription() {
             return { text: '', segments: [] };
         } finally {
             isTranscribing.value = false;
+            transcribeAbort.value = null;
         }
     }
 
@@ -193,5 +224,7 @@ export function useVoiceTranscription() {
         transcript,
         segments,
         transcribe,
+        stopTranscription,
+        isCancelled,
     };
 }

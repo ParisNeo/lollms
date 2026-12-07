@@ -268,30 +268,42 @@ export const useVoicesStore = defineStore('voices', () => {
         language = null,
         voiceSamples = [],
         onProgress = null,
+        signal = null,
         pollIntervalMs = 900,
         timeoutMs = 30 * 60 * 1000,
     } = {}) {
         const path = STT_JOB_PATH[mode] || STT_JOB_PATH.text;
         const formData = buildSttForm(audioBlob, language, mode === 'diarize' ? voiceSamples : []);
+        const throwIfAborted = () => {
+            if (signal && signal.aborted) {
+                const err = new Error('Transcription cancelled.');
+                err.name = 'AbortError';
+                throw err;
+            }
+        };
+        throwIfAborted();
         // Starting the job returns instantly (202); the heavy work runs in a
         // background thread, so a short timeout is safe here.
         const startResp = await apiClient.post(path, formData, {
             headers: { 'Content-Type': 'multipart/form-data' },
             timeout: 120000,
+            signal: signal || undefined,
         });
         const jobId = startResp.data?.job_id;
         if (!jobId) throw new Error('Transcription job was not created.');
 
         const startedAt = Date.now();
-        // Poll until completed/failed or the hard cap is reached.
+        // Poll until completed/failed, cancelled by the caller, or the hard cap.
         // A 404 right after creation can occur if the worker already finished
         // and the TTL pruned it — treat a missing job after grace as an error.
         while (true) {
+            throwIfAborted();
             if (Date.now() - startedAt > timeoutMs) {
                 throw new Error('Transcription timed out.');
             }
             const pollResp = await apiClient.get(`/api/voices-studio/stt/jobs/${jobId}`, {
                 timeout: 30000,
+                signal: signal || undefined,
             });
             const job = pollResp.data || {};
             if (typeof onProgress === 'function') {
