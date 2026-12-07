@@ -1258,13 +1258,23 @@ async def get_binding_models(binding_id: int, current_admin: UserAuthDetails = D
     return _get_modality_models_list(binding, "llm")
 
 
+# Model-selection-only fields that must never appear in the per-model
+# configuration form. ``model_name`` is rendered by the dedicated Model picker;
+# surfacing it (or its companions) here leaks selection-tier fields into the
+# per-model config UI.
+_PROFILE_SCHEMA_EXCLUDED_FIELDS = frozenset({"model_name"})
+
+
 def _normalize_model_profile_fields(desc: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Normalizes a binding's ``description.yaml`` parameter groups into a stable
     UI contract for the dynamic per-model configuration form.
 
-    We merge ``model_input_parameters`` (minimal model-selection fields) and
-    ``model_profiles_input_parameters`` (the per-model launch knobs) — the same
-    tiers documented for custom model configuration — and present each field as::
+    ``model_profiles_input_parameters`` was deprecated in ``lollms_client``; the
+    per-model launch knobs now live in ``model_input_parameters`` (the same tier
+    that also carries the ``model_name`` selection field). We therefore emit
+    ``model_input_parameters`` and filter out selection-only fields
+    (``model_name``) so they do not leak into the per-model config UI. Each field
+    is presented as::
 
         { name, label, type, default, description, options, mandatory, group }
 
@@ -1279,6 +1289,10 @@ def _normalize_model_profile_fields(desc: Dict[str, Any]) -> List[Dict[str, Any]
                 continue
             name = spec.get("name")
             if not name or name in seen:
+                continue
+            # Skip selection-only fields (e.g. ``model_name``) — they belong to the
+            # Model picker, not the per-model configuration form.
+            if name in _PROFILE_SCHEMA_EXCLUDED_FIELDS:
                 continue
             seen.add(name)
             raw_type = (spec.get("type") or "str").lower()
@@ -1310,14 +1324,10 @@ def _normalize_model_profile_fields(desc: Dict[str, Any]) -> List[Dict[str, Any]
                 "group": group_name,
             })
 
-    # Only the per-model launch knobs (``model_profiles_input_parameters``) belong
-    # in a per-model configuration form. The ``model_input_parameters`` tier is the
-    # *model-selection* tier (``model_name`` + companions) — surfacing it here would
-    # leak selection-only fields into the per-model config UI, which is exactly the
-    # "leaked model configuration content" bug. ``model_name`` is rendered by the
-    # dedicated Model picker, and the rest of the selection tier is intentionally
-    # omitted.
-    _emit(desc.get("model_profiles_input_parameters"), "profile")
+    # ``model_input_parameters`` is the single tier carrying per-model knobs now
+    # that ``model_profiles_input_parameters`` is deprecated. It also carries the
+    # ``model_name`` selection field, which ``_emit`` filters out.
+    _emit(desc.get("model_input_parameters"), "profile")
     return merged
 
 
@@ -1331,9 +1341,10 @@ async def get_binding_model_profile_schema(
     """Returns the dynamic per-model configuration schema for a binding instance.
 
     Reads the binding's ``description.yaml`` (via ``get_binding_desc``) and exposes
-    ``model_input_parameters`` + ``model_profiles_input_parameters`` so the admin
-    profile builder can render ``int/float/bool/str/select/list`` fields for ANY
-    binding without hard-coding names.
+    the per-model launch knobs from ``model_input_parameters`` (``model_profiles_input_parameters``
+    is deprecated upstream) so the admin profile builder can render
+    ``int/float/bool/str/select/list`` fields for ANY binding without hard-coding names.
+    Selection-only fields (``model_name``) are filtered out.
     """
     mod = (modality or "llm").lower()
     binding_cls = DBLLMBinding

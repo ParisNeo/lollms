@@ -189,7 +189,7 @@ async def get_binding_model_profile_schema(binding_id, modality="llm", ...):
     return {"binding_id": ..., "modality": mod, "fields": fields, "count": len(fields)}
 ```
 
-`_normalize_model_profile_fields` merges **`model_profiles_input_parameters`** and **`model_input_parameters`** from `description.yaml` into a stable `{name, label, type, default, options, mandatory, group}` contract. `type` is one of `text · integer · float · boolean · select · list`.
+`_normalize_model_profile_fields` emits the per-model launch knobs from **`model_input_parameters`** (the `model_profiles_input_parameters` tier was deprecated in `lollms_client`) into a stable `{name, label, type, default, options, mandatory, group}` contract. Selection-only fields such as `model_name` are filtered out (they are rendered by the dedicated Model picker). `type` is one of `text · integer · float · boolean · select · list`.
 
 **Reference — file / function:**
 

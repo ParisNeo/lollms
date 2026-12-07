@@ -248,7 +248,18 @@ const canRunInBrowser = computed(() => {
 
 function runInBrowser() {
     if (!canRunInBrowser.value) return;
-    const url = `/api/discussions/${discussionsStore.currentDiscussionId}/artefacts/${encodeURIComponent(selectedArtefact.value.title)}/serve_html`;
+    // A fullscreen browser tab cannot send the Authorization header, so pass
+    // the JWT as a query token — the serve_html endpoint validates it and mints
+    // a scoped cookie that lets the document's relative sibling assets (audio,
+    // images, css, js) authenticate on the workspace file server. Without this
+    // the tab 401s (or loads with broken assets) even though the side-panel
+    // iframe previews correctly.
+    const discussionId = selectedArtefact.value.discussion_id || discussionsStore.currentDiscussionId;
+    const params = new URLSearchParams();
+    const token = localStorage.getItem('lollms-token');
+    if (token) params.set('token', token);
+    const qs = params.toString();
+    const url = `/api/discussions/${encodeURIComponent(discussionId)}/artefacts/${encodeURIComponent(selectedArtefact.value.title)}/serve_html${qs ? `?${qs}` : ''}`;
     window.open(url, '_blank');
 }
 

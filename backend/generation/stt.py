@@ -14,10 +14,29 @@ from backend.session import get_current_active_user, async_build_lollms_client_f
 from backend.models.user import UserAuthDetails
 
 
-def _call_transcribe(method, payload, language=None):
-    """Call an STT method, forwarding ``language`` only when it is provided and
-    the method actually accepts it (keeps compatibility with engines that do
-    not declare a ``language`` kwarg)."""
+def _call_transcribe(method, payload, language=None, progress_callback=None):
+    """Call an STT method, forwarding ``language`` / ``progress_callback`` only
+    when they are provided and the method actually accepts them (keeps
+    compatibility with engines that do not declare those kwargs)."""
+    # Progress callback is passed as a kwarg so engines that advertise it (the
+    # lollms_client base contract) surface per-chunk fractions to the caller.
+    kwargs = {}
+    if progress_callback is not None:
+        kwargs["progress_callback"] = progress_callback
+    if language:
+        kwargs["language"] = language
+    if kwargs:
+        try:
+            return method(payload, **kwargs)
+        except TypeError:
+            # The engine rejected at least one kwarg; retry without the
+            # optional progress channel first, then without language.
+            pass
+    if progress_callback is not None:
+        try:
+            return method(payload, progress_callback=progress_callback)
+        except TypeError:
+            pass
     if language:
         try:
             return method(payload, language=language)
@@ -26,13 +45,15 @@ def _call_transcribe(method, payload, language=None):
     return method(payload)
 
 
-def _execute_transcription(stt_engine, audio_bytes: bytes, language: str = None) -> str:
+def _execute_transcription(stt_engine, audio_bytes: bytes, language: str = None,
+                           progress_callback=None) -> str:
     """Transcribe raw ``audio_bytes`` using the given STT engine.
 
     Tries the in-memory helpers first (``transcribe_audio`` / ``transcribe``),
     then falls back to writing the bytes to a temp file and passing its path,
-    which is what several backends require. An optional ``language`` hint is
-    forwarded when the backend supports it.
+    which is what several backends require. An optional ``language`` hint and a
+    ``progress_callback`` (``fn(fraction, info)``) are forwarded when the
+    backend supports them.
     """
     in_memory_error = None
     for method_name in ("transcribe_audio", "transcribe"):
@@ -40,7 +61,7 @@ def _execute_transcription(stt_engine, audio_bytes: bytes, language: str = None)
         if not callable(method):
             continue
         try:
-            result = _call_transcribe(method, audio_bytes, language)
+            result = _call_transcribe(method, audio_bytes, language, progress_callback)
             return _coerce_transcript(result)
         except Exception as exc:
             in_memory_error = exc
@@ -56,7 +77,7 @@ def _execute_transcription(stt_engine, audio_bytes: bytes, language: str = None)
             if not callable(method):
                 continue
             try:
-                result = _call_transcribe(method, tmp_path, language)
+                result = _call_transcribe(method, tmp_path, language, progress_callback)
                 return _coerce_transcript(result)
             except Exception as exc:
                 in_memory_error = exc
@@ -81,13 +102,15 @@ def _coerce_transcript(result: Any) -> str:
     return str(result or "")
 
 
-def _execute_diarization(stt_engine, audio_bytes: bytes, voice_samples=None, language: str = None):
+def _execute_diarization(stt_engine, audio_bytes: bytes, voice_samples=None, language: str = None,
+                         progress_callback=None):
     """Transcribe ``audio_bytes`` into speaker-attributed segments.
 
     Returns ``{"text": str, "segments": [{"speaker", "start", "end", "text"}]}``.
     Prefers a native engine diarization helper; otherwise degrades to a single
     unnamed-speaker segment covering the whole clip. An optional ``language``
-    hint is forwarded when the backend supports it.
+    hint and a ``progress_callback`` are forwarded when the backend supports
+    them.
     """
     voice_samples = voice_samples or []
 
@@ -96,27 +119,33 @@ def _execute_diarization(stt_engine, audio_bytes: bytes, voice_samples=None, lan
         if not callable(method):
             continue
         for kwargs in (
+            {"voice_samples": voice_samples, "language": language, "progress_callback": progress_callback},
+            {"voice_samples": voice_samples, "progress_callback": progress_callback},
             {"voice_samples": voice_samples, "language": language} if language else {"voice_samples": voice_samples},
             {"voice_samples": voice_samples},
             {"language": language} if language else {},
             {},
         ):
+            # Drop None values so engines that reject an explicit None kwarg
+            # still work; ``progress_callback`` is a plain callable or None.
+            clean = {k: v for k, v in kwargs.items() if v is not None}
             try:
-                raw = method(audio_bytes, **kwargs)
+                raw = method(audio_bytes, **clean)
                 return _normalize_diarization_result(raw)
             except TypeError:
                 continue
             except Exception:
                 break
 
-    text = _execute_transcription(stt_engine, audio_bytes, language)
+    text = _execute_transcription(stt_engine, audio_bytes, language, progress_callback)
     return {
         "text": text,
         "segments": [{"speaker": "Speaker 1", "start": 0.0, "end": None, "text": text}],
     }
 
 
-def _execute_timestamped(stt_engine, audio_bytes: bytes, language: str = None):
+def _execute_timestamped(stt_engine, audio_bytes: bytes, language: str = None,
+                         progress_callback=None):
     """Transcribe ``audio_bytes`` into a flat list of timed segments.
 
     Returns ``{"text": str, "segments": [{"start", "end", "text"}]}`` with
@@ -145,7 +174,7 @@ def _execute_timestamped(stt_engine, audio_bytes: bytes, language: str = None):
         if not callable(method):
             continue
         try:
-            text = _call_timestamped_transcribe(method, audio_bytes, language)
+            text = _call_timestamped_transcribe(method, audio_bytes, language, progress_callback)
         except Exception:
             continue
         parsed = _parse_timestamped_lines(text)
@@ -169,7 +198,12 @@ def _execute_timestamped(stt_engine, audio_bytes: bytes, language: str = None):
         if not callable(method):
             continue
         try:
-            raw = method(audio_bytes, language=language) if language else method(audio_bytes)
+            call_kwargs = {}
+            if language:
+                call_kwargs["language"] = language
+            if progress_callback is not None:
+                call_kwargs["progress_callback"] = progress_callback
+            raw = method(audio_bytes, **call_kwargs)
         except TypeError:
             try:
                 raw = method(audio_bytes)
@@ -186,16 +220,20 @@ def _execute_timestamped(stt_engine, audio_bytes: bytes, language: str = None):
             }
 
     # Strategy 3: absolute fallback.
-    text = _execute_transcription(stt_engine, audio_bytes, language)
+    text = _execute_transcription(stt_engine, audio_bytes, language, progress_callback)
     return {
         "text": text,
         "segments": [{"start": 0.0, "end": None, "text": text}] if text else [],
     }
 
 
-def _call_timestamped_transcribe(method, audio_bytes, language):
+def _call_timestamped_transcribe(method, audio_bytes, language, progress_callback=None):
     """Invoke an STT method requesting millisecond timestamps, with kwargs
-    fallbacks for engines that don't accept those tuning arguments."""
+    fallbacks for engines that don't accept those tuning arguments.
+
+    ``progress_callback`` is threaded through every attempt so the engine can
+    report live per-chunk fractions for long audio.
+    """
     kwargs_options = [
         {"timestamp": True, "time_granularity": "milliseconds"},
         {"timestamp": True},
@@ -206,8 +244,20 @@ def _call_timestamped_transcribe(method, audio_bytes, language):
             call_kwargs = dict(kwargs)
             if language:
                 call_kwargs["language"] = language
+            if progress_callback is not None:
+                call_kwargs["progress_callback"] = progress_callback
             return method(audio_bytes, **call_kwargs)
         except TypeError:
+            # Some engines reject progress_callback; retry without it on the
+            # same tuning kwargs before dropping to the next tier.
+            if progress_callback is not None:
+                try:
+                    base = dict(kwargs)
+                    if language:
+                        base["language"] = language
+                    return method(audio_bytes, **base)
+                except TypeError:
+                    continue
             continue
     return method(audio_bytes)
 

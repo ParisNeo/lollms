@@ -1,9 +1,11 @@
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useDiscussionsStore } from '../../stores/discussions';
+import { useVoicesStore } from '../../stores/voices';
 import { useUiStore } from '../../stores/ui';
+import { useVoiceTranscription } from '../../composables/useVoiceTranscription';
 import apiClient from '../../services/api';
 
 import IconMicrophone from '../../assets/icons/IconMicrophone.vue';
@@ -20,18 +22,28 @@ import IconCheckCircle from '../../assets/icons/IconCheckCircle.vue';
 import IconEye from '../../assets/icons/IconEye.vue';
 
 const discussionsStore = useDiscussionsStore();
+const voicesStore = useVoicesStore();
 const uiStore = useUiStore();
 const { activeDiscussionArtefacts, messages, generationInProgress, currentDiscussionId } = storeToRefs(discussionsStore);
 
-// --- Recording & transcription state ---
-const mediaRecorder = ref(null);
-const audioChunks = ref([]);
-const isRecording = ref(false);
-const recordedAudioBlob = ref(null);
-const recordedAudioUrl = ref(null);
-const isTranscribing = ref(false);
-const transcript = ref('');
-const transcriptSegments = ref([]);
+// Shared recording + async-STT controller (real live progress bar).
+const {
+    isRecording,
+    recordedAudioBlob,
+    recordedAudioUrl,
+    toggleRecording: _toggleRecording,
+    handleFileUpload: _handleFileUpload,
+    isTranscribing,
+    progress: transcribeProgress,
+    progressStage: transcribeStage,
+    error: transcribeError,
+    isBusy,
+    transcript,
+    segments: transcriptSegments,
+    transcribe,
+} = useVoiceTranscription();
+
+// --- Meeting-specific state ---
 const enableDiarization = ref(false);
 const voiceSampleFiles = ref([]);
 const meetingTitle = ref('');
@@ -62,6 +74,10 @@ const MEMO_LANGUAGES = [
 const meetingDiscussionId = ref(null);
 const memoPrompt = ref('');
 const isSending = ref(false);
+// Titles of the artefacts materialized for the LLM to read from context.
+const transcriptArtefactTitle = ref('');
+const audioArtefactTitle = ref('');
+
 
 const artefacts = computed(() => {
     if (!Array.isArray(activeDiscussionArtefacts.value)) return [];
@@ -77,7 +93,25 @@ const artefacts = computed(() => {
 });
 
 const hasTranscript = computed(() => transcript.value.trim().length > 0);
-const isBusy = computed(() => isRecording.value || isTranscribing.value);
+
+/**
+ * Derive the real container extension from the recorded blob's MIME type so the
+ * audio artefact keeps its bytes intact (MediaRecorder yields webm/mp4, not wav).
+ */
+function audioExtensionForBlob(blobOrFile) {
+    const type = (blobOrFile && blobOrFile.type || '').toLowerCase();
+    if (type.includes('webm')) return 'webm';
+    if (type.includes('ogg')) return 'ogg';
+    if (type.includes('mp4') || type.includes('m4a') || type.includes('aac')) return 'm4a';
+    if (type.includes('mpeg') || type.includes('mp3')) return 'mp3';
+    if (type.includes('wav')) return 'wav';
+    const name = blobOrFile && blobOrFile.name;
+    if (name && name.includes('.')) {
+        const ext = name.split('.').pop().toLowerCase();
+        if (['webm', 'ogg', 'm4a', 'mp3', 'wav'].includes(ext)) return ext;
+    }
+    return 'webm';
+}
 
 const QUICK_FORMATS = [
     { label: 'Markdown', ext: 'md' },
@@ -88,46 +122,13 @@ const QUICK_FORMATS = [
 ];
 
 function toggleRecording() {
-    if (isRecording.value) stopRecording();
-    else startRecording();
-}
-
-async function startRecording() {
-    if (!navigator.mediaDevices?.getUserMedia) {
-        uiStore.addNotification('Microphone is not available on this device.', 'error');
-        return;
-    }
-    try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        mediaRecorder.value = new MediaRecorder(stream);
-        audioChunks.value = [];
-        mediaRecorder.value.ondataavailable = e => {
-            if (e.data.size > 0) audioChunks.value.push(e.data);
-        };
-        mediaRecorder.value.onstop = () => {
-            recordedAudioBlob.value = new Blob(audioChunks.value, { type: 'audio/wav' });
-            recordedAudioUrl.value = URL.createObjectURL(recordedAudioBlob.value);
-            stream.getTracks().forEach(t => t.stop());
-        };
-        mediaRecorder.value.start();
-        isRecording.value = true;
-    } catch (err) {
-        uiStore.addNotification('Microphone access denied.', 'error');
-    }
-}
-
-function stopRecording() {
-    if (mediaRecorder.value && isRecording.value) {
-        mediaRecorder.value.stop();
-        isRecording.value = false;
-    }
+    _toggleRecording();
 }
 
 function handleFileUpload(event) {
     const file = event.target.files[0];
     if (file) {
-        recordedAudioBlob.value = file;
-        recordedAudioUrl.value = URL.createObjectURL(file);
+        _handleFileUpload(file);
         if (!meetingTitle.value) {
             meetingTitle.value = file.name.replace(/\.[^.]+$/, '');
         }
@@ -145,49 +146,45 @@ async function runTranscription() {
         uiStore.addNotification('Record or upload a meeting audio first.', 'warning');
         return;
     }
-    isTranscribing.value = true;
-    transcript.value = '';
-    transcriptSegments.value = [];
-    try {
-        const lang = memoLanguage.value === 'auto' ? null : memoLanguage.value;
-        if (enableDiarization.value) {
-            const result = await discussionsStore.transcribeAudioDiarized(
-                recordedAudioBlob.value,
-                voiceSampleFiles.value,
-                lang
-            );
-            if (result && typeof result === 'object') {
-                transcript.value = formatDiarizedTranscript(result.segments, result.text);
-                transcriptSegments.value = Array.isArray(result.segments) ? result.segments : [];
-            } else if (typeof result === 'string') {
-                transcript.value = result;
-            }
-        } else {
-            const text = await discussionsStore.transcribeAudio(recordedAudioBlob.value, lang);
-            if (text) transcript.value = text;
-        }
-        if (!transcript.value) {
-            uiStore.addNotification('Transcription returned no text.', 'warning');
-        }
-    } finally {
-        isTranscribing.value = false;
+    const lang = memoLanguage.value === 'auto' ? null : memoLanguage.value;
+    // Async job pipeline with live progress (no HTTP timeout, no silent fail).
+    await transcribe({
+        mode: enableDiarization.value ? 'diarize' : 'text',
+        language: lang,
+        voiceSamples: voiceSampleFiles.value,
+    });
+    if (transcript.value) {
+        // Persist the meeting transcript + audio into the dedicated voice
+        // project workspace so the memo assistant can generate artefacts.
+        await ensureMeetingDiscussion();
+        await persistMemoArtefacts();
     }
 }
 
-function formatDiarizedTranscript(segments, fallbackText) {
-    if (!Array.isArray(segments) || segments.length === 0) {
-        return fallbackText || '';
+/**
+ * Materialize the transcript (and the original audio) as REAL artefacts in the
+ * project discussion and mark them FULL so the memo assistant reads them from
+ * context. This replaces pasting the transcript into the chat message.
+ */
+async function persistMemoArtefacts() {
+    const projectId = meetingDiscussionId.value || currentDiscussionId.value;
+    if (!projectId || !transcript.value.trim()) return;
+    const base = (meetingTitle.value || 'meeting').trim().replace(/[^\w.-]+/g, '_') || 'meeting';
+    try {
+        const result = await voicesStore.registerMemoArtefacts(projectId, {
+            transcript: transcript.value,
+            transcriptTitle: `${base}_transcript.md`,
+            audioBlob: recordedAudioBlob.value,
+            audioTitle: recordedAudioBlob.value ? `${base}_audio.${audioExtensionForBlob(recordedAudioBlob.value)}` : null,
+        });
+        transcriptArtefactTitle.value = result?.transcript || '';
+        audioArtefactTitle.value = result?.audio || '';
+        if (Array.isArray(result?.warnings)) {
+            result.warnings.forEach(w => uiStore.addNotification(w, 'warning'));
+        }
+    } catch (e) {
+        console.error('Failed to persist memo artefacts:', e);
     }
-    return segments
-        .map(seg => {
-            const label = seg.speaker || 'Speaker';
-            const body = (seg.text || '').trim();
-            const start = typeof seg.start === 'number' ? formatTimestamp(seg.start) : null;
-            const prefix = start ? `[${start}] ${label}` : label;
-            return body ? `${prefix}: ${body}` : `${prefix}:`;
-        })
-        .join('\n\n')
-        .trim();
 }
 
 function formatTimestamp(seconds) {
@@ -198,36 +195,45 @@ function formatTimestamp(seconds) {
 }
 
 /**
- * Ensure a dedicated discussion exists for this meeting so its artefacts are
- * grouped together and downloadable through the standard artefacts pipeline.
- * Resolves to the discussion id (created on demand).
+ * Ensure a dedicated meeting voice-project exists so its artefacts are grouped
+ * in the Voices Studio space and downloadable through the standard artefacts
+ * pipeline. Resolves to the project/discussion id (created on demand).
  */
 async function ensureMeetingDiscussion() {
     if (meetingDiscussionId.value) {
         if (currentDiscussionId.value !== meetingDiscussionId.value) {
-            await discussionsStore.selectDiscussion(meetingDiscussionId.value);
+            try { await discussionsStore.selectDiscussion(meetingDiscussionId.value); } catch (_) { /* noop */ }
         }
         return meetingDiscussionId.value;
     }
     const title = (meetingTitle.value || 'Meeting Memo').trim();
-    const response = await apiClient.post('/api/discussions', { group_id: null });
-    const discussion = response.data;
-    meetingDiscussionId.value = discussion.id;
-    discussionsStore.discussions[discussion.id] = discussion;
-    await discussionsStore.selectDiscussion(discussion.id);
+    const project = await voicesStore.createVoiceProject(title, 'meeting');
+    meetingDiscussionId.value = project.id;
     try {
-        await apiClient.put(`/api/discussions/${discussion.id}/title`, { title });
-    } catch (e) { /* non-fatal */ }
-    return discussion.id;
+        await discussionsStore.selectDiscussion(project.id);
+    } catch (_) { /* noop */ }
+    return project.id;
 }
 
+/**
+ * Build the memo instruction that references the transcript/audio artefacts.
+ *
+ * The transcript is NOT pasted here — it lives as a FULL-visible Markdown
+ * artefact (`transcriptArtefactTitle`) alongside the original audio artefact,
+ * so the model reads them from context and works against real workspace state.
+ */
 function buildMemoRequest(userInstruction) {
-    const transcriptBlock = transcript.value.trim();
     const languageInstruction = resolveLanguageInstruction();
+    const transcriptRef = transcriptArtefactTitle.value
+        ? `the loaded transcript artefact "${transcriptArtefactTitle.value}"`
+        : 'the loaded transcript artefact';
+    const audioRef = audioArtefactTitle.value
+        ? ` and the original audio artefact "${audioArtefactTitle.value}"`
+        : '';
     return (
-        `You are my meeting-memo assistant. Below is the (possibly diarized) transcript of a meeting titled "${meetingTitle.value || 'Untitled Meeting'}".\n\n` +
-        `=== MEETING TRANSCRIPT (editable source of truth) ===\n${transcriptBlock}\n=== END TRANSCRIPT ===\n\n` +
-        `Based on this transcript, ${userInstruction}${languageInstruction}`
+        `You are my meeting-memo assistant. The meeting is titled "${meetingTitle.value || 'Untitled Meeting'}".\n\n` +
+        `The meeting transcript is available as ${transcriptRef}${audioRef}, both loaded in your context.\n` +
+        `Use that transcript as the editable source of truth. Based on it, ${userInstruction}${languageInstruction}`
     );
 }
 
@@ -255,6 +261,9 @@ async function sendMemoRequest(userInstruction) {
     isSending.value = true;
     try {
         await ensureMeetingDiscussion();
+        // Always (re)materialize the CURRENT transcript as a FULL artefact so
+        // the model reads the latest edits from context, never stale text.
+        await persistMemoArtefacts();
         await discussionsStore.sendMessage({ prompt: buildMemoRequest(userInstruction) });
     } catch (e) {
         console.error(e);
@@ -313,15 +322,50 @@ async function downloadArtefact(art) {
     }
 }
 
+// --- Full-project bundle export (.lab) ---
+// True when the project holds at least one artefact worth bundling (audio,
+// transcript, or generated documents).
+const hasBundleSources = computed(() =>
+    Array.isArray(activeDiscussionArtefacts.value) && activeDiscussionArtefacts.value.length > 0
+);
+
+function collectBundlePaths() {
+    const paths = [];
+    const seen = new Set();
+    const list = Array.isArray(activeDiscussionArtefacts.value) ? activeDiscussionArtefacts.value : [];
+    list.forEach(art => {
+        if (!art || !art.title) return;
+        const hasExt = /\.[A-Za-z0-9]+$/.test(art.title);
+        const filename = hasExt ? art.title : `${art.title}${art.file_ext || ''}`;
+        const p = `workspace_data/${filename}`;
+        if (!seen.has(p)) { seen.add(p); paths.push(p); }
+    });
+    return paths;
+}
+
+async function downloadProjectBundle() {
+    const discId = meetingDiscussionId.value || currentDiscussionId.value;
+    if (!discId) return;
+    const paths = collectBundlePaths();
+    if (paths.length === 0) {
+        uiStore.addNotification('Nothing to bundle yet — transcribe or generate a document first.', 'warning');
+        return;
+    }
+    try {
+        await discussionsStore.exportLinkedBundle({
+            discussionId: discId,
+            paths,
+            includeVersions: false
+        });
+    } catch (error) {
+        console.error('Bundle export failed:', error);
+        uiStore.addNotification('Failed to export the bundle.', 'error');
+    }
+}
+
 watch(currentDiscussionId, (newId) => {
     if (newId && !meetingDiscussionId.value) {
         meetingDiscussionId.value = newId;
-    }
-});
-
-onMounted(() => {
-    if (currentDiscussionId.value) {
-        meetingDiscussionId.value = currentDiscussionId.value;
     }
 });
 </script>
@@ -393,6 +437,23 @@ onMounted(() => {
                     </div>
                 </div>
 
+                <!-- Live transcription progress bar -->
+                <div v-if="isTranscribing || (transcribeProgress > 0 && transcribeProgress < 100)" class="space-y-1">
+                    <div class="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider">
+                        <span class="text-teal-500">{{ transcribeStage || 'Transcribing…' }}</span>
+                        <span class="text-gray-400">{{ Math.round(transcribeProgress) }}%</span>
+                    </div>
+                    <div class="w-full h-2 rounded-full bg-gray-200 dark:bg-gray-700 overflow-hidden">
+                        <div
+                            class="h-full rounded-full bg-gradient-to-r from-teal-500 to-emerald-500 transition-all duration-300"
+                            :style="{ width: Math.max(2, transcribeProgress) + '%' }"
+                        ></div>
+                    </div>
+                </div>
+                <div v-if="transcribeError" class="text-[11px] font-medium text-red-500 flex items-center gap-1.5">
+                    <IconStopCircle class="w-3.5 h-3.5" /> {{ transcribeError }}
+                </div>
+
                 <div class="flex justify-end">
                     <button @click="runTranscription" :disabled="isBusy || !recordedAudioBlob" class="btn btn-primary px-8 py-3 rounded-2xl shadow-lg flex items-center gap-2">
                         <IconAnimateSpin v-if="isTranscribing" class="w-5 h-5 animate-spin" />
@@ -456,8 +517,14 @@ onMounted(() => {
                 </div>
 
                 <!-- Generated artefacts -->
-                <div v-if="artefacts.length" class="space-y-2 pt-2">
-                    <span class="text-[10px] font-black uppercase tracking-widest text-gray-400">Generated Files</span>
+                <div v-if="artefacts.length || hasBundleSources" class="space-y-2 pt-2">
+                    <div class="flex items-center justify-between">
+                        <span class="text-[10px] font-black uppercase tracking-widest text-gray-400">Generated Files</span>
+                        <button @click="downloadProjectBundle" :disabled="!hasBundleSources"
+                                class="btn btn-primary btn-xs flex items-center gap-1.5">
+                            <IconArrowDownTray class="w-3.5 h-3.5" /> Download Bundle (.lab)
+                        </button>
+                    </div>
                     <ul class="divide-y dark:divide-gray-700">
                         <li v-for="art in artefacts" :key="art.title + art.version" class="py-2 flex items-center justify-between gap-3">
                             <span class="text-xs font-mono text-gray-700 dark:text-gray-300 truncate flex items-center gap-2">

@@ -1127,6 +1127,9 @@ export function useDiscussionArtefacts(composableState, stores, getActions) {
         fetchArtefactLog,
         revertArtefactToTag,
         exportArtefactBundle,
-        importArtefactBundle
+        importArtefactBundle,
+        // --- Linked Bundle (.lab) export/import ---
+        exportLinkedBundle,
+        importLinkedBundle
     };
 }

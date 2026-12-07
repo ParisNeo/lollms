@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-07 21:31]
+
+- feat: enhance STT, bindings management, discussion artefacts, and voices studio
+
 ## [2026-12-03 14:03]
 
 - feat: enhance token consumption analytics export and panel display

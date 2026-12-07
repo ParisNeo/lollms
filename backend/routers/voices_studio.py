@@ -4,6 +4,8 @@ import uuid
 import io
 import json
 import base64
+import threading
+import time
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Union
 
@@ -18,7 +20,11 @@ from backend.db.models.user import User as DBUser
 from backend.db.models.voice import UserVoice as DBUserVoice
 from backend.models import UserAuthDetails
 from backend.models.voice import UserVoicePublic, UserVoiceCreate, UserVoiceUpdate, TestTTSRequest, ApplyEffectsRequest
-from backend.session import get_current_active_user, get_user_data_root, build_lollms_client_from_params
+from backend.session import (
+    get_current_active_user, get_user_data_root, build_lollms_client_from_params,
+    async_build_lollms_client_from_params,
+)
+from backend.discussion import get_user_discussion
 from backend.generation.tts import _clean_text_for_tts
 
 try:
@@ -374,79 +380,6 @@ async def test_voice(
         if temp_test_file_path and temp_test_file_path.exists():
             temp_test_file_path.unlink(missing_ok=True)
 
-@voices_studio_router.post("/test", response_model=Dict[str, str])
-async def test_voice(
-    request: SynthesizeTTSRequest,
-    current_user: UserAuthDetails = Depends(get_current_active_user),
-    db: Session = Depends(get_db)
-):
-    """
-    Synthesizes speech from text using the active TTS service and optionally applies custom voice reference & effects.
-    """
-    clean_prompt = _clean_text_for_tts(request.text)
-    if not clean_prompt:
-        raise HTTPException(status_code=400, detail="Text to synthesize cannot be empty.")
-
-    lc = build_lollms_client_from_params(username=current_user.username, load_llm=False, load_tts=True)
-    if not lc.tts:
-        raise HTTPException(status_code=400, detail="Text-to-Speech (TTS) service is not configured or active.")
-
-    user_voices_path = get_user_voices_path(current_user.username)
-    voice_file_path = None
-    language_to_use = request.language or "en"
-
-    if request.voice_id:
-        voice = db.query(DBUserVoice).filter(DBUserVoice.id == request.voice_id, DBUserVoice.owner_user_id == current_user.id).first()
-        if voice:
-            safe_fn = secure_filename(voice.file_path)
-            candidate = user_voices_path / safe_fn
-            if candidate.exists():
-                voice_file_path = candidate
-                if not request.language:
-                    language_to_use = voice.language
-
-    temp_test_file_path = None
-    effective_voice_path_str = None
-
-    try:
-        if voice_file_path:
-            reverb_params_dict = request.reverb_params.model_dump() if request.reverb_params else {}
-            needs_fx = (
-                abs((request.pitch or 1.0) - 1.0) > 0.01 or
-                abs((request.speed or 1.0) - 1.0) > 0.01 or
-                abs(request.gain or 0.0) > 0.01 or
-                bool(reverb_params_dict)
-            )
-
-            if needs_fx and pydub_available:
-                temp_test_file_path = user_voices_path / f"test_{uuid.uuid4().hex}.wav"
-                _process_audio_effects(
-                    voice_file_path, temp_test_file_path,
-                    request.pitch or 1.0, request.speed or 1.0, request.gain or 0.0,
-                    reverb_params_dict
-                )
-                effective_voice_path_str = str(temp_test_file_path.resolve())
-            else:
-                effective_voice_path_str = str(voice_file_path.resolve())
-
-        # Generate audio via active TTS engine
-        raw_audio = lc.tts.generate_audio(
-            text=clean_prompt,
-            voice=effective_voice_path_str,
-            language=language_to_use
-        )
-
-        audio_bytes = _normalize_audio_bytes(raw_audio)
-        audio_b64 = base64.b64encode(audio_bytes).decode('utf-8')
-        return {"audio_b64": audio_b64}
-
-    except Exception as e:
-        trace_exception(e)
-        raise HTTPException(status_code=500, detail=f"TTS synthesis failed: {str(e)}")
-    finally:
-        if temp_test_file_path and temp_test_file_path.exists():
-            temp_test_file_path.unlink(missing_ok=True)
-
 @voices_studio_router.post("/synthesize", response_model=Dict[str, str])
 async def direct_synthesize_speech(
     request: SynthesizeTTSRequest,
@@ -609,3 +542,474 @@ async def duplicate_voice(
     db.commit()
     db.refresh(new_voice)
     return new_voice
+
+
+# --------------------------------------------------------------------------- #
+# Dedicated "Voice Project" workspaces (Text Visualizer / Meeting Memo).
+#
+# These projects are backed by REAL LollmsDiscussions (so they inherit the
+# workspace storage + artefacts + streaming generation pipeline) but are tagged
+# with `metadata.voice_project_kind` so the standard discussion sidebar filters
+# them out — they live in their own Voices Studio space, never mixed with chat.
+# --------------------------------------------------------------------------- #
+
+VOICE_PROJECT_KINDS = {"visualizer", "meeting"}
+
+
+def _voice_project_public(discussion) -> Dict[str, Any]:
+    """Serialize a voice-project discussion into the light view model the
+    Voices Studio consumes (id + title + kind + timestamps)."""
+    metadata = discussion.metadata or {}
+    return {
+        "id": discussion.id,
+        "title": metadata.get("title") or f"Voice Project {discussion.id[:8]}",
+        "kind": metadata.get("voice_project_kind"),
+        "created_at": discussion.created_at.isoformat() if discussion.created_at else None,
+        "updated_at": discussion.updated_at.isoformat() if discussion.updated_at else None,
+    }
+
+
+class VoiceProjectCreateRequest(json.JSONDecoder):
+    pass
+
+
+@voices_studio_router.get("/projects", response_model=List[Dict[str, Any]])
+async def list_voice_projects(current_user: UserAuthDetails = Depends(get_current_active_user)):
+    """List every voice-project workspace owned by the current user.
+
+    Reads discussion metadata directly from the user's discussion database and
+    keeps only entries tagged with a valid `voice_project_kind`. Never mixes in
+    ordinary chat discussions, and never raises (degrades to an empty list).
+    """
+    from backend.discussion_manager import get_user_discussion_manager
+
+    projects: List[Dict[str, Any]] = []
+    try:
+        dm = get_user_discussion_manager(current_user.username)
+
+        # `LollmsDataManager.list_discussions()` omits the raw `discussion_metadata`
+        # column, so fetch the real metadata map directly in one roundtrip.
+        metadata_by_id: Dict[str, Any] = {}
+        with dm.get_session() as s_meta:
+            for d_id, raw_meta in s_meta.query(
+                dm.DiscussionModel.id,
+                dm.DiscussionModel.discussion_metadata,
+            ).all():
+                if isinstance(raw_meta, str):
+                    try:
+                        raw_meta = json.loads(raw_meta)
+                    except Exception:
+                        raw_meta = {}
+                metadata_by_id[d_id] = raw_meta if isinstance(raw_meta, dict) else {}
+
+        for row in dm.list_discussions() or []:
+            if not isinstance(row, dict):
+                continue
+            d_id = row.get("id")
+            meta = metadata_by_id.get(d_id)
+            if not isinstance(meta, dict):
+                continue
+            kind = meta.get("voice_project_kind")
+            if kind not in VOICE_PROJECT_KINDS:
+                continue
+            projects.append({
+                "id": d_id,
+                "title": meta.get("title") or f"Voice Project {str(d_id)[:8]}",
+                "kind": kind,
+                "created_at": str(row.get("created_at")) if row.get("created_at") else None,
+                "updated_at": str(row.get("updated_at")) if row.get("updated_at") else None,
+            })
+    except Exception as e:
+        trace_exception(e)
+        return []
+    return projects
+
+
+@voices_studio_router.post("/projects", response_model=Dict[str, Any], status_code=201)
+async def create_voice_project(
+    title: str = Form(default="Voice Project"),
+    kind: str = Form(default="visualizer"),
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Create a dedicated voice-project workspace (a tagged discussion).
+
+    `kind` must be one of ``visualizer`` or ``meeting``. The discussion is a
+    normal LollmsDiscussion so it carries its own workspace + artefacts, but the
+    ``voice_project_kind`` metadata keeps it OUT of the chat sidebar.
+    """
+    clean_kind = (kind or "visualizer").strip().lower()
+    if clean_kind not in VOICE_PROJECT_KINDS:
+        raise HTTPException(status_code=400, detail="Invalid voice project kind.")
+
+    discussion_id = str(uuid.uuid4())
+    try:
+        discussion = get_user_discussion(
+            current_user.username, discussion_id, create_if_missing=True
+        )
+    except Exception as e:
+        trace_exception(e)
+        raise HTTPException(status_code=500, detail=f"Failed to create voice project: {e}")
+    if not discussion:
+        raise HTTPException(status_code=500, detail="Failed to create voice project.")
+
+    clean_title = (title or "Voice Project").strip() or "Voice Project"
+    discussion.set_metadata_item("title", clean_title)
+    discussion.set_metadata_item("voice_project_kind", clean_kind)
+    try:
+        discussion.commit()
+    except Exception:
+        pass
+    return _voice_project_public(discussion)
+
+
+@voices_studio_router.delete("/projects/{project_id}", status_code=200)
+async def delete_voice_project(
+    project_id: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Delete a voice-project workspace and its on-disk assets."""
+    from backend.discussion_manager import get_user_discussion_manager
+    from backend.session import get_user_discussion_assets_path
+
+    try:
+        dm = get_user_discussion_manager(current_user.username)
+        if not dm.discussion_exists(project_id):
+            raise HTTPException(status_code=404, detail="Voice project not found.")
+        dm.delete_discussion(project_id)
+    except HTTPException:
+        raise
+    except Exception as e:
+        trace_exception(e)
+        raise HTTPException(status_code=500, detail=f"Failed to delete voice project: {e}")
+
+    assets_path = get_user_discussion_assets_path(current_user.username) / project_id
+    if assets_path.exists() and assets_path.is_dir():
+        shutil.rmtree(assets_path, ignore_errors=True)
+    return {"message": f"Voice project '{project_id}' deleted."}
+
+
+# --------------------------------------------------------------------------- #
+# Memo artefacts: materialize a transcription as REAL workspace state.
+#
+# The Voices Studio must never paste a whole transcript into a chat message and
+# hope the model "writes a file". Instead it registers two first-class artefacts
+# in the project discussion — a Markdown document holding the editable
+# transcript, and the original audio preserved `as_is` — then marks BOTH as
+# FULL (loaded/visible) so the LLM reads them from context and can drive the
+# normal artefact/tool pipeline (export to docx/pdf/xlsx/...).
+# --------------------------------------------------------------------------- #
+
+
+@voices_studio_router.post("/projects/{project_id}/memo-artefacts", response_model=Dict[str, Any])
+async def register_memo_artefacts(
+    project_id: str,
+    transcript: str = Form(...),
+    transcript_title: str = Form(default="transcript.md"),
+    file: Optional[UploadFile] = File(default=None),
+    audio_title: Optional[str] = Form(default=None),
+    speaker_labels: bool = Form(default=False),
+    segments_json: Optional[str] = Form(default=None),
+    segments_title: str = Form(default="viz_segments.json"),
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Store the transcript (and optional audio) as visible artefacts.
+
+    Returns the artefact titles so the caller can reference them in the
+    follow-up instruction it sends to the model. Both artefacts are set to
+    ``FULL`` visibility so they are injected into the next generation's
+    context instead of being pasted as message text.
+    """
+    from lollms_client.lollms_artefact import ArtefactVisibility
+
+    discussion = get_user_discussion(
+        current_user.username, project_id, create_if_missing=False
+    )
+    if not discussion:
+        raise HTTPException(status_code=404, detail="Voice project not found.")
+
+    clean_transcript = (transcript or "").strip()
+    if not clean_transcript:
+        raise HTTPException(status_code=400, detail="Transcript cannot be empty.")
+
+    safe_title = secure_filename(transcript_title or "transcript.md") or "transcript.md"
+    if not safe_title.lower().endswith(".md"):
+        safe_title += ".md"
+
+    created: Dict[str, Any] = {"transcript": None, "audio": None, "segments": None, "warnings": []}
+
+    # 1) Transcript document (Markdown, FULL so it enters context).
+    try:
+        discussion.add_artefact(
+            safe_title,
+            clean_transcript,
+            author=current_user.username,
+            active=False,
+            artefact_type="document",
+        )
+        discussion.artefacts.set_visibility(safe_title, ArtefactVisibility.FULL)
+        created["transcript"] = safe_title
+    except Exception as e:
+        trace_exception(e)
+        raise HTTPException(status_code=500, detail=f"Failed to register transcript artefact: {e}")
+
+    # 2) Original audio, preserved byte-for-byte via the `as_is` import mode.
+    if file is not None:
+        import tempfile
+        suffix = Path(file.filename or "meeting_audio.wav").suffix or ".wav"
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(await file.read())
+                tmp_path = Path(tmp.name)
+
+            audio_name = secure_filename(audio_title or file.filename or f"audio{suffix}") or f"audio{suffix}"
+            result = discussion.import_file(
+                path=tmp_path,
+                mode="as_is",
+                title=audio_name,
+                activate=True,
+                on_conflict="suffix",
+            )
+            audio_art = result.get("text_artefact") if isinstance(result, dict) else None
+            resolved_audio_title = None
+            if isinstance(audio_art, dict):
+                resolved_audio_title = audio_art.get("title")
+            resolved_audio_title = resolved_audio_title or audio_name
+            try:
+                discussion.artefacts.set_visibility(resolved_audio_title, ArtefactVisibility.FULL)
+            except Exception as vis_err:
+                created["warnings"].append(f"Audio registered but not set to FULL: {vis_err}")
+            created["audio"] = resolved_audio_title
+        except Exception as e:
+            trace_exception(e)
+            created["warnings"].append(f"Audio artefact skipped: {e}")
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    # 3) Optional structured timed-segment JSON (Text Visualizer), also FULL so
+    # the visualizer engineer can read the exact schedule from context.
+    if segments_json and segments_json.strip():
+        seg_title = secure_filename(segments_title or "viz_segments.json") or "viz_segments.json"
+        if not seg_title.lower().endswith(".json"):
+            seg_title += ".json"
+        try:
+            discussion.add_artefact(
+                seg_title,
+                segments_json.strip(),
+                author=current_user.username,
+                active=False,
+                artefact_type="document",
+            )
+            discussion.artefacts.set_visibility(seg_title, ArtefactVisibility.FULL)
+            created["segments"] = seg_title
+        except Exception as e:
+            trace_exception(e)
+            created["warnings"].append(f"Segments artefact skipped: {e}")
+
+    try:
+        discussion.commit()
+    except Exception:
+        pass
+
+    return created
+
+
+# --------------------------------------------------------------------------- #
+# Asynchronous Speech-to-Text (STT) jobs with LIVE progress.
+#
+# Transcribing long audio (a 15+ minute meeting) can far exceed an HTTP
+# request's practical lifetime, so a synchronous POST would both time out on
+# the client and report no progress. Instead we start a background job that
+# runs the STT engine with its native `progress_callback`, expose the live
+# fraction + stage via a polling endpoint, and hand back the final transcript
+# when the job completes. Jobs are ephemeral (in-memory, per-process) and are
+# pruned after completion/expiry.
+# --------------------------------------------------------------------------- #
+
+_STT_JOBS: Dict[str, Dict[str, Any]] = {}
+_STT_JOBS_LOCK = threading.Lock()
+_STT_JOB_TTL_SECONDS = 3600  # keep finished jobs for 1h so late polls succeed
+
+
+def _stt_job_cleanup():
+    """Drop finished jobs older than the TTL. Best-effort, never raises."""
+    now = time.time()
+    with _STT_JOBS_LOCK:
+        stale = [
+            jid for jid, job in _STT_JOBS.items()
+            if job.get("finished_at") and (now - job["finished_at"]) > _STT_JOB_TTL_SECONDS
+        ]
+        for jid in stale:
+            _STT_JOBS.pop(jid, None)
+
+
+def _stt_job_update(job_id: str, **fields):
+    with _STT_JOBS_LOCK:
+        job = _STT_JOBS.get(job_id)
+        if job is not None:
+            job.update(fields)
+
+
+def _run_stt_job(job_id: str, audio_bytes: bytes, language: Optional[str], mode: str,
+                 voice_sample_bytes: Optional[List[bytes]] = None):
+    """Background worker: runs the requested STT mode and records progress.
+
+    Progress events (fraction 0..1 + a human stage label) are pushed into the
+    shared job record so the polling endpoint can report a real progress bar.
+    The heavy imports + client build happen inside the thread so the initial
+    POST returns instantly.
+    """
+    from backend.generation import stt as stt_mod
+
+    def _on_progress(fraction, info=None):
+        _stt_job_update(
+            job_id,
+            fraction=max(0.0, min(1.0, float(fraction or 0.0))),
+            stage=info or "Transcribing…",
+        )
+
+    try:
+        from backend.session import build_lollms_client_from_params
+        lc = build_lollms_client_from_params(
+            username=_stt_job_owner(job_id), load_llm=False, load_stt=True
+        )
+        if not lc or not lc.stt:
+            raise RuntimeError("STT service is not configured for this user.")
+
+        _on_progress(0.02, "Preparing audio…")
+        if mode == "diarize":
+            result = stt_mod._execute_diarization(
+                lc.stt, audio_bytes, voice_sample_bytes or [], language,
+                progress_callback=_on_progress,
+            )
+        elif mode == "timestamps":
+            result = stt_mod._execute_timestamped(
+                lc.stt, audio_bytes, language, progress_callback=_on_progress,
+            )
+        else:
+            result = {"text": stt_mod._execute_transcription(
+                lc.stt, audio_bytes, language, progress_callback=_on_progress
+            )}
+
+        _stt_job_update(
+            job_id, status="completed", finished_at=time.time(),
+            fraction=1.0, stage="Done", result=result,
+        )
+    except Exception as e:
+        trace_exception(e)
+        _stt_job_update(
+            job_id, status="failed", finished_at=time.time(),
+            error=str(e) or "Transcription failed.",
+        )
+
+
+def _stt_job_owner(job_id: str) -> str:
+    with _STT_JOBS_LOCK:
+        job = _STT_JOBS.get(job_id) or {}
+        return job.get("owner", "")
+
+
+def _start_stt_job(owner: str, audio_bytes: bytes, language: Optional[str], mode: str,
+                   voice_sample_bytes: Optional[List[bytes]] = None) -> str:
+    _stt_job_cleanup()
+    job_id = uuid.uuid4().hex
+    with _STT_JOBS_LOCK:
+        _STT_JOBS[job_id] = {
+            "id": job_id,
+            "owner": owner,
+            "mode": mode,
+            "status": "running",
+            "fraction": 0.0,
+            "stage": "Queued…",
+            "result": None,
+            "error": None,
+            "created_at": time.time(),
+            "finished_at": None,
+        }
+    thread = threading.Thread(
+        target=_run_stt_job,
+        args=(job_id, audio_bytes, language, mode, voice_sample_bytes),
+        daemon=True,
+    )
+    thread.start()
+    return job_id
+
+
+async def _collect_stt_request(file: UploadFile, language: Optional[str], mode: str,
+                               voice_samples: Optional[List[UploadFile]]):
+    audio_bytes = await file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio file provided.")
+    sample_bytes: List[bytes] = []
+    for sample in (voice_samples or []):
+        try:
+            sample_bytes.append(await sample.read())
+        except Exception:
+            continue
+    return audio_bytes, sample_bytes
+
+
+@voices_studio_router.post("/stt/jobs", response_model=Dict[str, Any], status_code=202)
+async def start_stt_job_plain(
+    file: UploadFile = File(...),
+    language: str = Form(default=None),
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Start a plain (bulk text) transcription job; returns ``{job_id}``."""
+    audio_bytes, _ = await _collect_stt_request(file, language, "text", None)
+    job_id = _start_stt_job(current_user.username, audio_bytes, language, "text")
+    return {"job_id": job_id}
+
+
+@voices_studio_router.post("/stt/jobs/timestamps", response_model=Dict[str, Any], status_code=202)
+async def start_stt_job_timestamps(
+    file: UploadFile = File(...),
+    language: str = Form(default=None),
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Start a timestamped transcription job (Text Visualizer); returns ``{job_id}``."""
+    audio_bytes, _ = await _collect_stt_request(file, language, "timestamps", None)
+    job_id = _start_stt_job(current_user.username, audio_bytes, language, "timestamps")
+    return {"job_id": job_id}
+
+
+@voices_studio_router.post("/stt/jobs/diarize", response_model=Dict[str, Any], status_code=202)
+async def start_stt_job_diarize(
+    file: UploadFile = File(...),
+    voice_samples: List[UploadFile] = File(default=[]),
+    language: str = Form(default=None),
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Start a diarized transcription job (Meeting Memo); returns ``{job_id}``."""
+    audio_bytes, sample_bytes = await _collect_stt_request(
+        file, language, "diarize", voice_samples
+    )
+    job_id = _start_stt_job(
+        current_user.username, audio_bytes, language, "diarize", sample_bytes
+    )
+    return {"job_id": job_id}
+
+
+@voices_studio_router.get("/stt/jobs/{job_id}", response_model=Dict[str, Any])
+async def get_stt_job(
+    job_id: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Poll a transcription job: returns status, live ``fraction`` + ``stage``,
+    and — once completed — the ``result``. Ownership is enforced."""
+    with _STT_JOBS_LOCK:
+        job = _STT_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Transcription job not found.")
+        if job.get("owner") != current_user.username:
+            raise HTTPException(status_code=403, detail="Not authorized for this job.")
+        snapshot = {
+            "id": job["id"],
+            "status": job["status"],
+            "fraction": job["fraction"],
+            "stage": job["stage"],
+            "result": job.get("result"),
+            "error": job.get("error"),
+        }
+    return snapshot

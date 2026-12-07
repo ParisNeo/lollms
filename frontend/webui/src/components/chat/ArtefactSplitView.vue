@@ -189,11 +189,33 @@ async function executeArtefactContent(title, content, ext) {
     const cleanContent = content.trim();
 
     if (ext === 'html') {
-        const blob = new Blob([cleanContent], { type: 'text/html' });
-        const url = URL.createObjectURL(blob);
-        window.open(url, '_blank');
-        setTimeout(() => URL.revokeObjectURL(url), 60000);
-        uiStore.addNotification("HTML opened in a new tab.", "success");
+        // Serve through the backend so a <base href> is injected: relative
+        // references to sibling workspace assets (audio/images/css/js) resolve
+        // against /api/discussions/{id}/workspace/{parent}/. A raw blob URL has
+        // no base and lives on an opaque origin, so relative assets 404.
+        // A fullscreen browser tab cannot send the Authorization header, so we
+        // ALWAYS open the backend serve_html URL (with the JWT as a query token
+        // so it can mint the asset cookie). We only fall back to a raw blob when
+        // no discussion context exists to serve from.
+        if (htmlArtefactPreviewUrl.value) {
+            window.open(htmlArtefactPreviewUrl.value, '_blank');
+            uiStore.addNotification("HTML opened in a new tab with workspace assets.", "success");
+        } else if (discussionsStore.currentDiscussionId && discussionsStore.currentDiscussionId !== 'saved' && title) {
+            const params = new URLSearchParams();
+            if (selectedVersion.value) params.set('version', String(selectedVersion.value));
+            const token = localStorage.getItem('lollms-token');
+            if (token) params.set('token', token);
+            const qs = params.toString();
+            const url = `/api/discussions/${encodeURIComponent(discussionsStore.currentDiscussionId)}/artefacts/${encodeURIComponent(title)}/serve_html${qs ? `?${qs}` : ''}`;
+            window.open(url, '_blank');
+            uiStore.addNotification("HTML opened in a new tab with workspace assets.", "success");
+        } else {
+            const blob = new Blob([cleanContent], { type: 'text/html' });
+            const url = URL.createObjectURL(blob);
+            window.open(url, '_blank');
+            setTimeout(() => URL.revokeObjectURL(url), 60000);
+            uiStore.addNotification("HTML opened in a new tab.", "success");
+        }
     } else if (ext === 'svg') {
         const htmlContent = `<div style="width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; padding: 1rem;">${cleanContent}</div>`;
         uiStore.openModal('interactiveOutput', { htmlContent, title: `SVG Preview: ${title}`, contentType: 'svg' });
@@ -337,6 +359,30 @@ async function handleExecute() {
     const isRenderable = computed(() => {
         const type = detectedContentType.value;
         return ['markdown', 'html', 'svg', 'mermaid'].includes(type);
+    });
+
+    // True when the active artefact is an HTML document that should be previewed
+    // through a real origin so relative sibling workspace assets resolve.
+    const isHtmlArtefact = computed(() => detectedContentType.value === 'html');
+
+    // Backend endpoint that serves the HTML artefact as a real page, injecting a
+    // <base href> pointing at the discussion's workspace file server. Opening this
+    // URL (in an iframe or new tab) lets <audio src="clip.m4a">, <img src>, <link>
+    // and <script src> resolve to sibling files instead of 404ing against
+    // about:srcdoc / an opaque blob origin.
+    const htmlArtefactPreviewUrl = computed(() => {
+        if (!isHtmlArtefact.value || !title.value || !discussionsStore.currentDiscussionId) return '';
+        if (discussionsStore.currentDiscussionId === 'saved') return '';
+        const params = new URLSearchParams();
+        if (selectedVersion.value) params.set('version', String(selectedVersion.value));
+        // Browser iframe/asset requests cannot send the Authorization header, so
+        // pass the JWT as a query token. The serve_html endpoint mints a scoped
+        // cookie from it, letting the page's relative sibling assets (audio,
+        // images, css, js) authenticate on the workspace file server.
+        const token = localStorage.getItem('lollms-token');
+        if (token) params.set('token', token);
+        const qs = params.toString();
+        return `/api/discussions/${encodeURIComponent(discussionsStore.currentDiscussionId)}/artefacts/${encodeURIComponent(title.value)}/serve_html${qs ? `?${qs}` : ''}`;
     });
 
     // ── CSV / TSV inline viewer + editor state ──
@@ -2064,6 +2110,23 @@ function download() {
                             @update:modelValue="() => { csvDirty = true; }"
                         />
                     </div>
+                </div>
+
+                <!-- ═══ HTML artefact: real-origin iframe preview ═══
+                     Rendered through the backend serve_html endpoint so a
+                     <base href> is injected and relative sibling workspace
+                     assets (audio/images/css/js) resolve correctly. The inline
+                     CodeMirror "view" path uses a sandboxed srcdoc widget shell
+                     with no base URL, which 404s on relative references. -->
+                <div v-else-if="isHtmlArtefact && htmlArtefactPreviewUrl" class="absolute inset-0 h-full flex flex-col bg-white dark:bg-gray-950">
+                    <iframe
+                        :key="htmlArtefactPreviewUrl"
+                        :src="htmlArtefactPreviewUrl"
+                        class="w-full h-full border-0 grow"
+                        title="HTML artefact preview"
+                        sandbox="allow-scripts allow-forms allow-modals allow-popups allow-presentation allow-same-origin"
+                        referrerpolicy="no-referrer"
+                    ></iframe>
                 </div>
 
                 <CodeMirrorEditor 

@@ -177,10 +177,36 @@ def build_discussions_router():
             starred_ids = {star.discussion_id for star in db.query(UserStarredDiscussion.discussion_id).filter(UserStarredDiscussion.user_id == db_user.id).all()}
             owned_shared_ids = {row[0] for row in db.query(SharedDiscussionLink.discussion_id).filter(SharedDiscussionLink.owner_user_id == db_user.id).distinct().all()}
 
+            # `LollmsDataManager.list_discussions()` intentionally omits the raw
+            # `discussion_metadata` column (it only returns summary columns). We
+            # therefore read the real metadata in a single direct DB roundtrip so
+            # that space separation (e.g. `voice_project_kind`) works reliably.
+            metadata_by_id: Dict[str, dict] = {}
+            try:
+                with dm.get_session() as s_meta:
+                    for d_id, raw_meta in s_meta.query(
+                        dm.DiscussionModel.id,
+                        dm.DiscussionModel.discussion_metadata,
+                    ).all():
+                        if isinstance(raw_meta, str):
+                            try:
+                                raw_meta = json.loads(raw_meta)
+                            except Exception:
+                                raw_meta = {}
+                        metadata_by_id[d_id] = raw_meta if isinstance(raw_meta, dict) else {}
+            except Exception as meta_err:
+                print(f"Warning: loading discussion metadata: {meta_err}")
+
             def _parse_meta(d_entry):
-                raw = d_entry.get('discussion_metadata') if isinstance(d_entry, dict) else getattr(d_entry, 'discussion_metadata', None)
-                if raw is None and isinstance(d_entry, dict):
-                    raw = d_entry.get('metadata')
+                if isinstance(d_entry, dict):
+                    d_id = d_entry.get('id')
+                    if d_id is not None and d_id in metadata_by_id:
+                        return metadata_by_id[d_id]
+                    raw = d_entry.get('discussion_metadata')
+                    if raw is None:
+                        raw = d_entry.get('metadata')
+                else:
+                    raw = getattr(d_entry, 'discussion_metadata', None)
                 if isinstance(raw, str):
                     try:
                         return json.loads(raw)
@@ -238,6 +264,11 @@ def build_discussions_router():
                 try:
                     disc_id = disc_data['id']
                     metadata = _parse_meta(disc_data)
+                    # Voice-project workspaces (Text Visualizer / Meeting Memo)
+                    # live in their own Voices Studio space — never surface them
+                    # in the standard chat discussion list.
+                    if metadata.get("voice_project_kind"):
+                        continue
                     is_shared_by_me = disc_id in owned_shared_ids
                     has_art = bool(metadata.get("has_artefacts", False))
 

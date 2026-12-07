@@ -15,8 +15,9 @@ from typing import List, Optional, Dict, Any
 import pipmaster as pm
 import shutil
 import tempfile
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, Form, status, Body, Response
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, Form, status, Body, Response, Request
 from fastapi.responses import FileResponse
+
 from sqlalchemy.orm import Session
 from ascii_colors import trace_exception
 
@@ -24,7 +25,8 @@ from backend.db import get_db
 from backend.models import DiscussionInfo, UserAuthDetails, ArtefactInfo, ArtefactCreateManual, ArtefactUpdate, ExportContextRequest, LoadArtefactRequest, TaskInfo, UnloadArtefactRequest, UrlImportRequest, ArtefactAndDataZoneUpdateResponse
 from backend.models.personality import PersonalitySendRequest
 from backend.models.discussion import ArtefactUploadResponse
-from backend.session import get_current_active_user, get_user_lollms_client, is_sentence_transformer_vectorizer
+from backend.session import get_current_active_user, get_current_db_user_from_token, get_user_lollms_client, is_sentence_transformer_vectorizer
+from backend.security import decode_main_access_token
 from backend.discussion import get_user_discussion
 from backend.routers.discussion.helpers import get_discussion_and_owner_for_request
 from backend.task_manager import task_manager
@@ -367,6 +369,46 @@ class CreateDataStoreFromArtefactsRequest(BaseModel):
 class AudioExportRequest(BaseModel):
     title: str
     content: str
+
+async def _resolve_asset_user(request: Request) -> UserAuthDetails:
+    """Authenticate a browser-initiated sub-resource request (iframe/audio/img).
+
+    Such requests cannot set an ``Authorization`` header, so we accept the JWT
+    from (1) the standard Bearer header, (2) a ``token`` query parameter, or
+    (3) an ``access_token`` / ``lollms_token`` cookie. We reuse the canonical
+    ``get_current_db_user_from_token`` validation so expiry / password-change /
+    account-type checks stay identical to header auth.
+    """
+    token = None
+    auth_header = request.headers.get("Authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+    if not token:
+        token = request.query_params.get("token")
+    if not token:
+        token = request.cookies.get("access_token") or request.cookies.get("lollms_token")
+
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated", headers={"WWW-Authenticate": "Bearer"})
+
+    db = next(get_db())
+    try:
+        db_user = get_current_db_user_from_token(token=token, db=db)
+        # Build the detached pydantic user while the session is still open so
+        # attribute access in get_current_active_user never touches a closed
+        # connection.
+        user = get_current_active_user(db_user=db_user)
+    finally:
+        db.close()
+    # Stash the raw token so HTML-serving endpoints can mint a short-lived
+    # cookie that authenticates the document's child asset requests (audio,
+    # images, css, js) which cannot carry an Authorization header.
+    try:
+        request.state.asset_token = token
+    except Exception:
+        pass
+    return user
+
 
 def _map_artefact_for_ui(art: dict, discussion_id: str = None) -> dict:
     mapped = {k: v for k, v in art.items() if k not in ['content', 'images']}
@@ -1400,17 +1442,91 @@ def build_artefacts_router(router: APIRouter):
             "url": f"/api/discussions/{discussion_id}/workspace/{safe_name}",
         }
 
+    def _inject_base_into_html(html: str, base_href: str) -> str:
+        """Inject (or replace) a <base href> so relative sibling asset
+        references resolve against the workspace file server."""
+        base_tag = f'<base href="{base_href}">'
+        # Drop any pre-existing <base> tag to avoid duplicates.
+        html = re.sub(r"<base\b[^>]*>", "", html, count=1, flags=re.IGNORECASE)
+        if re.search(r"<head[^>]*>", html, re.IGNORECASE):
+            return re.sub(r"(<head[^>]*>)", r"\1" + base_tag, html, count=1, flags=re.IGNORECASE)
+        if re.search(r"<html[^>]*>", html, re.IGNORECASE):
+            return re.sub(r"(<html[^>]*>)", r"\1<head>" + base_tag + "</head>", html, count=1, flags=re.IGNORECASE)
+        return base_tag + html
+
+    def _serve_html_file_with_base(candidate: Path, served_root: Path, discussion_id: str, request: Optional[Request] = None):
+        """Serve an HTML file with a <base href> pointing at the URL folder that
+        maps to the physical file's parent directory (relative to served_root).
+        This lets relative references to sibling files (audio/images/css/js)
+        resolve regardless of whether the physical layout is flat at the
+        workspace root or nested under a workspace_data/ subfolder.
+
+        A short-lived ``access_token`` cookie is minted from the request's
+        resolved token so the document's child asset requests — which cannot
+        carry an ``Authorization`` header — authenticate on the workspace file
+        server."""
+        from fastapi.responses import HTMLResponse
+
+        try:
+            raw = candidate.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            resp = FileResponse(str(candidate), media_type="text/html", filename=candidate.name)
+            _set_asset_cookie(resp, request)
+            return resp
+        try:
+            rel_parent = candidate.parent.resolve().relative_to(served_root.resolve())
+            rel_parent_str = rel_parent.as_posix()
+        except ValueError:
+            rel_parent_str = ""
+        rel_parent_str = "" if rel_parent_str == "." else rel_parent_str.strip("/") + "/"
+        base_href = f"/api/discussions/{discussion_id}/workspace/{rel_parent_str}"
+        html = _inject_base_into_html(raw, base_href)
+        resp = HTMLResponse(
+            content=html,
+            headers={
+                "Cache-Control": "no-cache, must-revalidate",
+                "ETag": f'"{candidate.stat().st_mtime_ns}-{candidate.stat().st_size}"',
+            },
+        )
+        _set_asset_cookie(resp, request)
+        return resp
+
+    def _set_asset_cookie(response, request: Optional[Request]):
+        """Attach the request's resolved JWT as an httpOnly cookie scoped to the
+        discussion API so browser sub-resource requests authenticate."""
+        if request is None:
+            return
+        token = getattr(request.state, "asset_token", None)
+        if not token:
+            return
+        try:
+            response.set_cookie(
+                key="access_token",
+                value=token,
+                max_age=3600,
+                path="/api/discussions/",
+                httponly=True,
+                samesite="lax",
+            )
+        except Exception:
+            pass
+
     @router.get("/{discussion_id}/workspace/{file_path:path}")
     async def serve_workspace_file(
         discussion_id: str,
         file_path: str,
-        current_user: UserAuthDetails = Depends(get_current_active_user),
+        request: Request,
+        current_user: UserAuthDetails = Depends(_resolve_asset_user),
         db: Session = Depends(get_db)
     ):
         """
 
         Read-only and jail-checked against the discussion's workspace roots so
         HTML artefacts opened in a real browser tab can resolve relative assets.
+        HTML files are served with an injected <base href> so their relative
+        sibling references (audio/images/css/js) resolve to workspace files.
+        Authenticates via header, ``?token=`` query, or ``access_token`` cookie
+        because browser sub-resource requests carry no Authorization header.
         """
         discussion, _, _, _ = await get_discussion_and_owner_for_request(discussion_id, current_user, db)
         decoded = unquote(file_path)
@@ -1440,6 +1556,8 @@ def build_artefacts_router(router: APIRouter):
         for root in allowed_roots:
             candidate = (root / decoded).resolve()
             if candidate.is_file() and candidate.is_relative_to(root):
+                if candidate.suffix.lower() in (".html", ".htm"):
+                    return _serve_html_file_with_base(candidate, root, discussion_id, request)
                 media_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
                 return FileResponse(
                     str(candidate),
@@ -1500,6 +1618,8 @@ def build_artefacts_router(router: APIRouter):
                     continue
                 if found_candidate:
                     print(f"INFO: Workspace file '{decoded}' resolved via fallback to '{found_candidate}'.")
+                    if found_candidate.suffix.lower() in (".html", ".htm"):
+                        return _serve_html_file_with_base(found_candidate, root, discussion_id, request)
                     media_type = (
                         mimetypes.guess_type(found_candidate.name)[0]
                         or MIME_OVERRIDES.get(found_candidate.suffix.lower(), "application/octet-stream")
@@ -1533,12 +1653,15 @@ def build_artefacts_router(router: APIRouter):
     async def serve_artefact_html(
         discussion_id: str,
         artefact_title: str,
+        request: Request,
         version: Optional[int] = Query(None),
-        current_user: UserAuthDetails = Depends(get_current_active_user),
+        current_user: UserAuthDetails = Depends(_resolve_asset_user),
         db: Session = Depends(get_db)
     ):
         """Serves an HTML artefact as a real web page with a <base> tag pointing
-        at the workspace file server, so relative src/href references resolve."""
+        at the workspace file server, so relative src/href references resolve.
+        Authenticates via header, ``?token=`` query, or ``access_token`` cookie,
+        and mints the cookie so child asset requests authenticate too."""
         from fastapi.responses import HTMLResponse
 
         discussion, _, _, _ = await get_discussion_and_owner_for_request(discussion_id, current_user, db)
@@ -1585,10 +1708,12 @@ def build_artefacts_router(router: APIRouter):
             html = re.sub(r"(<html[^>]*>)", r"\1<head>" + base_tag + "</head>", content, count=1, flags=re.IGNORECASE)
         else:
             html = base_tag + content
-        return HTMLResponse(
+        resp = HTMLResponse(
             content=html,
             headers={"Cache-Control": "no-cache, must-revalidate"},
         )
+        _set_asset_cookie(resp, request)
+        return resp
 
     # ─── Data Grid / SQL Sandbox endpoints ────────────────────────────────
     # Resolves an artefact's raw text content, honouring the same permission
