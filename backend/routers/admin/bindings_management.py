@@ -332,9 +332,31 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
     task.set_progress(10)
     try:
         service = None
+        lc = None
         if binding_type == "llm":
             lc = build_lollms_client_from_params(username=username, binding_alias=binding_data['alias'], llm_params=None, load_mcp=False, callback=lollms_init_watcher)
-            service = lc.llm
+            # LLM bindings are LAZILY loaded: ``lc.llm`` stays None until the
+            # active/default model profile is mounted. Binding configuration is
+            # decorrelated from its use, so mount it explicitly before reading.
+            if hasattr(lc, "get_llm_binding"):
+                service = lc.get_llm_binding()
+            elif hasattr(lc, "ensure_llm"):
+                lc.ensure_llm()
+                service = getattr(lc, "llm", None)
+            else:
+                service = getattr(lc, "llm", None)
+            if not service:
+                try:
+                    init_err = getattr(lc, "_binding_init_errors", {}).get("llm", "")
+                except Exception:
+                    init_err = ""
+                task.log(
+                    f"[dispatch] LLM binding could not be mounted for alias "
+                    f"'{binding_data.get('alias')}'"
+                    + (f": {init_err}" if init_err else "")
+                    + ". Binding failed to instantiate; check dependencies/logs.",
+                    "ERROR",
+                )
         else:
             effective_config = _get_effective_config(binding_data)
             service = _get_binding_instance(binding_type, binding_data['name'], effective_config)
