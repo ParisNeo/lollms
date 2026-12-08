@@ -309,30 +309,61 @@ def _get_effective_config(binding_data: Any) -> Dict[str, Any]:
             
     return config
 
-def _get_binding_instance(binding_type: str, binding_name: str, config: Dict[str, Any]):
+_MODALITY_BINDING_SPEC = {
+    # binding_type -> (constructor kwarg for the binding name/config, attr)
+    "llm": ("llm_binding_name", "llm"),
+    "tti": ("tti_binding_name", "tti"),
+    "tts": ("tts_binding_name", "tts"),
+    "stt": ("stt_binding_name", "stt"),
+    "ttv": ("ttv_binding_name", "ttv"),
+    "ttm": ("ttm_binding_name", "ttm"),
+    "rag": ("rag_binding_name", "rag"),
+}
+
+
+def _get_binding_instance(binding_type: str, binding_name: str, config: Dict[str, Any], alias: Optional[str] = None):
+    """Build a DEDICATED client bound to *binding_name* and return its live binding.
+
+    Binding commands are maintenance operations on the SPECIFIC binding named by
+    ``binding_name`` (e.g. 'llama_cpp_server'), NOT on the user's active model.
+    Bindings are lazily loaded, so we build a dedicated single-binding client and
+    explicitly ensure that binding is mounted before returning the instance.
+    This keeps every modality (llm/tti/tts/stt/ttv/ttm/rag) independent of the
+    user's currently-active default, and works uniformly for all bindings that
+    expose ``commands:`` in their description.yaml.
+    """
     safe_config = config.copy() if config else {}
     safe_config['model_name'] = None
-    
-    if binding_type == "llm":
-        _lc = LollmsClient(llm_binding_name=binding_name, llm_binding_config=safe_config, load_llm=True)
-        # LLM bindings are lazily loaded; make sure the instance is mounted.
-        if hasattr(_lc, "ensure_llm"):
+
+    spec = _MODALITY_BINDING_SPEC.get(binding_type)
+    if spec is None:
+        return None
+    name_kwarg, attr = spec
+
+    # Pass ONLY real constructor kwargs for the target modality. ``load_*``
+    # flags are not LollmsClient parameters (they fall into **kwargs); loading
+    # is driven by the registered profile plus the explicit ensure_*() call
+    # below, so we do not leak bogus kwargs into the client/binding.
+    client_kwargs: Dict[str, Any] = {
+        name_kwarg: binding_name,
+        f"{binding_type}_binding_config": safe_config,
+    }
+
+    _lc = LollmsClient(**client_kwargs)
+
+    # Lazily-mounted bindings: ensure the instance exists before reading it.
+    ensure_fn = getattr(_lc, f"ensure_{binding_type}", None)
+    if callable(ensure_fn):
+        try:
+            ensure_fn(alias)
+        except TypeError:
             try:
-                _lc.ensure_llm()
+                ensure_fn()
             except Exception:
                 pass
-        return getattr(_lc, "llm", None)
-    elif binding_type == "tti":
-        return LollmsClient(tti_binding_name=binding_name, tti_binding_config=safe_config, load_tti=True, load_llm=False).tti
-    elif binding_type == "tts":
-        return LollmsClient(tts_binding_name=binding_name, tts_binding_config=safe_config, load_tts=True, load_llm=False).tts
-    elif binding_type == "stt":
-        return LollmsClient(stt_binding_name=binding_name, stt_binding_config=safe_config, load_stt=True, load_llm=False).stt
-    elif binding_type == "ttv":
-        return LollmsClient(ttv_binding_name=binding_name, ttv_binding_config=safe_config, load_ttv=True, load_llm=False).ttv
-    elif binding_type == "ttm":
-        return LollmsClient(ttm_binding_name=binding_name, ttm_binding_config=safe_config, load_ttm=True, load_llm=False).ttm
-    return None
+        except Exception:
+            pass
+    return getattr(_lc, attr, None)
 
 def _execute_binding_command_task(task: Task, binding_type: str, binding_data: Dict, command_name: str, parameters: Dict[str, Any], username: str):
     task.log(f"Starting execution of command '{command_name}' for {binding_type.upper()} binding '{binding_data['alias']}'...")
@@ -350,7 +381,7 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
             # use: build a DEDICATED client bound directly to this binding name.
             effective_config = _get_effective_config(binding_data)
             try:
-                service = _get_binding_instance(binding_type, binding_data['name'], effective_config)
+                service = _get_binding_instance(binding_type, binding_data['name'], effective_config, binding_data.get('alias'))
             except Exception as dedicated_err:
                 task.log(f"[dispatch] dedicated binding build failed: {dedicated_err}", "WARNING")
                 service = None
@@ -395,7 +426,7 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
                 )
         else:
             effective_config = _get_effective_config(binding_data)
-            service = _get_binding_instance(binding_type, binding_data['name'], effective_config)
+            service = _get_binding_instance(binding_type, binding_data['name'], effective_config, binding_data.get('alias'))
         
         if not service:
              raise Exception(f"{binding_type.upper()} engine could not be initialized.")
@@ -721,7 +752,7 @@ def _install_from_zoo_task(task: Task, binding_type: str, binding_data: Dict, in
     task.set_progress(10)
     try:
         effective_config = _get_effective_config(binding_data)
-        service = _get_binding_instance(binding_type, binding_data['name'], effective_config)
+        service = _get_binding_instance(binding_type, binding_data['name'], effective_config, binding_data.get('alias'))
         if not service:
             raise Exception(f"{binding_type.upper()} engine could not be initialized.")
 
