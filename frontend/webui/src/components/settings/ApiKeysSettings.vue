@@ -28,6 +28,38 @@ const newKeyAlias = ref('');
 const isLoading = ref(false);
 const selectedKeys = ref(new Set());
 
+// ── Server certificate (TLS trust) ─────────────────────────────────────
+// When the server runs over HTTPS with a self-signed certificate, API clients
+// cannot verify it until they trust it. We surface a download so users can
+// install the certificate into their OS/browser trust store before calling the
+// API. The metadata comes from a public endpoint (no auth / no key required).
+const certInfo = ref({ https_enabled: false, has_cert: false, is_self_signed: false, common_name: null });
+const isLoadingCertInfo = ref(false);
+
+async function fetchCertInfo() {
+    isLoadingCertInfo.value = true;
+    try {
+        const res = await apiClient.get('/api/public/cert/info');
+        certInfo.value = res.data || certInfo.value;
+    } catch (e) {
+        // Non-fatal: the panel simply stays hidden.
+        console.warn("Could not load server certificate info:", e);
+    } finally {
+        isLoadingCertInfo.value = false;
+    }
+}
+
+const certDownloadUrl = computed(() => {
+    return new URL('/api/public/cert/download', apiClient.defaults.baseURL || window.location.origin).href;
+});
+
+function installScriptUrl(scriptType) {
+    const base = apiClient.defaults.baseURL || window.location.origin;
+    return new URL(`/api/public/cert/install-script?script_type=${scriptType}`, base).href;
+}
+
+const showCertPanel = computed(() => certInfo.value.https_enabled && certInfo.value.has_cert);
+
 // ── Per-key consumption analytics ──────────────────────────────────────
 const keyUsage = ref([]);            // [{ key_id, alias, key_prefix, total_tokens, prompt_tokens, completion_tokens, requests, last_used_at, tokens_per_day: [{date,count}] }]
 const isLoadingKeyUsage = ref(false);
@@ -141,6 +173,7 @@ function chartDataFor(keyId) {
 
 
 onMounted(() => {
+    fetchCertInfo();
     if (isAnyServiceEnabled.value && dataStore.apiKeys.length === 0) {
         try{
             dataStore.fetchApiKeys();
@@ -261,6 +294,49 @@ function toggleSelectAll() {
                             </div>
                         </div>
                         <p class="text-xs text-gray-500 mt-2">API keys below can be used for any enabled service that requires a key.</p>
+                    </div>
+
+                    <!-- Server Certificate (TLS trust) -->
+                    <div v-if="showCertPanel" class="p-4 border rounded-lg dark:border-gray-700">
+                        <h3 class="font-semibold text-lg mb-2">Server Certificate</h3>
+                        <p class="text-sm text-gray-600 dark:text-gray-400 mb-3">
+                            This server is served over <span class="font-semibold">HTTPS</span>
+                            <span v-if="certInfo.is_self_signed"> with a self-signed certificate</span>.
+                            Download the certificate and install it into your operating system's trust store
+                            so your API tools can verify the server's authenticity before connecting.
+                        </p>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <a
+                                :href="certDownloadUrl"
+                                class="btn btn-primary"
+                                download="lollms_cert.pem"
+                            >
+                                Download Certificate
+                            </a>
+                            <a
+                                :href="installScriptUrl('windows')"
+                                class="btn btn-secondary"
+                                download="install_lollms_cert.bat"
+                                title="Windows: installs the certificate into your current-user Trusted Root store"
+                            >
+                                Windows Installer (.bat)
+                            </a>
+                            <a
+                                :href="installScriptUrl('linux')"
+                                class="btn btn-secondary"
+                                download="install_lollms_cert.sh"
+                                title="Linux: installs the certificate into the system CA store (run with sudo)"
+                            >
+                                Linux Installer (.sh)
+                            </a>
+                        </div>
+                        <p v-if="certInfo.common_name" class="text-xs text-gray-500 dark:text-gray-400 mt-2">
+                            Certificate CN: <span class="font-mono">{{ certInfo.common_name }}</span>
+                        </p>
+                        <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                            Tip: import the downloaded <span class="font-mono">.pem</span> into your HTTP client
+                            (e.g. <span class="font-mono">--cacert lollms_cert.pem</span> for curl, or the "CA certificate" setting in your API tool).
+                        </p>
                     </div>
                 </div>
 

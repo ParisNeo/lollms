@@ -178,6 +178,15 @@ export const useVoicesStore = defineStore('voices', () => {
         }
     }
 
+    // ── Voices Studio shared UI state ─────────────────────────────────────
+    // The sub-app mode AND the selected project are owned here (not in the
+    // view) so the global sidebar's VoicesStudioList and the VoicesStudioView
+    // stay perfectly in sync: selecting a project in the sidebar switches the
+    // main view, and switching mode in either place updates both.
+    // studioMode: 'generator' | 'library' | 'stt' | 'meeting' | 'visualizer' | 'translation'
+    const studioMode = ref('generator');
+    const activeVoiceProjectId = ref(null);
+
     // ── Voice Projects (dedicated workspace space) ────────────────────────
     // Every visualizer / meeting project is a real discussion on the backend
     // but tagged with a `voice_project_kind`, so it is kept OUT of the normal
@@ -354,9 +363,30 @@ export const useVoicesStore = defineStore('voices', () => {
         }
     }
 
+    async function saveVoiceProjectSettings(projectId, settings) {
+        if (!projectId) return null;
+        try {
+            const response = await apiClient.put(
+                `/api/voices-studio/projects/${projectId}/settings`,
+                settings || {}
+            );
+            const saved = response.data?.settings || null;
+            const project = voiceProjects.value.find(p => p.id === projectId);
+            if (project && saved) project.settings = saved;
+            return saved;
+        } catch (error) {
+            // Best-effort: authoring state persistence must never break the studio.
+            console.warn('Could not save voice project settings:', error);
+            return null;
+        }
+    }
+
     return {
         voices,
         isLoading,
+        // Voices Studio shared UI state
+        studioMode,
+        activeVoiceProjectId,
         fetchVoices,
         fetchVoiceAudio,
         uploadVoice,
@@ -379,5 +409,6 @@ export const useVoicesStore = defineStore('voices', () => {
         transcribeJob,
         // Memo artefact materialization
         registerMemoArtefacts,
+        saveVoiceProjectSettings,
     };
 });

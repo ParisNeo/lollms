@@ -59,6 +59,66 @@ async def get_changelog(version: str = None):
         raise HTTPException(status_code=500, detail=f"Failed to parse changelog: {str(e)}")
     
 
+@public_router.get("/cert/info")
+def get_cert_info(db: Session = Depends(get_db)):
+    """Public, unauthenticated summary of the server's TLS certificate.
+
+    Lets client-side tooling (e.g. the API-keys settings panel) decide whether
+    to surface a "download certificate" affordance so users can install the
+    server's self-signed certificate into their trust store before calling the
+    HTTPS API. Returns no private material — only metadata.
+    """
+    https_enabled = bool(settings.get("https_enabled", False))
+
+    config = db.query(GlobalConfig).filter(GlobalConfig.key == "ssl_certfile").first()
+    cert_path_str = None
+    if config:
+        val_str = config.value
+        try:
+            data = json.loads(val_str)
+            if isinstance(data, dict) and "value" in data:
+                val_str = data["value"]
+        except (json.JSONDecodeError, TypeError):
+            pass
+        cert_path_str = val_str
+
+    cert_path = Path(cert_path_str) if cert_path_str else None
+    has_cert = bool(cert_path and cert_path.is_file())
+
+    subject = issuer = None
+    is_self_signed = False
+    if has_cert:
+        try:
+            # cryptography is already a hard dependency of the cert generator.
+            from cryptography import x509
+
+            cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+            subject = cert.subject.rfc4514_string()
+            issuer = cert.issuer.rfc4514_string()
+            is_self_signed = subject == issuer
+        except Exception:
+            # If we cannot parse it we simply do not claim it is self-signed.
+            is_self_signed = False
+
+    return {
+        "https_enabled": https_enabled,
+        "has_cert": has_cert,
+        "is_self_signed": is_self_signed,
+        "common_name": _extract_common_name(subject) if subject else None,
+        "download_url": "/api/public/cert/download" if has_cert else None,
+        "install_script_url": "/api/public/cert/install-script" if has_cert else None,
+    }
+
+
+def _extract_common_name(rfc4514_subject: str) -> str:
+    """Pull the ``CN=`` component out of an RFC 4514 subject string."""
+    for part in rfc4514_subject.split(","):
+        part = part.strip()
+        if part.startswith("CN="):
+            return part[3:]
+    return None
+
+
 @public_router.get("/cert/download")
 def download_cert(db: Session = Depends(get_db)):
     config = db.query(GlobalConfig).filter(GlobalConfig.key == "ssl_certfile").first()

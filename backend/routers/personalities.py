@@ -273,25 +273,10 @@ def _generate_icon_task(task: Task, username: str, prompt: str):
         refined_prompt = lc.generate_text(prompt, system_prompt=refinement_sys, max_new_tokens=200).strip()
         
         task.log("Rendering icon with TTI...")
-        img_data = lc.tti.generate_image(refined_prompt, width=512, height=512)
-        if not img_data:
-            raise Exception("Image generation returned empty data.")
-            
-        if isinstance(img_data, list):
-            img_data = img_data[0]
-            
-        if isinstance(img_data, str):
-            if img_data.startswith("data:"):
-                img_data = img_data.split(",", 1)[1]
-            img_data = base64.b64decode(img_data)
+        raw_image = lc.tti.generate_image(refined_prompt, width=512, height=512)
 
-        with Image.open(io.BytesIO(img_data)) as img:
-            if img.mode not in ("RGB", "RGBA"):
-                img = img.convert("RGBA")
-            img.thumbnail((128, 128))
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            icon_b64 = f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode('utf-8')}"
+        # One shared, self-verifying decoding path for both icon endpoints.
+        icon_b64 = _render_icon_data_uri(_extract_icon_bytes(raw_image))
 
         task.log("Icon generated successfully.")
         task.set_progress(100)
@@ -340,47 +325,141 @@ Return ONLY the newly revised, high-fidelity system prompt text. Do not wrap in 
         trace_exception(e)
         raise HTTPException(status_code=500, detail=str(e))
 
-def _extract_icon_bytes(raw) -> bytes:
-    """Normalize any TTI client return shape into raw image bytes.
+# Encoded-image container signatures. Anything that does not start with one of
+# these is NOT an image and must never reach Pillow: feeding undecoded/garbled
+# bytes to ``Image.open`` is what produced the "shifted / smeared" icons, since
+# ``base64.b64decode`` without ``validate=True`` silently drops invalid
+# characters and yields a wrong-length buffer that Pillow can still partly parse.
+_IMAGE_MAGIC_PREFIXES = (
+    b"\x89PNG\r\n\x1a\n",   # PNG
+    b"\xff\xd8\xff",        # JPEG
+    b"GIF87a", b"GIF89a",   # GIF
+    b"BM",                  # BMP
+    b"II*\x00", b"MM\x00*", # TIFF
+)
 
-    Mirrors the extraction used by the working image-studio pipeline: the TTI
-    binding may return ``bytes``, a base64 ``str`` (with or without a
-    ``data:`` prefix), a ``list`` (take the first), or a ``dict`` carrying the
-    image under ``image`` / ``images`` / ``b64_json`` / ``data``. Handling only
-    ``str``/``list`` (the previous behaviour) left dict returns unconverted and
-    produced corrupted output.
+ICON_SIDE_PX = 128
+
+
+def _looks_like_encoded_image(data: bytes) -> bool:
+    """True only when ``data`` starts with a known image container signature."""
+    if not data or len(data) < 12:
+        return False
+    if any(data.startswith(prefix) for prefix in _IMAGE_MAGIC_PREFIXES):
+        return True
+    return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
+def _decode_base64_image(payload: str) -> bytes:
+    """Strictly decode a base64 image payload and prove it is a real image.
+
+    ``validate=True`` is essential: it rejects stray characters instead of
+    silently skipping them, so a mis-typed payload fails loudly rather than
+    producing plausible-looking corrupted pixels.
+    """
+    cleaned = payload.split(",", 1)[1] if payload.startswith("data:") else payload
+    cleaned = "".join(cleaned.split())
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+    except Exception as exc:
+        raise ValueError(f"Could not decode base64 image payload: {exc}") from exc
+    if not _looks_like_encoded_image(decoded):
+        raise ValueError("Base64 payload does not contain a recognizable image.")
+    return decoded
+
+
+def _extract_icon_bytes(raw) -> bytes:
+    """Normalize any TTI client return shape into verified encoded image bytes.
+
+    Accepted shapes (all of them validated before returning):
+
+    * ``bytes``/``bytearray`` holding an encoded image (PNG/JPEG/WebP/GIF/BMP/TIFF)
+    * ``str`` holding base64, with or without a ``data:`` URI prefix
+    * ``list``/``tuple`` — the first item is unwrapped
+    * ``dict`` carrying the image under ``image`` / ``images`` / ``b64_json`` /
+      ``data`` / ``image_base64`` (one level of nesting tolerated)
+
+    Every branch ends with a magic-byte check, so a malformed payload raises an
+    actionable error instead of silently rendering a corrupted icon.
     """
     if raw is None:
         raise ValueError("Image generation returned no data.")
+
     # Unwrap lists (some TTI clients return a list of results).
     if isinstance(raw, (list, tuple)):
         if not raw:
             raise ValueError("Image generation returned an empty list.")
         return _extract_icon_bytes(raw[0])
+
     # Unwrap dicts (OpenAI-style / lollms-style payloads).
     if isinstance(raw, dict):
         for key in ("image", "images", "b64_json", "data", "image_base64"):
-            if key in raw and raw[key]:
-                value = raw[key]
-                if isinstance(value, (list, tuple)):
-                    value = value[0] if value else None
-                if isinstance(value, dict):
-                    for sub in ("b64_json", "image", "data"):
-                        if value.get(sub):
-                            return _extract_icon_bytes(value[sub])
-                    raise ValueError("Unrecognized nested image payload.")
-                return _extract_icon_bytes(value)
+            value = raw.get(key)
+            if not value:
+                continue
+            if isinstance(value, (list, tuple)):
+                value = value[0] if value else None
+            if isinstance(value, dict):
+                for sub in ("b64_json", "image", "data"):
+                    if value.get(sub):
+                        return _extract_icon_bytes(value[sub])
+                raise ValueError("Unrecognized nested image payload.")
+            return _extract_icon_bytes(value)
         raise ValueError("Unrecognized image payload structure.")
+
     if isinstance(raw, str):
-        if raw.startswith("data:"):
-            raw = raw.split(",", 1)[1]
-        try:
-            return base64.b64decode(raw)
-        except Exception as exc:
-            raise ValueError(f"Could not decode base64 image: {exc}") from exc
+        return _decode_base64_image(raw)
+
     if isinstance(raw, (bytes, bytearray)):
-        return bytes(raw)
+        data = bytes(raw)
+        if _looks_like_encoded_image(data):
+            return data
+        # Some bindings return base64 text already decoded into ``bytes``.
+        try:
+            return _decode_base64_image(data.decode("ascii"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(
+                "Image payload is neither an encoded image nor base64 text."
+            ) from exc
+
     raise ValueError(f"Unsupported image data type: {type(raw).__name__}")
+
+
+def _render_icon_data_uri(img_bytes: bytes) -> str:
+    """Turn verified image bytes into a square 128px PNG data URI.
+
+    Square-crops to the short side, resamples with LANCZOS, then re-opens the
+    produced PNG to prove the returned payload really decodes at the expected
+    size — so a corrupted icon can never be reported as a success.
+    """
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as img:
+            img.load()
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGB")
+            width, height = img.size
+            side = min(width, height)
+            left = (width - side) // 2
+            top = (height - side) // 2
+            square = img.crop((left, top, left + side, top + side))
+            square = square.resize((ICON_SIDE_PX, ICON_SIDE_PX), Image.LANCZOS)
+            buffer = io.BytesIO()
+            square.save(buffer, format="PNG", optimize=True)
+        png_bytes = buffer.getvalue()
+    except Exception as exc:
+        raise ValueError(f"Could not decode the generated image: {exc}") from exc
+
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as verification:
+            verification.load()
+            if verification.size != (ICON_SIDE_PX, ICON_SIDE_PX):
+                raise ValueError(f"Unexpected icon size {verification.size}.")
+            if verification.format != "PNG":
+                raise ValueError(f"Unexpected icon format {verification.format}.")
+    except Exception as exc:
+        raise ValueError(f"Generated icon failed self-verification: {exc}") from exc
+
+    return f"data:image/png;base64,{base64.b64encode(png_bytes).decode('ascii')}"
 
 
 @personalities_router.post("/generate_icon", status_code=status.HTTP_200_OK)
@@ -425,27 +504,16 @@ async def generate_icon(
         # 2) Render. A negative prompt steers away from the common bad outputs
         #    (text, watermarks, cluttered scenes) that make icons look broken.
         negative_prompt = "text, watermark, logo, blurry, low quality, deformed, cluttered background, multiple subjects"
-        img_bytes = lc.tti.generate_image(
+        raw_image = lc.tti.generate_image(
             refined_prompt, width=512, height=512, negative_prompt=negative_prompt
         )
 
-        # 3) Robust extraction (bytes / base64 / list / dict).
-        img_bytes = _extract_icon_bytes(img_bytes)
+        # 3) Strict extraction: a payload that is not provably an encoded image
+        #    raises here instead of being handed to Pillow as garbage pixels.
+        img_bytes = _extract_icon_bytes(raw_image)
 
-        # 4) Square-crop then downscale to a tight 128px PNG icon.
-        with Image.open(io.BytesIO(img_bytes)) as img:
-            if img.mode not in ("RGB", "RGBA"):
-                img = img.convert("RGB")
-            width, height = img.size
-            side = min(width, height)
-            left = (width - side) // 2
-            top = (height - side) // 2
-            img = img.crop((left, top, left + side, top + side))
-            img.thumbnail((128, 128))
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            icon_base64 = f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode('utf-8')}"
-            return {"icon_base64": icon_base64}
+        # 4) Square-crop, downscale and self-verify the produced icon.
+        return {"icon_base64": _render_icon_data_uri(img_bytes)}
     except HTTPException:
         raise
     except Exception as e:

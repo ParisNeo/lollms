@@ -10,6 +10,7 @@ import { useImageStore } from '../../stores/images';
 import DiscussionList from './DiscussionList.vue';
 import VideoProjectList from './VideoProjectList.vue';
 import PersonalityList from './PersonalityList.vue';
+import VoicesStudioList from './VoicesStudioList.vue';
 
 import logoDefault from '../../assets/logo.png';
 import IconPlus from '../../assets/icons/IconPlus.vue';
@@ -126,6 +127,7 @@ onUnmounted(() => {
 
 const currentContext = computed(() => {
     const path = route.path;
+    if (path.startsWith('/voices-studio')) return 'voices';
     if (path.startsWith('/notebooks') || path.startsWith('/notebook-studio')) return 'notebooks';
     if (path.startsWith('/datastores')) return 'data';
     if (path.startsWith('/flow-studio')) return 'flows';
@@ -205,6 +207,7 @@ async function handlePlusClick() {
       <template v-if="isSidebarOpen">
         <VideoProjectList v-if="currentContext === 'video'" class="h-full" />
         <PersonalityList v-else-if="currentContext === 'personality'" class="h-full" />
+        <VoicesStudioList v-else-if="currentContext === 'voices'" class="h-full" />
         <DiscussionList v-else class="h-full" />
       </template>
 

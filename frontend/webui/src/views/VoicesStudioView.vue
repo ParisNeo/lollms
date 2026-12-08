@@ -1,5 +1,6 @@
 <script setup>
-import { ref, onMounted, computed, watch } from 'vue';
+import { ref, onMounted, onUnmounted, computed, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import { useVoicesStore } from '../stores/voices';
 import { useAuthStore } from '../stores/auth';
@@ -17,16 +18,12 @@ import IconMicrophone from '../assets/icons/IconMicrophone.vue';
 import IconSpeakerWave from '../assets/icons/IconSpeakerWave.vue';
 import IconSparkles from '../assets/icons/IconSparkles.vue';
 import IconPlus from '../assets/icons/IconPlus.vue';
-import IconPencil from '../assets/icons/IconPencil.vue';
-import IconTrash from '../assets/icons/IconTrash.vue';
 import IconStopCircle from '../assets/icons/IconStopCircle.vue';
-import IconPlayCircle from '../assets/icons/IconPlayCircle.vue';
 import IconAnimateSpin from '../assets/icons/IconAnimateSpin.vue';
 import IconCopy from '../assets/icons/IconCopy.vue';
 import IconCheckCircle from '../assets/icons/IconCheckCircle.vue';
 import IconArrowDownTray from '../assets/icons/IconArrowDownTray.vue';
 import IconArrowUpTray from '../assets/icons/IconArrowUpTray.vue';
-import IconDocumentText from '../assets/icons/IconDocumentText.vue';
 
 const voicesStore = useVoicesStore();
 const authStore = useAuthStore();
@@ -34,17 +31,39 @@ const uiStore = useUiStore();
 const dataStore = useDataStore();
 const discussionsStore = useDiscussionsStore();
 
-const { voices, isLoading } = storeToRefs(voicesStore);
+const { voices } = storeToRefs(voicesStore);
 const { user } = storeToRefs(authStore);
-const { availableTtsModels } = storeToRefs(dataStore);
+const route = useRoute();
 
-// Active studio mode: 'generator' | 'library' | 'stt' | 'translation'.
-// Initial value is a placeholder; `watch(availableModes)` snaps it to the
-// first supported mode once the user's bindings are known.
-const activeMode = ref('generator');
+// Active studio mode and the selected project are SHARED with the global
+// sidebar (VoicesStudioList.vue) through the voices store, so the list column
+// and this workbench always agree. The mode switcher + project list live in the
+// sidebar — exactly like every other studio — leaving this view as the purely
+// full-width workbench.
+const { studioMode: activeMode, activeVoiceProjectId } = storeToRefs(voicesStore);
 
+// Only these modes are project-based; the sidebar lists their projects.
+const PROJECT_KINDS = { meeting: 'meeting', visualizer: 'visualizer' };
 
-// Capability Flags
+// Reset the project selection when leaving a project-based mode so a meeting
+// project never lingers as selected under the visualizer tab.
+watch(activeMode, (mode) => {
+    if (!PROJECT_KINDS[mode]) {
+        voicesStore.activeVoiceProjectId = null;
+    }
+});
+
+// A sub-app may auto-create a project internally (e.g. recording + transcribing
+// before any manual selection). Re-sync the sidebar list and selection when it
+// reports back so the shared list never drifts from the sub-app state.
+async function handleProjectAutoCreated(projectId) {
+    if (!projectId) return;
+    try {
+        await voicesStore.fetchVoiceProjects();
+    } catch (_) { /* noop */ }
+    voicesStore.activeVoiceProjectId = projectId;
+}
+
 const isTtsActive = computed(() => !!user.value?.tts_binding_model_name);
 const isSttActive = computed(() => !!user.value?.stt_binding_model_name);
 const hasNeither = computed(() => !isTtsActive.value && !isSttActive.value);
@@ -285,29 +304,6 @@ function selectVoice(voiceId) {
     activeMode.value = 'library';
 }
 
-async function handleDeleteVoice(voice) {
-    const confirmed = await uiStore.showConfirmation({
-        title: `Delete Voice: ${voice.alias}`,
-        message: 'Are you sure you want to permanently delete this voice? This cannot be undone.',
-        confirmText: 'Delete'
-    });
-    if (confirmed?.confirmed || confirmed === true) {
-        await voicesStore.deleteVoice(voice.id);
-        if (selectedVoiceId.value === voice.id) {
-            selectedVoiceId.value = null;
-        }
-    }
-}
-
-async function handleSetActiveVoice(voiceId) {
-    await voicesStore.setActiveVoice(voiceId);
-    // Optimistic mirror: guarantees the selector updates even if the store's
-    // reactive `user` field lags behind the API response.
-    synthSelectedVoiceId.value = voiceId;
-    if (!s2sSelectedVoiceId.value) {
-        s2sSelectedVoiceId.value = voiceId;
-    }
-}
 
 // --- STT Methods ---
 async function startSttRecording() {
@@ -434,126 +430,40 @@ async function executeAudioToAudio() {
     }
 }
 
+// Sidebar interactions land here through the shared query/events: selecting a
+// voice profile pushes ?voiceId=…, and the "New" button dispatches
+// lollms:new-voice-profile. Both simply drive the workbench's own state.
+function openVoiceFromQuery() {
+    const voiceId = route.query.voiceId;
+    if (typeof voiceId === 'string' && voiceId) {
+        selectVoice(voiceId);
+    }
+}
+
+function handleNewVoiceProfileEvent() {
+    activeMode.value = 'library';
+    showAddForm();
+}
+
+watch(() => route.query.voiceId, openVoiceFromQuery);
+
 onMounted(() => {
     voicesStore.fetchVoices();
+    voicesStore.fetchVoiceProjects();
     dataStore.fetchAvailableTtsModels();
     dataStore.fetchAvailableSttModels();
+    openVoiceFromQuery();
+    window.addEventListener('lollms:new-voice-profile', handleNewVoiceProfileEvent);
+});
+
+onUnmounted(() => {
+    window.removeEventListener('lollms:new-voice-profile', handleNewVoiceProfileEvent);
 });
 </script>
 
 <template>
-    <PageViewLayout title="Voices Studio" :title-icon="IconMicrophone">
-        
-        <!-- SIDEBAR -->
-        <template #sidebar>
-            <div v-if="hasNeither" class="p-4 text-center text-xs text-gray-500 space-y-3">
-                <p>No TTS or STT speech bindings are currently active.</p>
-                <router-link to="/settings" class="btn btn-primary btn-sm w-full block">Configure Bindings</router-link>
-            </div>
-
-            <div v-else class="h-full flex flex-col min-h-0 space-y-4">
-                <!-- Mode Switcher (only modes the active bindings support) -->
-                <div class="p-1 bg-gray-100 dark:bg-gray-800 rounded-xl flex flex-col gap-1 shrink-0">
-                    <button 
-                        v-if="isTtsActive"
-                        @click="activeMode = 'generator'" 
-                        class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
-                        :class="activeMode === 'generator' ? 'bg-white dark:bg-gray-700 text-blue-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    >
-                        <IconSpeakerWave class="w-4 h-4 text-blue-500" />
-                        <span>TTS Speech Studio</span>
-                    </button>
-                    <button 
-                        v-if="isTtsActive"
-                        @click="activeMode = 'library'" 
-                        class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
-                        :class="activeMode === 'library' ? 'bg-white dark:bg-gray-700 text-blue-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    >
-                        <span>🎙️</span>
-                        <span>Voice Profiles ({{ voices.length }})</span>
-                    </button>
-                    <button 
-                        v-if="isSttActive"
-                        @click="activeMode = 'stt'" 
-                        class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
-                        :class="activeMode === 'stt' ? 'bg-white dark:bg-gray-700 text-blue-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    >
-                        <IconMicrophone class="w-4 h-4 text-teal-500" />
-                        <span>STT Transcribe</span>
-                    </button>
-                    <button 
-                        v-if="isSttActive"
-                        @click="activeMode = 'meeting'" 
-                        class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
-                        :class="activeMode === 'meeting' ? 'bg-white dark:bg-gray-700 text-amber-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    >
-                        <IconDocumentText class="w-4 h-4 text-amber-500" />
-                        <span>Meeting Memo</span>
-                    </button>
-                    <button 
-                        v-if="isSttActive"
-                        @click="activeMode = 'visualizer'" 
-                        class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
-                        :class="activeMode === 'visualizer' ? 'bg-white dark:bg-gray-700 text-indigo-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    >
-                        <IconSparkles class="w-4 h-4 text-indigo-500" />
-                        <span>Text Visualizer</span>
-                    </button>
-                    <button 
-                        v-if="canTranslate"
-                        @click="activeMode = 'translation'" 
-                        class="py-2 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-2"
-                        :class="activeMode === 'translation' ? 'bg-white dark:bg-gray-700 text-purple-600 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    >
-                        <IconSparkles class="w-4 h-4 text-purple-500" />
-                        <span>Audio-to-Audio</span>
-                    </button>
-                </div>
-
-                <!-- Voice Profiles List -->
-                <div v-if="isTtsActive" class="flex-1 flex flex-col min-h-0">
-                    <button @click="showAddForm" class="w-full flex items-center space-x-3 text-left px-3 py-2 rounded-xl text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-900/40 transition-colors shrink-0">
-                        <IconPlus class="w-4 h-4 shrink-0" />
-                        <span>Add Voice Profile</span>
-                    </button>
-                    
-                    <div class="overflow-y-auto custom-scrollbar grow mt-2 pr-1 space-y-1">
-                        <div v-if="isLoading" class="p-4 text-center text-xs text-gray-400">Loading voices...</div>
-                        <div v-else-if="voices.length === 0" class="p-4 text-center text-xs text-gray-400 italic">No custom voices saved.</div>
-                        <ul v-else class="space-y-1">
-                            <li v-for="voice in voices" :key="voice.id">
-                                <div class="w-full text-left px-3 py-2 rounded-xl text-xs transition-all group flex justify-between items-center border"
-                                     :class="{
-                                         'bg-blue-50 dark:bg-blue-900/30 border-blue-500/40 text-blue-700 dark:text-blue-300 font-bold': selectedVoiceId === voice.id && activeMode === 'library' && !isAddFormVisible, 
-                                         'border-transparent text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800': selectedVoiceId !== voice.id || activeMode !== 'library' || isAddFormVisible
-                                     }">
-                                    <button @click="selectVoice(voice.id)" class="grow text-left truncate flex items-center gap-2">
-                                        <span>🎙️</span>
-                                        <span class="truncate">{{ voice.alias }}</span>
-                                    </button>
-                                    <div class="flex items-center shrink-0 gap-1.5">
-                                        <button 
-                                            @click.stop="handleSetActiveVoice(voice.id)" 
-                                            class="px-1.5 py-0.5 text-[9px] font-black uppercase rounded-md transition-colors"
-                                            :class="user && user.active_voice_id === voice.id ? 'bg-emerald-500 text-white shadow-xs' : 'text-gray-400 hover:text-emerald-600 bg-gray-100 dark:bg-gray-800'"
-                                            title="Set as global active speech voice"
-                                        >
-                                            {{ user && user.active_voice_id === voice.id ? 'Active' : 'Set' }}
-                                        </button>
-                                        <div class="flex items-center opacity-0 group-hover:opacity-100 transition-opacity ml-1">
-                                            <button @click.stop="selectVoice(voice.id)" title="Edit" class="p-1 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-md"><IconPencil class="w-3.5 h-3.5" /></button>
-                                            <button @click.stop="handleDeleteVoice(voice)" title="Delete" class="p-1 hover:bg-red-100 dark:hover:bg-red-900/50 text-red-500 rounded-md"><IconTrash class="w-3.5 h-3.5" /></button>
-                                        </div>
-                                    </div>
-                                </div>
-                            </li>
-                        </ul>
-                    </div>
-                </div>
-            </div>
-        </template>
-
-        <!-- MAIN VIEWPORT -->
+    <PageViewLayout title="Voices Studio" :title-icon="IconMicrophone" :show-sidebar="false">
+        <!-- MAIN VIEWPORT (full width — the list lives in the global sidebar) -->
         <template #main>
             <!-- Mode 0: Fallback -->
             <div v-if="hasNeither" class="h-full flex flex-col items-center justify-center text-center p-8">
@@ -780,12 +690,12 @@ onMounted(() => {
 
             <!-- Mode 3b: MEETING MEMO (transcribe + editable + generate documents) -->
             <div v-else-if="activeMode === 'meeting' && isSttActive" class="h-full overflow-hidden">
-                <MeetingMemo />
+                <MeetingMemo :project-id="activeVoiceProjectId" @project-created="handleProjectAutoCreated" />
             </div>
 
             <!-- Mode 3c: TEXT VISUALIZER (timestamped transcript → synced animated HTML) -->
             <div v-else-if="activeMode === 'visualizer' && isSttActive" class="h-full overflow-hidden">
-                <TextVisualizer />
+                <TextVisualizer :project-id="activeVoiceProjectId" @project-created="handleProjectAutoCreated" />
             </div>
 
             <!-- Mode 4: AUDIO-TO-AUDIO TRANSLATION -->

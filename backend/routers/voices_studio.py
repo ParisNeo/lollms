@@ -560,10 +560,12 @@ def _voice_project_public(discussion) -> Dict[str, Any]:
     """Serialize a voice-project discussion into the light view model the
     Voices Studio consumes (id + title + kind + timestamps)."""
     metadata = discussion.metadata or {}
+    settings = metadata.get("voice_project_settings")
     return {
         "id": discussion.id,
         "title": metadata.get("title") or f"Voice Project {discussion.id[:8]}",
         "kind": metadata.get("voice_project_kind"),
+        "settings": settings if isinstance(settings, dict) else {},
         "created_at": discussion.created_at.isoformat() if discussion.created_at else None,
         "updated_at": discussion.updated_at.isoformat() if discussion.updated_at else None,
     }
@@ -612,10 +614,12 @@ async def list_voice_projects(current_user: UserAuthDetails = Depends(get_curren
             kind = meta.get("voice_project_kind")
             if kind not in VOICE_PROJECT_KINDS:
                 continue
+            settings = meta.get("voice_project_settings")
             projects.append({
                 "id": d_id,
                 "title": meta.get("title") or f"Voice Project {str(d_id)[:8]}",
                 "kind": kind,
+                "settings": settings if isinstance(settings, dict) else {},
                 "created_at": str(row.get("created_at")) if row.get("created_at") else None,
                 "updated_at": str(row.get("updated_at")) if row.get("updated_at") else None,
             })
@@ -660,6 +664,48 @@ async def create_voice_project(
     except Exception:
         pass
     return _voice_project_public(discussion)
+
+
+@voices_studio_router.put("/projects/{project_id}/settings", response_model=Dict[str, Any])
+async def update_voice_project_settings(
+    project_id: str,
+    payload: Dict[str, Any],
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Persist a voice project's UI/authoring settings in the discussion metadata.
+
+    The Text Visualizer (and any future sub-app) keeps its authoring state —
+    source mode, pasted text, design brief, chosen language — alongside the
+    project instead of only in browser memory, so a user can close the app and
+    resume refining the SAME visualization days later. Arbitrary JSON scalars
+    are stored under a namespaced ``voice_project_settings`` map so the rest of
+    the discussion metadata is never touched.
+    """
+    try:
+        discussion = get_user_discussion(
+            current_user.username, project_id, create_if_missing=False
+        )
+    except Exception as e:
+        trace_exception(e)
+        raise HTTPException(status_code=500, detail=f"Failed to load voice project: {e}")
+    if not discussion:
+        raise HTTPException(status_code=404, detail="Voice project not found.")
+    metadata = discussion.metadata or {}
+    if metadata.get("voice_project_kind") not in VOICE_PROJECT_KINDS:
+        raise HTTPException(status_code=400, detail="Not a voice project.")
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Settings payload must be an object.")
+
+    existing = metadata.get("voice_project_settings")
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    merged.update(payload)
+    discussion.set_metadata_item("voice_project_settings", merged)
+    try:
+        discussion.commit()
+    except Exception:
+        pass
+    return {"message": "Settings saved.", "settings": merged}
 
 
 @voices_studio_router.delete("/projects/{project_id}", status_code=200)

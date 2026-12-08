@@ -1,7 +1,6 @@
 <script setup>
 import { ref, onUnmounted, watch, markRaw } from 'vue';
 import { useUiStore } from '../../stores/ui';
-import IconArrowLeft from '../../assets/icons/IconArrowLeft.vue';
 
 const props = defineProps({
   title: {
@@ -42,16 +41,6 @@ onUnmounted(() => {
 
         <div class="p-4 space-y-1 overflow-y-auto grow custom-scrollbar">
             <slot name="sidebar"></slot>
-        </div>
-
-        <div class="mt-auto p-4 border-t dark:border-gray-700 shrink-0">
-            <router-link 
-                to="/" 
-                class="flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-colors"
-            >
-                <IconArrowLeft class="w-5 h-5" />
-                <span>Back to App</span>
-            </router-link>
         </div>
     </nav>
 

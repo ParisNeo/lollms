@@ -561,8 +561,17 @@ async function saveSoul() {
   }
 }
 
+// The backend accepts a data URI or bare base64, but sending the bare payload
+// keeps the request body small and matches what other editors send.
+function stripDataUrl(value) {
+  if (typeof value !== 'string' || !value) return value ?? null;
+  const comma = value.indexOf(',');
+  return value.startsWith('data:') && comma !== -1 ? value.slice(comma + 1) : value;
+}
+
 function handleIconUpload(event) {
   const file = event.target.files?.[0];
+  event.target.value = '';
   if (!file) return;
   const reader = new FileReader();
   reader.onload = () => { metaForm.value.icon_base64 = reader.result; };
@@ -580,7 +589,7 @@ async function saveMetadata() {
         description: metaForm.value.description,
         author: metaForm.value.author,
         category: metaForm.value.category,
-        icon_base64: metaForm.value.icon_base64,
+        icon_base64: stripDataUrl(metaForm.value.icon_base64),
       }
     );
     await refreshDetail();

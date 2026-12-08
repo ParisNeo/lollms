@@ -1,6 +1,6 @@
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
+import { ref, computed, onUnmounted, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useDiscussionsStore } from '../../stores/discussions';
 import { useVoicesStore } from '../../stores/voices';
@@ -19,19 +19,29 @@ import IconPencil from '../../assets/icons/IconPencil.vue';
 import IconCheckCircle from '../../assets/icons/IconCheckCircle.vue';
 import IconCode from '../../assets/icons/IconCode.vue';
 import IconFolder from '../../assets/icons/IconFolder.vue';
-import IconPlus from '../../assets/icons/IconPlus.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconPlayCircle from '../../assets/icons/IconPlayCircle.vue';
+import IconPlus from '../../assets/icons/IconPlus.vue';
+import IconWeb from '../../assets/icons/ui/IconWeb.vue';
+import IconPaperclip from '../../assets/icons/ui/IconPaperclip.vue';
+
+const props = defineProps({
+    // Selected voice project, owned by the Voices Studio sidebar (the shared
+    // project list lives there so every sub-app presents its items the same way).
+    projectId: { type: String, default: null }
+});
+const emit = defineEmits(['project-created']);
 
 const discussionsStore = useDiscussionsStore();
 const voicesStore = useVoicesStore();
 const uiStore = useUiStore();
 const { activeDiscussionArtefacts, generationInProgress } = storeToRefs(discussionsStore);
 
-// Voice Projects (dedicated space via /api/voices-studio/projects).
-// Projects are tagged discussions kept OUT of the chat sidebar by the backend.
-const { voiceProjects: projects, isLoadingProjects } = storeToRefs(voicesStore);
-const activeProjectId = ref(null);
+// Voice projects are dedicated spaces via /api/voices-studio/projects tagged
+// kind='visualizer'. The LIST is rendered by the studio sidebar; this component
+// only resolves the active project from the prop it is handed.
+const { voiceProjects: projects } = storeToRefs(voicesStore);
+const activeProjectId = computed(() => props.projectId || null);
 
 const activeProject = computed(() =>
     projects.value.find(p => p.id === activeProjectId.value) || null
@@ -60,6 +70,9 @@ const sourceAudioUploaded = ref(false);
 const sourceMode = ref('audio'); // 'audio' | 'text'
 const manualText = ref('');
 const vizLanguage = ref('auto');
+// Guard so restoring persisted settings never triggers a redundant save loop.
+const isHydratingSettings = ref(false);
+let settingsSaveTimer = null;
 
 // Visual design instruction state
 const visualStyle = ref('Cyberpunk neon equalizer with glowing bars');
@@ -199,43 +212,40 @@ const previewUrl = computed(() => {
     return `/api/discussions/${vizDiscussionId.value}/artefacts/${encodeURIComponent(title)}/serve_html?${params.toString()}`;
 });
 
-// Project management
-async function loadProjects() {
-    try {
-        await voicesStore.fetchVoiceProjects();
-    } catch (e) {
-        console.warn('Could not load voice projects:', e);
-    }
-}
-
-async function createProject() {
-    const title = (window.prompt('Name this voice project:', 'New Visualizer') || '').trim();
-    if (!title) return;
-    try {
-        const project = await voicesStore.createVoiceProject(title, 'visualizer');
-        if (project?.id) {
-            await selectProject(project.id);
-            uiStore.addNotification(`Created voice project "${title}".`, 'success');
-        }
-    } catch (e) {
-        console.warn('Could not create the voice project:', e);
-    }
-}
-
-async function selectProject(projectId) {
-    const project = projects.value.find(p => p.id === projectId);
-    if (!project) return;
-    activeProjectId.value = projectId;
-    vizDiscussionId.value = project.id;
+// --- Active project synchronisation (the sidebar owns the project LIST) ---
+/**
+ * Load the workspace for a project id handed down by the studio sidebar:
+ * select its discussion, then restore persisted transcript + timing segments.
+ */
+async function openProject(projectId) {
+    if (!projectId) return;
+    vizDiscussionId.value = projectId;
     resetCaptureState();
     showPreview.value = false;
     try {
-        await discussionsStore.selectDiscussion(project.id);
+        await discussionsStore.selectDiscussion(projectId);
     } catch (e) {
         console.warn('Could not load the project workspace:', e);
     }
-    await restorePersistedSegments(project.id);
+    await hydrateSettings();
+    await restorePersistedSegments(projectId);
 }
+
+// React to the sidebar selection (including resets to null).
+watch(
+    () => props.projectId,
+    (newId, oldId) => {
+        if (newId === oldId) return;
+        if (!newId) {
+            vizDiscussionId.value = null;
+            resetCaptureState();
+            showPreview.value = false;
+            return;
+        }
+        openProject(newId);
+    },
+    { immediate: true }
+);
 
 /**
  * Restore timedSegments + transcript from the project's persisted
@@ -252,8 +262,10 @@ async function restorePersistedSegments(discussionId) {
     const hasSegments = artifacts.some(a => a && a.title === SEGMENTS_ASSET_NAME);
     if (!hasSegments) return;
     try {
-        const raw = await discussionsStore.fetchArtefactContent(discussionId, SEGMENTS_ASSET_NAME);
-        const parsed = JSON.parse(raw);
+        const raw = await discussionsStore.fetchArtefactContent(
+            { discussionId, artefactTitle: SEGMENTS_ASSET_NAME, strategy: 'raw' }
+        );
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
         if (Array.isArray(parsed) && parsed.length > 0) {
             timedSegments.value = parsed.map(seg => ({
                 start: Number(seg.start) || 0,
@@ -267,33 +279,139 @@ async function restorePersistedSegments(discussionId) {
     }
 }
 
-async function deleteProject(projectId) {
-    const project = projects.value.find(p => p.id === projectId);
-    if (!project) return;
-    const confirmed = await uiStore.showConfirmation({
-        title: `Delete voice project "${project.title}"?`,
-        message: 'This permanently deletes the project, its source audio, and generated files.',
-        confirmText: 'Delete',
-        danger: true
-    });
-    if (!confirmed?.confirmed && confirmed !== true) return;
-    try {
-        await voicesStore.deleteVoiceProject(project.id);
-    } catch (e) {
-        console.warn('Failed to delete voice project:', e);
-    }
-    if (activeProjectId.value === projectId) {
-        activeProjectId.value = null;
-        vizDiscussionId.value = null;
-        resetCaptureState();
-        showPreview.value = false;
-    }
-}
 
 function resetCaptureState() {
     resetCapture();
     manualText.value = '';
     sourceAudioUploaded.value = false;
+}
+
+// --- Authoring-state persistence (survives closing the app) ---
+/**
+ * Restore the visualizer authoring state (source mode, pasted text, design
+ * brief, library, language) from the project's discussion metadata. This is
+ * what lets a user close the app and resume refining the SAME visualization
+ * days later instead of re-typing the whole brief. Best-effort: any missing
+ * field keeps its current default.
+ */
+async function hydrateSettings() {
+    const project = activeProject.value;
+    const settings = project && project.settings;
+    if (!settings || typeof settings !== 'object') return;
+    isHydratingSettings.value = true;
+    try {
+        if (settings.sourceMode === 'text' || settings.sourceMode === 'audio') {
+            sourceMode.value = settings.sourceMode;
+        }
+        if (typeof settings.manualText === 'string') manualText.value = settings.manualText;
+        if (typeof settings.visualStyle === 'string' && settings.visualStyle) visualStyle.value = settings.visualStyle;
+        if (typeof settings.library === 'string' && ANIMATION_LIBRARIES.some(l => l.value === settings.library)) {
+            library.value = settings.library;
+        }
+        if (typeof settings.syncFocus === 'string' && settings.syncFocus) syncFocus.value = settings.syncFocus;
+        if (typeof settings.language === 'string' && VIZ_LANGUAGES.some(l => l.code === settings.language)) {
+            vizLanguage.value = settings.language;
+        }
+    } finally {
+        isHydratingSettings.value = false;
+    }
+}
+
+/**
+ * Persist the current authoring state back onto the project. Debounced so a
+ * typist in the textarea does not hammer the API; always best-effort.
+ */
+function scheduleSettingsSave() {
+    if (isHydratingSettings.value) return;
+    if (!activeProjectId.value) return;
+    if (settingsSaveTimer) clearTimeout(settingsSaveTimer);
+    settingsSaveTimer = setTimeout(() => {
+        settingsSaveTimer = null;
+        persistSettingsNow();
+    }, 900);
+}
+
+function persistSettingsNow() {
+    const projectId = activeProjectId.value;
+    if (!projectId) return;
+    voicesStore.saveVoiceProjectSettings(projectId, {
+        sourceMode: sourceMode.value,
+        manualText: manualText.value,
+        visualStyle: visualStyle.value,
+        library: library.value,
+        syncFocus: syncFocus.value,
+        language: vizLanguage.value,
+    });
+}
+
+watch([sourceMode, manualText, visualStyle, library, syncFocus, vizLanguage], scheduleSettingsSave);
+
+// --- Stop an in-flight visualizer build/update ---
+const isGenerating = computed(() => isSending.value || generationInProgress.value);
+
+function stopVisualizerGeneration() {
+    if (!isGenerating.value) return;
+    discussionsStore.stopGeneration();
+    isSending.value = false;
+    // Re-sync artefacts so any partial HTML the model already emitted shows up.
+    if (vizDiscussionId.value && typeof discussionsStore.fetchArtefacts === 'function') {
+        discussionsStore.fetchArtefacts(vizDiscussionId.value).catch(() => { /* noop */ });
+    }
+}
+
+// --- Add more material to the backing discussion (reuses chat-input modals) ---
+const isAddingMaterial = ref(false);
+const materialFileInput = ref(null);
+
+function ensureProject() {
+    if (!activeProjectId.value) {
+        uiStore.addNotification('Create or select a voice project first.', 'warning');
+        return false;
+    }
+    return true;
+}
+
+function openCreateMaterial() {
+    if (!ensureProject()) return;
+    uiStore.openModal('createArtefact', { discussionId: vizDiscussionId.value });
+}
+
+function openImportFromInternet() {
+    if (!ensureProject()) return;
+    uiStore.openModal('importFromInternet', { discussionId: vizDiscussionId.value, mode: 'url' });
+}
+
+function triggerMaterialUpload() {
+    if (!ensureProject()) return;
+    materialFileInput.value?.click();
+}
+
+async function handleMaterialFiles(event) {
+    const files = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (files.length === 0 || !ensureProject()) return;
+    isAddingMaterial.value = true;
+    try {
+        await Promise.all(files.map(file =>
+            discussionsStore.addArtefact({
+                discussionId: vizDiscussionId.value,
+                file,
+                extractImages: true,
+                auto_load: true,
+                pdfMode: 'text_and_embedded_images'
+            })
+        ));
+        await discussionsStore.fetchArtefacts(vizDiscussionId.value);
+        uiStore.addNotification(
+            files.length === 1 ? `Added "${files[0].name}" to the project.` : `Added ${files.length} files to the project.`,
+            'success'
+        );
+    } catch (e) {
+        console.warn('Could not add material files:', e);
+        uiStore.addNotification('Some files could not be added.', 'error');
+    } finally {
+        isAddingMaterial.value = false;
+    }
 }
 
 // Recording helpers
@@ -366,6 +484,24 @@ async function persistVizArtefacts() {
     if (!vizDiscussionId.value) return;
     const block = buildTimedTranscriptBlock();
     if (!block || !block.trim()) return;
+
+    // Text mode: there is no audio and no timed segments. Persist the pasted
+    // text as the transcript artefact so the LLM always has it in context, and
+    // so it survives an app restart (it is also mirrored into project settings).
+    if (sourceMode.value === 'text') {
+        try {
+            await voicesStore.registerMemoArtefacts(vizDiscussionId.value, {
+                transcript: `# Transcript\n\n${block}`,
+                transcriptTitle: TRANSCRIPT_ASSET_NAME,
+            });
+            if (typeof discussionsStore.fetchArtefacts === 'function') {
+                try { await discussionsStore.fetchArtefacts(vizDiscussionId.value); } catch (_) { /* noop */ }
+            }
+        } catch (e) {
+            console.warn('Could not persist the pasted transcript artefact:', e);
+        }
+        return;
+    }
 
     const normalized = Array.isArray(timedSegments.value) && timedSegments.value.length > 0
         ? JSON.stringify(timedSegments.value.map(seg => ({
@@ -514,7 +650,8 @@ async function sendVisualizerRequest(userInstruction) {
         );
         return;
     }
-    if (isSending.value) return;
+    if (isGenerating.value) return;
+    persistSettingsNow();
     isSending.value = true;
     try {
         await persistVizArtefacts();
@@ -651,13 +788,14 @@ async function downloadBundle() {
     }
 }
 
-onMounted(() => {
-    loadProjects();
-});
 
 onUnmounted(() => {
     if (recordedAudioUrl.value) {
         try { URL.revokeObjectURL(recordedAudioUrl.value); } catch (_) { /* noop */ }
+    }
+    if (settingsSaveTimer) {
+        clearTimeout(settingsSaveTimer);
+        settingsSaveTimer = null;
     }
 });
 
@@ -669,64 +807,10 @@ watch(() => previewArtefact.value?.updated_at, () => {
 <template>
     <div class="p-6 h-full w-full overflow-y-auto custom-scrollbar">
         <div class="w-full max-w-6xl mx-auto">
-            <div class="grid grid-cols-1 md:grid-cols-[15rem_minmax(0,1fr)] gap-6 items-start">
-                <!-- LEFT: PROJECT LIST PANEL -->
-                <aside class="w-full min-w-0 md:sticky md:top-0">
-                    <div class="bg-white dark:bg-gray-800 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md overflow-hidden flex flex-col">
-                        <div class="p-3 border-b dark:border-gray-700 bg-gray-50/60 dark:bg-gray-900/40 flex items-center justify-between">
-                            <span class="text-[10px] font-black uppercase tracking-widest text-gray-500">Voice Projects ({{ projects.length }})</span>
-                            <button @click="createProject" class="p-1.5 rounded-lg text-indigo-600 hover:bg-indigo-100 dark:hover:bg-indigo-900/40" title="New voice project">
-                                <IconPlus class="w-4 h-4" />
-                            </button>
-                        </div>
-
-                        <div v-if="isLoadingProjects" class="p-6 flex flex-col items-center justify-center gap-2 text-[11px] text-gray-400">
-                            <IconAnimateSpin class="w-5 h-5 animate-spin text-indigo-500" />
-                            <span class="italic">Loading projects…</span>
-                        </div>
-
-                        <div v-else-if="projects.length === 0" class="p-4 text-center text-[11px] text-gray-400 italic">
-                            No voice projects yet.<br>Create one here.
-                        </div>
-
-                        <ul v-else class="p-1.5 space-y-0.5 max-h-[70vh] overflow-y-auto custom-scrollbar">
-                            <li v-for="project in projects" :key="project.id">
-                                <div
-                                    class="group flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl border transition-all cursor-pointer"
-                                    :class="activeProjectId === project.id
-                                        ? 'bg-indigo-50 dark:bg-indigo-900/30 border-indigo-500/40 text-indigo-700 dark:text-indigo-300'
-                                        : 'border-transparent text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800'"
-                                    @click="selectProject(project.id)"
-                                >
-                                    <div class="flex items-center gap-2 min-w-0">
-                                        <IconFolder class="w-4 h-4 shrink-0 text-indigo-500" />
-                                        <span class="truncate text-xs font-medium">{{ project.title }}</span>
-                                    </div>
-                                    <button
-                                        @click.stop="deleteProject(project.id)"
-                                        class="p-1 rounded-md text-red-500 opacity-0 group-hover:opacity-100 hover:bg-red-100 dark:hover:bg-red-900/50 shrink-0 transition-opacity"
-                                        title="Delete project"
-                                    >
-                                        <IconTrash class="w-3.5 h-3.5" />
-                                    </button>
-                                </div>
-                            </li>
-                        </ul>
-
-                        <div class="p-2 border-t dark:border-gray-700">
-                            <button @click="createProject" class="btn btn-primary btn-xs w-full flex items-center justify-center gap-1.5">
-                                <IconPlus class="w-3.5 h-3.5" />
-                                <span>New Voice Project</span>
-                            </button>
-                        </div>
-                    </div>
-                </aside>
-
-                <!-- RIGHT: MAIN WORK AREA -->
-                <div class="w-full min-w-0 space-y-6">
+            <div class="w-full space-y-6">
                     <!-- No project selected -->
                     <div v-if="!activeProject" class="text-center py-10 text-sm text-gray-400 italic">
-                        Select or create a voice project above to begin.
+                        Select or create a voice project in the sidebar to begin.
                     </div>
 
                     <!-- ACTIVE PROJECT -->
@@ -870,10 +954,18 @@ watch(() => previewArtefact.value?.updated_at, () => {
                                 <textarea v-model="syncFocus" rows="2" class="input-field w-full text-xs resize-none" placeholder="e.g. Each spoken word scales up and fades as said; a waveform pulses to the beat."></textarea>
                             </div>
 
-                            <div class="flex justify-end">
-                                <button @click="generateVisualizer" :disabled="isSending || generationInProgress" class="btn btn-primary px-6 py-2.5 rounded-xl shadow-lg flex items-center gap-2">
-                                    <IconAnimateSpin v-if="isSending || generationInProgress" class="w-4 h-4 animate-spin" />
-                                    <IconSparkles v-else class="w-4 h-4" />
+                            <div class="flex justify-end gap-2">
+                                <button
+                                    v-if="isGenerating"
+                                    @click="stopVisualizerGeneration"
+                                    class="btn btn-danger px-6 py-2.5 rounded-xl shadow-lg flex items-center gap-2"
+                                    title="Stop generating the visualizer"
+                                >
+                                    <IconStopCircle class="w-4 h-4" />
+                                    <span>Stop</span>
+                                </button>
+                                <button v-else @click="generateVisualizer" :disabled="isGenerating" class="btn btn-primary px-6 py-2.5 rounded-xl shadow-lg flex items-center gap-2">
+                                    <IconSparkles class="w-4 h-4" />
                                     <span>Build Visualizer</span>
                                 </button>
                             </div>
@@ -922,15 +1014,50 @@ watch(() => previewArtefact.value?.updated_at, () => {
                                     @keydown.enter.exact.prevent="updateVisualizer"
                                 ></textarea>
                                 <button
-                                    @click="updateVisualizer"
-                                    :disabled="isSending || generationInProgress || !updatePrompt.trim()"
-                                    class="btn btn-primary px-5 py-3 rounded-xl shadow-lg flex items-center gap-2"
+                                    v-if="isGenerating"
+                                    @click="stopVisualizerGeneration"
+                                    class="btn btn-danger px-5 py-3 rounded-xl shadow-lg flex items-center gap-2 shrink-0"
+                                    title="Stop updating the visualizer"
                                 >
-                                    <IconAnimateSpin v-if="isSending || generationInProgress" class="w-4 h-4 animate-spin" />
-                                    <IconSparkles v-else class="w-4 h-4" />
+                                    <IconStopCircle class="w-4 h-4" />
+                                    <span>Stop</span>
+                                </button>
+                                <button
+                                    v-else
+                                    @click="updateVisualizer"
+                                    :disabled="isGenerating || !updatePrompt.trim()"
+                                    class="btn btn-primary px-5 py-3 rounded-xl shadow-lg flex items-center gap-2 shrink-0"
+                                >
+                                    <IconSparkles class="w-4 h-4" />
                                     <span>Update Visualizer</span>
                                 </button>
                             </div>
+                        </div>
+
+                        <!-- Add more material to the backing discussion -->
+                        <div class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-3">
+                            <div class="border-b dark:border-gray-700 pb-3">
+                                <h3 class="text-base font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                                    <IconPaperclip class="w-5 h-5 text-indigo-500" /> Project Material
+                                </h3>
+                                <p class="text-xs text-gray-500">Feed the visualizer more source material — write a note, upload files as-is, or pull in a web page. Everything lands in the backing discussion's workspace and becomes available to the assistant.</p>
+                            </div>
+                            <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                <button @click="openCreateMaterial" class="p-2.5 rounded-xl text-left transition-colors flex items-center gap-2.5 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-900/50">
+                                    <IconPencil class="w-4 h-4 text-orange-500 shrink-0" />
+                                    <div class="min-w-0"><p class="text-xs font-bold truncate text-gray-800 dark:text-gray-200">Write a Note</p><p class="text-[9px] text-gray-400">Create blank artefact</p></div>
+                                </button>
+                                <button @click="triggerMaterialUpload" :disabled="isAddingMaterial" class="p-2.5 rounded-xl text-left transition-colors flex items-center gap-2.5 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-900/50" :class="{ 'opacity-60 pointer-events-none': isAddingMaterial }">
+                                    <IconAnimateSpin v-if="isAddingMaterial" class="w-4 h-4 text-emerald-500 shrink-0 animate-spin" />
+                                    <IconPlus v-else class="w-4 h-4 text-emerald-500 shrink-0" />
+                                    <div class="min-w-0"><p class="text-xs font-bold truncate text-gray-800 dark:text-gray-200">{{ isAddingMaterial ? 'Uploading…' : 'Upload Files' }}</p><p class="text-[9px] text-gray-400">Preserve as-is</p></div>
+                                </button>
+                                <button @click="openImportFromInternet" class="p-2.5 rounded-xl text-left transition-colors flex items-center gap-2.5 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-900/50">
+                                    <IconWeb class="w-4 h-4 text-cyan-500 shrink-0" />
+                                    <div class="min-w-0"><p class="text-xs font-bold truncate text-gray-800 dark:text-gray-200">From the Internet</p><p class="text-[9px] text-gray-400">Web, Wiki, YouTube…</p></div>
+                                </button>
+                            </div>
+                            <input ref="materialFileInput" type="file" multiple class="hidden" @change="handleMaterialFiles" accept=".pdf,.docx,.doc,.txt,.md,.csv,.json,.html,.xml,.py,.js,.ts,.css,image/*">
                         </div>
 
                         <!-- Generated artefacts + downloads -->
@@ -959,8 +1086,7 @@ watch(() => previewArtefact.value?.updated_at, () => {
                             </ul>
                         </div>
                     </template>
-                </div><!-- /right work area -->
-            </div><!-- /two-column layout -->
+            </div><!-- /work area -->
         </div>
     </div>
 </template>

@@ -1,6 +1,6 @@
 
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, onUnmounted } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useDiscussionsStore } from '../../stores/discussions';
 import { useVoicesStore } from '../../stores/voices';
@@ -18,23 +18,27 @@ import IconSparkles from '../../assets/icons/IconSparkles.vue';
 import IconSend from '../../assets/icons/IconSend.vue';
 import IconPencil from '../../assets/icons/IconPencil.vue';
 import IconCheckCircle from '../../assets/icons/IconCheckCircle.vue';
-import IconFolder from '../../assets/icons/IconFolder.vue';
-import IconPlus from '../../assets/icons/IconPlus.vue';
-import IconTrash from '../../assets/icons/IconTrash.vue';
+
+const props = defineProps({
+    // Selected meeting project, owned by the Voices Studio sidebar (the shared
+    // project list lives there so every sub-app presents its items the same way).
+    projectId: { type: String, default: null }
+});
+const emit = defineEmits(['project-created']);
 
 const discussionsStore = useDiscussionsStore();
 const voicesStore = useVoicesStore();
 const uiStore = useUiStore();
 const { activeDiscussionArtefacts, generationInProgress, currentDiscussionId } = storeToRefs(discussionsStore);
 
-// Meeting Projects (dedicated spaces via /api/voices-studio/projects, tagged
-// with kind='meeting' so they stay OUT of the chat sidebar). The shared store
-// also holds visualizer projects, so we filter this view down to meetings.
-const { voiceProjects, isLoadingProjects } = storeToRefs(voicesStore);
+// Meeting projects are dedicated spaces via /api/voices-studio/projects tagged
+// kind='meeting'. The LIST itself is rendered by the studio sidebar; this
+// component only resolves the active project from the prop it is handed.
+const { voiceProjects } = storeToRefs(voicesStore);
 const meetingProjects = computed(() =>
     (voiceProjects.value || []).filter(p => p && p.kind === 'meeting')
 );
-const activeProjectId = ref(null);
+const activeProjectId = computed(() => props.projectId || null);
 const activeProject = computed(() =>
     meetingProjects.value.find(p => p.id === activeProjectId.value) || null
 );
@@ -128,43 +132,39 @@ const QUICK_FORMATS = [
     { label: 'PDF', ext: 'pdf' }
 ];
 
-// --- Project management (mirrors the Text Visualizer) ---
-async function loadProjects() {
-    try {
-        await voicesStore.fetchVoiceProjects();
-    } catch (e) {
-        console.warn('Could not load voice projects:', e);
-    }
-}
-
-async function createProject() {
-    const title = (window.prompt('Name this meeting project:', 'New Meeting') || '').trim();
-    if (!title) return;
-    try {
-        const project = await voicesStore.createVoiceProject(title, 'meeting');
-        if (project?.id) {
-            await selectProject(project.id);
-            uiStore.addNotification(`Created meeting project "${title}".`, 'success');
-        }
-    } catch (e) {
-        console.warn('Could not create the meeting project:', e);
-    }
-}
-
-async function selectProject(projectId) {
+// --- Active project synchronisation (the sidebar owns the project LIST) ---
+/**
+ * Load the workspace for a project id handed down by the studio sidebar:
+ * select its discussion, then restore the persisted editable transcript.
+ */
+async function openProject(projectId) {
+    if (!projectId) return;
     const project = meetingProjects.value.find(p => p.id === projectId);
-    if (!project) return;
-    activeProjectId.value = projectId;
-    meetingDiscussionId.value = project.id;
-    meetingTitle.value = project.title || '';
+    meetingDiscussionId.value = projectId;
+    meetingTitle.value = project?.title || meetingTitle.value || '';
     resetCaptureState();
     try {
-        await discussionsStore.selectDiscussion(project.id);
+        await discussionsStore.selectDiscussion(projectId);
     } catch (e) {
         console.warn('Could not load the meeting workspace:', e);
     }
-    await restorePersistedTranscript(project.id);
+    await restorePersistedTranscript(projectId);
 }
+
+// React to the sidebar selection (including resets to null).
+watch(
+    () => props.projectId,
+    (newId, oldId) => {
+        if (newId === oldId) return;
+        if (!newId) {
+            meetingDiscussionId.value = null;
+            resetCaptureState();
+            return;
+        }
+        openProject(newId);
+    },
+    { immediate: true }
+);
 
 /**
  * Restore the editable transcript from the project's persisted transcript
@@ -191,27 +191,6 @@ async function restorePersistedTranscript(discussionId) {
     }
 }
 
-async function deleteProject(projectId) {
-    const project = meetingProjects.value.find(p => p.id === projectId);
-    if (!project) return;
-    const confirmed = await uiStore.showConfirmation({
-        title: `Delete meeting project "${project.title}"?`,
-        message: 'This permanently deletes the project, its transcript, audio, and generated documents.',
-        confirmText: 'Delete',
-        danger: true
-    });
-    if (!confirmed?.confirmed && confirmed !== true) return;
-    try {
-        await voicesStore.deleteVoiceProject(project.id);
-    } catch (e) {
-        console.warn('Failed to delete meeting project:', e);
-    }
-    if (activeProjectId.value === projectId) {
-        activeProjectId.value = null;
-        meetingDiscussionId.value = null;
-        resetCaptureState();
-    }
-}
 
 function resetCaptureState() {
     resetCapture();
@@ -305,7 +284,8 @@ async function ensureMeetingDiscussion() {
     const title = (meetingTitle.value || 'Meeting Memo').trim();
     const project = await voicesStore.createVoiceProject(title, 'meeting');
     meetingDiscussionId.value = project.id;
-    activeProjectId.value = project.id;
+    // Tell the studio sidebar so it refreshes its list and mirrors the selection.
+    emit('project-created', project.id);
     try {
         await discussionsStore.selectDiscussion(project.id);
     } catch (_) { /* noop */ }
@@ -439,9 +419,6 @@ async function downloadProjectBundle() {
     }
 }
 
-onMounted(() => {
-    loadProjects();
-});
 
 onUnmounted(() => {
     if (recordedAudioUrl.value) {
@@ -449,74 +426,16 @@ onUnmounted(() => {
     }
 });
 
-watch(currentDiscussionId, (newId) => {
-    if (newId && !meetingDiscussionId.value) {
-        meetingDiscussionId.value = newId;
-    }
-});
+
 </script>
 
 <template>
     <div class="p-6 h-full w-full overflow-y-auto custom-scrollbar">
         <div class="w-full max-w-6xl mx-auto">
-            <div class="grid grid-cols-1 md:grid-cols-[15rem_minmax(0,1fr)] gap-6 items-start">
-                <!-- LEFT: MEETING PROJECTS PANEL -->
-                <aside class="w-full min-w-0 md:sticky md:top-0">
-                    <div class="bg-white dark:bg-gray-800 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md overflow-hidden flex flex-col">
-                        <div class="p-3 border-b dark:border-gray-700 bg-gray-50/60 dark:bg-gray-900/40 flex items-center justify-between">
-                            <span class="text-[10px] font-black uppercase tracking-widest text-gray-500">Meeting Projects ({{ meetingProjects.length }})</span>
-                            <button @click="createProject" class="p-1.5 rounded-lg text-indigo-600 hover:bg-indigo-100 dark:hover:bg-indigo-900/40" title="New meeting project">
-                                <IconPlus class="w-4 h-4" />
-                            </button>
-                        </div>
-
-                        <div v-if="isLoadingProjects" class="p-6 flex flex-col items-center justify-center gap-2 text-[11px] text-gray-400">
-                            <IconAnimateSpin class="w-5 h-5 animate-spin text-indigo-500" />
-                            <span class="italic">Loading projects…</span>
-                        </div>
-
-                        <div v-else-if="meetingProjects.length === 0" class="p-4 text-center text-[11px] text-gray-400 italic">
-                            No meeting projects yet.<br>Create one here.
-                        </div>
-
-                        <ul v-else class="p-1.5 space-y-0.5 max-h-[70vh] overflow-y-auto custom-scrollbar">
-                            <li v-for="project in meetingProjects" :key="project.id">
-                                <div
-                                    class="group flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl border transition-all cursor-pointer"
-                                    :class="activeProjectId === project.id
-                                        ? 'bg-indigo-50 dark:bg-indigo-900/30 border-indigo-500/40 text-indigo-700 dark:text-indigo-300'
-                                        : 'border-transparent text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800'"
-                                    @click="selectProject(project.id)"
-                                >
-                                    <div class="flex items-center gap-2 min-w-0">
-                                        <IconFolder class="w-4 h-4 shrink-0 text-indigo-500" />
-                                        <span class="truncate text-xs font-medium">{{ project.title }}</span>
-                                    </div>
-                                    <button
-                                        @click.stop="deleteProject(project.id)"
-                                        class="p-1 rounded-md text-red-500 opacity-0 group-hover:opacity-100 hover:bg-red-100 dark:hover:bg-red-900/50 shrink-0 transition-opacity"
-                                        title="Delete project"
-                                    >
-                                        <IconTrash class="w-3.5 h-3.5" />
-                                    </button>
-                                </div>
-                            </li>
-                        </ul>
-
-                        <div class="p-2 border-t dark:border-gray-700">
-                            <button @click="createProject" class="btn btn-primary btn-xs w-full flex items-center justify-center gap-1.5">
-                                <IconPlus class="w-3.5 h-3.5" />
-                                <span>New Meeting Project</span>
-                            </button>
-                        </div>
-                    </div>
-                </aside>
-
-                <!-- RIGHT: MAIN WORK AREA -->
-                <div class="w-full min-w-0 space-y-6">
+            <div class="w-full space-y-6">
                     <!-- No project selected -->
                     <div v-if="!activeProject" class="text-center py-10 text-sm text-gray-400 italic">
-                        Select or create a meeting project above to begin.
+                        Select or create a meeting project in the sidebar to begin.
                     </div>
 
                     <!-- ACTIVE PROJECT -->
@@ -698,8 +617,7 @@ watch(currentDiscussionId, (newId) => {
                             </div>
                         </div>
                     </template>
-                </div><!-- /right work area -->
-            </div><!-- /two-column layout -->
+            </div><!-- /work area -->
         </div>
     </div>
 </template>
