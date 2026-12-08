@@ -314,7 +314,14 @@ def _get_binding_instance(binding_type: str, binding_name: str, config: Dict[str
     safe_config['model_name'] = None
     
     if binding_type == "llm":
-        return LollmsClient(llm_binding_name=binding_name, llm_binding_config=safe_config, load_llm=True).llm
+        _lc = LollmsClient(llm_binding_name=binding_name, llm_binding_config=safe_config, load_llm=True)
+        # LLM bindings are lazily loaded; make sure the instance is mounted.
+        if hasattr(_lc, "ensure_llm"):
+            try:
+                _lc.ensure_llm()
+            except Exception:
+                pass
+        return getattr(_lc, "llm", None)
     elif binding_type == "tti":
         return LollmsClient(tti_binding_name=binding_name, tti_binding_config=safe_config, load_tti=True, load_llm=False).tti
     elif binding_type == "tts":
@@ -334,27 +341,56 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
         service = None
         lc = None
         if binding_type == "llm":
-            lc = build_lollms_client_from_params(username=username, binding_alias=binding_data['alias'], llm_params=None, load_mcp=False, callback=lollms_init_watcher)
-            # LLM bindings are LAZILY loaded: ``lc.llm`` stays None until the
-            # active/default model profile is mounted. Binding configuration is
-            # decorrelated from its use, so mount it explicitly before reading.
-            if hasattr(lc, "get_llm_binding"):
-                service = lc.get_llm_binding()
-            elif hasattr(lc, "ensure_llm"):
-                lc.ensure_llm()
-                service = getattr(lc, "llm", None)
-            else:
-                service = getattr(lc, "llm", None)
+            # Binding commands are maintenance operations on the SPECIFIC binding
+            # identified by ``binding_data['name']`` (e.g. 'llama_cpp_server'),
+            # NOT on the user's currently-active model. LLM bindings are lazily
+            # loaded, so ``lc.llm`` of a shared user client may be None or may be
+            # an unrelated binding (the global default, e.g. vllm). Binding
+            # configuration must therefore be decorrelated from the user's active
+            # use: build a DEDICATED client bound directly to this binding name.
+            effective_config = _get_effective_config(binding_data)
+            try:
+                service = _get_binding_instance(binding_type, binding_data['name'], effective_config)
+            except Exception as dedicated_err:
+                task.log(f"[dispatch] dedicated binding build failed: {dedicated_err}", "WARNING")
+                service = None
+
+            # Fallback: the shared user client, mounted on the profile that
+            # actually belongs to THIS binding's alias (never the active default).
             if not service:
-                try:
-                    init_err = getattr(lc, "_binding_init_errors", {}).get("llm", "")
-                except Exception:
-                    init_err = ""
+                lc = build_lollms_client_from_params(username=username, binding_alias=binding_data['alias'], llm_params=None, load_mcp=False, callback=lollms_init_watcher)
+                wanted_alias = binding_data.get('alias')
+                if hasattr(lc, "ensure_llm"):
+                    # ensure_llm(alias) mounts that specific profile when present,
+                    # avoiding the active-default (vllm) mismatch.
+                    try:
+                        lc.ensure_llm(wanted_alias)
+                    except TypeError:
+                        lc.ensure_llm()
+                service = getattr(lc, "llm", None)
+                # Verify the mounted binding actually matches the requested one.
+                if service is not None:
+                    mounted_name = getattr(service, "binding_name", None)
+                    requested_name = binding_data['name']
+                    if mounted_name and mounted_name != requested_name:
+                        task.log(
+                            f"[dispatch] mounted binding '{mounted_name}' does not "
+                            f"match requested '{requested_name}'; ignoring.",
+                            "WARNING",
+                        )
+                        service = None
+            if not service:
+                init_err = ""
+                if lc is not None:
+                    try:
+                        init_err = getattr(lc, "_binding_init_errors", {}).get("llm", "")
+                    except Exception:
+                        init_err = ""
                 task.log(
-                    f"[dispatch] LLM binding could not be mounted for alias "
-                    f"'{binding_data.get('alias')}'"
+                    f"[dispatch] could not obtain an instance of binding "
+                    f"'{binding_data['name']}' (alias '{binding_data.get('alias')}')"
                     + (f": {init_err}" if init_err else "")
-                    + ". Binding failed to instantiate; check dependencies/logs.",
+                    + ". Check dependencies and server logs.",
                     "ERROR",
                 )
         else:
