@@ -126,8 +126,21 @@ watch(currentTask, (t) => {
 // The input request (if any) for the currently-running command task.
 const commandPendingInput = computed(() => {
     const id = currentCommandTaskId.value;
-    if (!id) return null;
-    return pendingTaskInputs.value?.[id] || null;
+    if (id) {
+        const direct = pendingTaskInputs.value?.[id] || null;
+        if (direct) return direct;
+    }
+    // Race tolerance: the ``task_input`` WebSocket event can arrive a beat
+    // before/after the task-id is recorded, or the command's task id may not
+    // have been captured. When exactly one request is pending we assume it is
+    // the one for the command shown in this card (single command at a time).
+    const pending = pendingTaskInputs.value || {};
+    const keys = Object.keys(pending);
+    if (keys.length === 1) {
+        if (!id) currentCommandTaskId.value = keys[0];
+        return pending[keys[0]];
+    }
+    return null;
 });
 
 const inputValues = ref({});

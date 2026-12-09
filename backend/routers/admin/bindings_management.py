@@ -485,9 +485,15 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
                  # task thread until the frontend answers via
                  # POST /api/tasks/{task_id}/input.
                  if 'request_input' in sig.parameters:
+                     task.log(f"[interactive] command '{command_name}' exposes request_input; injecting prompt hook.")
                      def _request_input(spec, timeout: float = 600.0):
-                         return task.request_input(spec, timeout=timeout)
+                         task.log(f"[interactive] request_input emitted (fields: {[f.get('name') for f in (spec.get('fields') or [])]}); awaiting user answer...")
+                         answer = task.request_input(spec, timeout=timeout)
+                         task.log("[interactive] user answered." if answer is not None else "[interactive] no answer (cancelled/timeout).")
+                         return answer
                      parameters['request_input'] = _request_input
+                 elif command_name in ("bind_multimodal_model",):
+                     task.log("[interactive] WARNING: this command does not declare request_input - the installed lollms_client is likely STALE (no interactive support). Update lollms_client.", "WARNING")
 
                  # Coerce incoming values against annotated types so admin-panel
                  # string fields become ints/bools/floats as the binding expects.
