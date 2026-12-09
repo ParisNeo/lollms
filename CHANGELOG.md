@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-09 00:07]
+
+- Fixing minor build/export issues and refactoring imports for consistency:
+
 ## [2026-12-07 23:49]
 
 - feat(voices): enhance meeting memo and text visualization components

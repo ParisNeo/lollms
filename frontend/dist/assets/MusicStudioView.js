@@ -1,4 +1,4 @@
-import{d as Ne,b as l,s as Pe,w as $e,o as je,h as n,k as x,t,x as D,u as f,l as ae,n as se,V as s,y as k,z as M,au as j,F as ie,B as de,O as We,E as b,A as pe,C as be,c as Ie,v as Re}from"./vendor.js";import{u as xe,t as fe,R as Y,_ as ze,T as ge,at as Q,p as G,a6 as me,x as Le,X as ue,f as Ue,g as De}from"./index.js";import"./vendor-highlight.js";import"./vendor-viz.js";const Fe=Ne("music",()=>{const y=xe(),i=fe(),X=l("simple"),w=l("a rap song about love"),c=l(`[intro]
+import{d as Ne,b as l,s as Pe,w as $e,o as je,h as n,k as x,t,x as D,u as f,l as ae,n as se,V as s,y as k,z as M,au as j,F as ie,B as de,O as We,E as b,A as pe,C as be,c as Ie,v as Re}from"./vendor.js";import{u as xe,t as fe,R as Y,_ as ze,T as ge,av as Q,p as G,a6 as me,x as Le,X as ue,f as Ue,g as De}from"./index.js";import"./vendor-highlight.js";import"./vendor-viz.js";const Fe=Ne("music",()=>{const y=xe(),i=fe(),X=l("simple"),w=l("a rap song about love"),c=l(`[intro]
 Check one two, check
 Listen close
 
