@@ -95,6 +95,39 @@ def _serialize_task(db_task: DBTask) -> Optional[dict]:
 
 import time
 
+# Cross-thread registry of interactive input requests awaiting a user answer.
+# Keyed by task id; each value is the same dict stored on the Task instance.
+# In-process only: the interaction is short-lived and tied to the running task
+# thread, so it never needs to survive a worker restart.
+_PENDING_INPUTS: Dict[str, dict] = {}
+_PENDING_INPUTS_LOCK = threading.Lock()
+
+
+def resolve_input(task_id: str, values: Optional[dict]) -> bool:
+    """Delivers a user's answer to a task blocked in :meth:`Task.request_input`.
+
+    Returns ``True`` when a pending request was resolved, ``False`` if there is
+    no outstanding request for ``task_id`` (already answered / timed out /
+    unknown task).
+    """
+    with _PENDING_INPUTS_LOCK:
+        entry = _PENDING_INPUTS.get(task_id)
+    if not entry:
+        return False
+    entry["response"] = values if isinstance(values, dict) else {}
+    entry["event"].set()
+    return True
+
+
+def get_pending_input(task_id: str) -> Optional[dict]:
+    """Returns the pending input request (spec) for ``task_id`` if any."""
+    with _PENDING_INPUTS_LOCK:
+        entry = _PENDING_INPUTS.get(task_id)
+    if not entry:
+        return None
+    return {"request_id": entry.get("request_id"), "spec": entry.get("spec")}
+
+
 class Task:
     """
     Represents a runnable task that updates its state in the database.
@@ -116,6 +149,74 @@ class Task:
         # Throttling state to prevent WebSocket flooding and frontend crashes (STATUS_BREAKPOINT)
         self.last_broadcast_time = 0
         self.broadcast_interval = 0.1  # Max 10 updates per second
+
+        # --- Interactive command channel -------------------------------------
+        # A command running in this task may block to ASK the user for input
+        # (e.g. "pick which model to bind"). ``None`` means no request pending.
+        self._pending_input: Optional[dict] = None
+        self._input_lock = threading.Lock()
+
+    def request_input(self, spec: dict, timeout: float = 600.0) -> Optional[dict]:
+        """Blocks the calling (task) thread until the user answers an input form.
+
+        ``spec`` describes the form the UI must render::
+
+            {
+              "title": "Select a model",
+              "message": "Pick the model to bind the projector to.",
+              "fields": [
+                {"name": "model_name", "label": "Model", "type": "select",
+                 "options": [{"value": "...", "label": "..."}, ...],
+                 "default": "...", "required": True},
+                {"name": "note", "label": "Note", "type": "text"}
+              ]
+            }
+
+        Publishes a ``task_input`` WebSocket event, then waits for a response
+        delivered via ``resolve_input(task_id, values)`` (driven by the
+        ``POST /api/tasks/{task_id}/input`` endpoint). Returns the answer dict,
+        or ``None`` if the wait timed out / the task was cancelled.
+        """
+        import uuid as _uuid
+
+        if not isinstance(spec, dict):
+            spec = {"fields": [], "title": str(spec)}
+
+        request_id = _uuid.uuid4().hex
+        entry = {
+            "event": threading.Event(),
+            "spec": spec,
+            "response": None,
+            "request_id": request_id,
+        }
+        with self._input_lock:
+            self._pending_input = entry
+            _PENDING_INPUTS[self.id] = entry
+
+        self.log(spec.get("message") or spec.get("title") or "Waiting for user input...")
+        try:
+            manager.broadcast_to_admins_sync(
+                {
+                    "type": "task_input",
+                    "data": {
+                        "id": self.id,
+                        "task_id": self.id,
+                        "request_id": request_id,
+                        "spec": spec,
+                    },
+                }
+            )
+        except Exception as e:
+            print(f"[task_input] broadcast failed for task {self.id}: {e}")
+
+        answered = entry["event"].wait(timeout=timeout)
+        with self._input_lock:
+            self._pending_input = None
+            _PENDING_INPUTS.pop(self.id, None)
+
+        if not answered or self.cancellation_event.is_set():
+            return None
+        return entry["response"]
 
     def _broadcast_update(self, db_task: DBTask, force: bool = False):
         """Sends a WebSocket update for the task. Throttled to prevent UI flooding."""

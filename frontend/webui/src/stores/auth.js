@@ -390,6 +390,9 @@ export const useAuthStore = defineStore('auth', () => {
                 case 'task_update':
                     getTasksStore().then(s => s.addTask(data.data));
                     break;
+                case 'task_input':
+                    getTasksStore().then(s => s.handleTaskInput(data.data));
+                    break;
                 case 'task_end': {
                     getTasksStore().then(ts => {
                         ts.addTask(data.data);

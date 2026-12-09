@@ -73,14 +73,25 @@ def get_cert_info(db: Session = Depends(get_db)):
     config = db.query(GlobalConfig).filter(GlobalConfig.key == "ssl_certfile").first()
     cert_path_str = None
     if config:
-        val_str = config.value
-        try:
-            data = json.loads(val_str)
-            if isinstance(data, dict) and "value" in data:
-                val_str = data["value"]
-        except (json.JSONDecodeError, TypeError):
-            pass
-        cert_path_str = val_str
+        raw_value = config.value
+        # ``GlobalConfig.value`` may already be a decoded dict/list (e.g. once
+        # the ORM/JSON column round-trips it) rather than a JSON string. Unwrap
+        # ``{"value": ...}`` regardless of the storage form so we never hand a
+        # non-path object to ``Path()`` (which raised ``TypeError: ... not 'dict'``).
+        if isinstance(raw_value, dict):
+            unwrapped = raw_value.get("value")
+            cert_path_str = str(unwrapped) if unwrapped is not None else None
+        elif isinstance(raw_value, (list, tuple)):
+            cert_path_str = None
+        else:
+            val_str = raw_value
+            try:
+                data = json.loads(val_str)
+                if isinstance(data, dict) and "value" in data:
+                    val_str = data["value"]
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+            cert_path_str = str(val_str) if val_str not in (None, "") else None
 
     cert_path = Path(cert_path_str) if cert_path_str else None
     has_cert = bool(cert_path and cert_path.is_file())

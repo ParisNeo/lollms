@@ -16,6 +16,10 @@ export const useTasksStore = defineStore('tasks', () => {
     const isClearingTasks = ref(false);
     let isFetching = false;
 
+    // Interactive command input requests, keyed by task id.
+    // Each entry: { request_id, spec } where spec = { title, message, fields: [...] }
+    const pendingTaskInputs = ref({});
+
     // --- COMPUTED ---
     const activeTasksCount = computed(() => {
         return tasks.value.filter(t => t.status === 'running' || t.status === 'pending').length;
@@ -154,6 +158,32 @@ export const useTasksStore = defineStore('tasks', () => {
         }
     }
 
+    // --- Interactive command input -------------------------------------------
+    function handleTaskInput(data) {
+        if (!data || !data.id) return;
+        pendingTaskInputs.value = {
+            ...pendingTaskInputs.value,
+            [data.id]: { request_id: data.request_id, spec: data.spec || {} },
+        };
+    }
+
+    async function respondToTaskInput(taskId, values) {
+        try {
+            const response = await apiClient.post(`/api/tasks/${taskId}/input`, { values });
+            // Clear the pending request optimistically; the task will resume.
+            const next = { ...pendingTaskInputs.value };
+            delete next[taskId];
+            pendingTaskInputs.value = next;
+            return response.data;
+        } catch (error) {
+            uiStore.addNotification(
+                error?.response?.data?.detail || 'Failed to submit input.',
+                'error'
+            );
+            throw error;
+        }
+    }
+
     function startListening() {
         const authStore = useAuthStore();
         const filter = authStore.isAdmin ? 'all' : 'me';
@@ -165,6 +195,7 @@ export const useTasksStore = defineStore('tasks', () => {
         on('task_update', handleTaskUpdate);
         on('task_end', handleTaskEnd);
         on('tasks_cleared', handleTasksCleared);
+        on('task_input', handleTaskInput);
         
         console.log('[TasksStore] Started listening for task events');
     }
@@ -173,6 +204,7 @@ export const useTasksStore = defineStore('tasks', () => {
         off('task_update', handleTaskUpdate);
         off('task_end', handleTaskEnd);
         off('tasks_cleared', handleTasksCleared);
+        off('task_input', handleTaskInput);
         console.log('[TasksStore] Stopped listening for task events');
     }
     
@@ -181,7 +213,8 @@ export const useTasksStore = defineStore('tasks', () => {
         imageGenerationTasks, imageGenerationTasksCount,
         fetchTasks, addTask, cancelTask, cancelAllTasks, clearCompletedTasks,
         handleTasksCleared, startListening, stopListening,
+        pendingTaskInputs, handleTaskInput, respondToTaskInput,
         startPolling: startListening, stopPolling: stopListening,
-        $reset: () => { tasks.value = []; stopListening(); }
+        $reset: () => { tasks.value = []; pendingTaskInputs.value = {}; stopListening(); }
     };
 });

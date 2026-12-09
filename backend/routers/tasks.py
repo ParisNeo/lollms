@@ -1,9 +1,15 @@
 # backend/routers/tasks.py
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from backend.session import get_current_active_user
-from backend.task_manager import task_manager, _serialize_task
+from backend.task_manager import task_manager, _serialize_task, resolve_input
 from backend.models import TaskInfo, UserAuthDetails
+
+
+class TaskInputResponse(BaseModel):
+    """Answer payload for an interactive command awaiting user input."""
+    values: Dict[str, Any] = {}
 
 tasks_router = APIRouter(
     prefix="/api/tasks",
@@ -48,6 +54,35 @@ def get_task_details(task_id: str, current_user: UserAuthDetails = Depends(get_c
         raise HTTPException(status_code=403, detail="Not authorized to view this task.")
         
     return _serialize_task(task)
+
+@tasks_router.post("/{task_id}/input", response_model=dict)
+def respond_to_task_input(
+    task_id: str,
+    payload: TaskInputResponse,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Delivers a user's answer to a task blocked on an interactive input form.
+
+    Used by interactive binding commands (e.g. "bind a vision projector" listing
+    the available models). Mirrors the cancel endpoint's authorization: admins or
+    the task owner may answer.
+    """
+    task = task_manager.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+
+    owner_username = task.owner.username if task.owner else "System"
+    if not current_user.is_admin and owner_username != current_user.username:
+        raise HTTPException(status_code=403, detail="Not authorized to respond to this task.")
+
+    delivered = resolve_input(task_id, payload.values)
+    if not delivered:
+        raise HTTPException(
+            status_code=409,
+            detail="This task is not waiting for input (it may have timed out or already been answered).",
+        )
+    return {"status": True, "message": "Input delivered."}
+
 
 @tasks_router.post("/{task_id}/cancel", response_model=TaskInfo)
 def cancel_task(task_id: str, current_user: UserAuthDetails = Depends(get_current_active_user)):

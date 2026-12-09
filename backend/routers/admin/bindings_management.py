@@ -479,6 +479,16 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
                              task.set_progress((completed / total) * 100)
                      parameters['callback'] = progress_callback
 
+                 # Interactive commands: a method may declare ``request_input``
+                 # to ask the user for structured input mid-run (e.g. pick a
+                 # model from a live list). We inject a callable that blocks the
+                 # task thread until the frontend answers via
+                 # POST /api/tasks/{task_id}/input.
+                 if 'request_input' in sig.parameters:
+                     def _request_input(spec, timeout: float = 600.0):
+                         return task.request_input(spec, timeout=timeout)
+                     parameters['request_input'] = _request_input
+
                  # Coerce incoming values against annotated types so admin-panel
                  # string fields become ints/bools/floats as the binding expects.
                  coerced: Dict[str, Any] = {}
@@ -504,7 +514,7 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
                  # Python TypeError.
                  missing: list[str] = []
                  for p_name, p_obj in sig.parameters.items():
-                     if p_name == "self" or p_name == "callback":
+                     if p_name in ("self", "callback", "request_input"):
                          continue
                      if p_obj.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                          continue
@@ -611,6 +621,70 @@ def _zoo_from_live_models(obj) -> List[Dict[str, Any]]:
     return synthesized
 
 
+def _normalize_zoo_result(result) -> List[Dict[str, Any]]:
+    """Normalizes any zoo getter return value into a ``List[Dict]``.
+
+    Bindings expose their catalogue in several shapes:
+      * a list of model/variant dicts (already correct),
+      * ``{"models": {model_id: {...}}}`` (grouped; e.g. llama_cpp_server),
+      * ``{"models": [ {...}, ... ]}`` (grouped but list-valued).
+
+    The admin endpoint declares ``response_model=List[Dict[str, Any]]`` so a
+    raw dict return previously produced a FastAPI ResponseValidationError (500).
+    This flattens grouped shapes into a stable, indexed list.
+    """
+    if not result:
+        return []
+    if isinstance(result, list):
+        return [e for e in result if isinstance(e, dict)]
+
+    if isinstance(result, dict):
+        models = result.get("models", result)
+        if isinstance(models, list):
+            return [e for e in models if isinstance(e, dict)]
+        if isinstance(models, dict):
+            rows: List[Dict[str, Any]] = []
+            flat_index = 0
+            for model_id, entry in models.items():
+                if not isinstance(entry, dict):
+                    continue
+                repo = entry.get("repo") or model_id
+                mmproj_files = entry.get("mmproj_files") or []
+                mmproj_names = [
+                    str(mp["file"])
+                    for mp in mmproj_files
+                    if isinstance(mp, dict) and mp.get("file")
+                ]
+                variants = entry.get("variants") or []
+                if not isinstance(variants, list):
+                    variants = []
+                for variant in variants:
+                    if not isinstance(variant, dict):
+                        continue
+                    rows.append(
+                        {
+                            "index": flat_index,
+                            "model_id": model_id,
+                            "name": variant.get("file") or entry.get("name") or model_id,
+                            "model_name": entry.get("name") or model_id,
+                            "repo": repo,
+                            "filename": variant.get("file"),
+                            "quant": variant.get("quant"),
+                            "size_gb": variant.get("size_gb"),
+                            "notes": variant.get("notes"),
+                            "description": entry.get("description"),
+                            "context_size": entry.get("context_size"),
+                            "tags": entry.get("tags") or [],
+                            "mmproj_files": mmproj_names,
+                            "has_mmproj": bool(mmproj_names),
+                        }
+                    )
+                    flat_index += 1
+            return rows
+
+    return []
+
+
 def _extract_zoo_from_object(obj) -> List[Dict[str, Any]]:
     """Reads the model-zoo catalogue from a binding *or* a binding class.
 
@@ -637,8 +711,9 @@ def _extract_zoo_from_object(obj) -> List[Dict[str, Any]]:
         # 1. Try the plain call (works for static/class methods and instances).
         try:
             result = getter()
-            if result:
-                return result
+            normalized = _normalize_zoo_result(result)
+            if normalized:
+                return normalized
         except Exception as e:
             ASCIIColors.warning(f"[LOLLMS_DEBUG] zoo getter '{getter_name}' plain call failed on {obj!r}: {e}")
         # 2. Class-only fallback: call the unbound method with ``None`` as self.
@@ -646,8 +721,9 @@ def _extract_zoo_from_object(obj) -> List[Dict[str, Any]]:
         if is_class:
             try:
                 result = getter(None)
-                if result:
-                    return result
+                normalized = _normalize_zoo_result(result)
+                if normalized:
+                    return normalized
             except Exception as e:
                 ASCIIColors.warning(f"[LOLLMS_DEBUG] zoo getter '{getter_name}' None-self call failed on {obj!r}: {e}")
 

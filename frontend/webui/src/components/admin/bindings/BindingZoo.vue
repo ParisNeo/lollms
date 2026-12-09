@@ -268,6 +268,53 @@ async function createProfileForModel(model, index) {
     }
 }
 
+// ── Single-action install from zoo (download + profile) ───────────────
+// "Add to engine" must actually DOWNLOAD the artifact from the zoo catalogue,
+// then create a model profile that references it. Rows already served by a
+// live engine are handled elsewhere; catalogue rows must hit the zoo install
+// endpoint so the model is fetched by the engine before it can be used.
+async function installZooModel(model, index) {
+    if (installingIndex.value !== null) return;
+    const modelName = model.name || model.model_name;
+    if (!modelName) return;
+
+    const installActionName = actions.value?.installFromZoo;
+    const installFn = installActionName ? adminStore[installActionName] : null;
+
+    // Profile-only modality (no download endpoint): fall back to the old path.
+    if (typeof installFn !== 'function') {
+        return createProfileForModel(model, index);
+    }
+
+    installingIndex.value = index;
+    try {
+        // 1) Download the artifact on the engine. `model.index` is the catalogue
+        //    row's stable flat index (matches binding.install_model(index)).
+        await installFn.call(adminStore, props.binding.id, model.index ?? index);
+        uiStore.addNotification(`Installing '${modelName}' on the engine...`, 'info');
+
+        // 2) Create a profile pointing at the now-installing artifact.
+        if (canCreateProfiles.value) {
+            const saveFn = resolveBindingAction(adminStore, props.bindingType, 'saveAlias');
+            const taken = snapshotTakenAliasNames();
+            try {
+                await saveFn(props.binding.id, buildAliasPayloadForModel(model, null, taken));
+                expandedProfiles.value = { ...expandedProfiles.value, [modelName]: true };
+            } catch (e) {
+                uiStore.addNotification(
+                    e?.response?.data?.detail || 'Model is downloading, but profile creation failed.',
+                    'warning'
+                );
+            }
+        }
+        await refreshBinding();
+    } catch (e) {
+        uiStore.addNotification(e?.response?.data?.detail || 'Failed to install model from zoo.', 'error');
+    } finally {
+        installingIndex.value = null;
+    }
+}
+
 // ── Bulk create profiles ────────────────────────────────────────────────────
 async function createProfilesForAllMissing() {
     if (!canCreateProfiles.value || isBulkCreating.value) return;
@@ -609,7 +656,7 @@ watch(aliasesByModel, (map) => {
                         </div>
                         <div class="shrink-0 flex items-center gap-2">
                             <button
-                                v-if="canCreateProfiles && !hasProfileFor(model.name)"
+                                v-if="canCreateProfiles && !hasProfileFor(model.name) && (isServedModel(model) || !actions.installFromZoo)"
                                 type="button"
                                 @click="createProfileForModel(model, index)"
                                 class="btn btn-primary btn-sm flex items-center gap-2"
@@ -636,7 +683,7 @@ watch(aliasesByModel, (map) => {
                             <button
                                 v-else-if="!isServedModel(model) && actions.installFromZoo"
                                 type="button"
-                                @click="createProfileForModel(model, index)"
+                                @click="installZooModel(model, index)"
                                 class="btn btn-primary btn-sm flex items-center gap-2"
                                 :disabled="installingIndex !== null"
                             >

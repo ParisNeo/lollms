@@ -36,7 +36,7 @@ const emit = defineEmits(['saved', 'deleted']);
 const adminStore = useAdminStore();
 const uiStore = useUiStore();
 const tasksStore = useTasksStore();
-const { tasks } = storeToRefs(tasksStore);
+const { tasks, pendingTaskInputs } = storeToRefs(tasksStore);
 
 const cfg = computed(() => BINDING_TYPES[props.bindingType] || BINDING_TYPES.llm);
 const actions = computed(() => bindingActions(props.bindingType));
@@ -122,6 +122,51 @@ const currentTask = computed(() => {
 watch(currentTask, (t) => {
     if (t && t.status === 'completed') activeCommandResult.value = t.result;
 }, { deep: true });
+
+// The input request (if any) for the currently-running command task.
+const commandPendingInput = computed(() => {
+    const id = currentCommandTaskId.value;
+    if (!id) return null;
+    return pendingTaskInputs.value?.[id] || null;
+});
+
+const inputValues = ref({});
+const isSubmittingInput = ref(false);
+const activeInputRequestId = computed(() => commandPendingInput.value?.request_id || null);
+
+// Seed defaults whenever a NEW input request arrives for the current task.
+watch(activeInputRequestId, (rid) => {
+    if (!rid) { inputValues.value = {}; return; }
+    const fields = commandPendingInput.value?.spec?.fields || [];
+    const seeded = {};
+    for (const f of fields) {
+        seeded[f.name] = f.default !== undefined ? f.default : '';
+    }
+    inputValues.value = seeded;
+});
+
+async function submitTaskInput() {
+    const id = currentCommandTaskId.value;
+    if (!id || isSubmittingInput.value) return;
+    isSubmittingInput.value = true;
+    try {
+        // Coerce select/bool/number per declared field type.
+        const fields = commandPendingInput.value?.spec?.fields || [];
+        const out = {};
+        for (const f of fields) {
+            let v = inputValues.value[f.name];
+            if (f.type === 'bool') v = !!v;
+            else if (f.type === 'number') v = v === '' ? null : Number(v);
+            out[f.name] = v;
+        }
+        await tasksStore.respondToTaskInput(id, out);
+        uiStore.addNotification('Input submitted.', 'success');
+    } catch (e) {
+        // error already surfaced by the store
+    } finally {
+        isSubmittingInput.value = false;
+    }
+}
 
 watch(() => props.binding, () => {
     form.value = buildInitialForm();
@@ -689,6 +734,39 @@ function openAndSelectTab(tab) {
                                     </div>
                                     <div class="w-full bg-gray-200 dark:bg-gray-700 rounded-full h-1.5">
                                         <div class="bg-blue-600 h-1.5 rounded-full transition-all" :style="{ width: currentTask.progress + '%' }"></div>
+                                    </div>
+                                </div>
+
+                                <div v-if="commandPendingInput && lastExecutedCommandName === cmd.name"
+                                     class="mt-3 p-3 rounded-lg border border-amber-300/60 bg-amber-50/60 dark:bg-amber-950/20 dark:border-amber-700/50">
+                                    <h6 class="text-xs font-bold text-amber-800 dark:text-amber-300 mb-1 flex items-center gap-1.5">
+                                        <span>✋ Input required</span>
+                                    </h6>
+                                    <p v-if="commandPendingInput.spec?.message" class="text-[11px] text-amber-900/80 dark:text-amber-200/80 mb-2">
+                                        {{ commandPendingInput.spec.message }}
+                                    </p>
+                                    <div class="space-y-2">
+                                        <div v-for="f in (commandPendingInput.spec?.fields || [])" :key="f.name">
+                                            <label class="block text-[10px] font-bold uppercase tracking-wide text-gray-500 mb-0.5">
+                                                {{ f.label || f.name }}<span v-if="f.required" class="text-rose-500">*</span>
+                                            </label>
+                                            <select v-if="f.type === 'select'" v-model="inputValues[f.name]" class="input-field w-full text-sm">
+                                                <option value="" disabled>— select —</option>
+                                                <option v-for="opt in parseOptions(f.options)" :key="opt" :value="opt">{{ opt }}</option>
+                                            </select>
+                                            <textarea v-else-if="f.type === 'textarea'" v-model="inputValues[f.name]" rows="3" class="input-field w-full text-sm"></textarea>
+                                            <input v-else-if="f.type === 'bool'" type="checkbox" v-model="inputValues[f.name]" class="h-4 w-4" />
+                                            <input v-else-if="f.type === 'number'" type="number" v-model="inputValues[f.name]" class="input-field w-full text-sm" />
+                                            <input v-else type="text" v-model="inputValues[f.name]" :placeholder="f.placeholder || ''" class="input-field w-full text-sm" />
+                                            <p v-if="f.help" class="text-[10px] text-gray-400 mt-0.5">{{ f.help }}</p>
+                                        </div>
+                                    </div>
+                                    <div class="flex justify-end mt-2">
+                                        <button type="button" class="btn btn-primary btn-sm flex items-center gap-1.5"
+                                                :disabled="isSubmittingInput" @click="submitTaskInput">
+                                            <IconAnimateSpin v-if="isSubmittingInput" class="w-4 h-4 animate-spin" />
+                                            <span>{{ isSubmittingInput ? 'Submitting…' : 'Submit' }}</span>
+                                        </button>
                                     </div>
                                 </div>
 
