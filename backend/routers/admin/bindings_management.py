@@ -244,7 +244,41 @@ def _normalize_binding_desc(name: str, desc: Dict[str, Any], binding_type: str =
             desc['model_parameters'] = desc['model_input_parameters']
         else:
             desc['model_parameters'] = []
-        
+
+    # -- Command help normalization ----------------------------------------
+    # Normalize the commands block from description.yaml (title/description/
+    # parameters/output/callback/templates) into a stable, UI-ready shape so
+    # the UI can render a command list, help/detail panel and one-click
+    # templates without binding-specific knowledge. Mirrors
+    # LollmsBaseBinding.get_command_help() on the client side.
+    def _norm_param(p):
+        p = p or {}
+        return {
+            "name": p.get("name", ""),
+            "type": p.get("type", "str"),
+            "description": p.get("description", ""),
+            "mandatory": bool(p.get("mandatory", False)),
+            "default": p.get("default"),
+            "options": p.get("options"),
+        }
+
+    normalized_commands = []
+    for cmd in (desc.get('commands') or []):
+        if not isinstance(cmd, dict):
+            continue
+        cname = cmd.get("name", "")
+        normalized_commands.append({
+            "name": cname,
+            "title": cmd.get("title") or cname.replace('_', ' ').title(),
+            "description": cmd.get("description", "") or "",
+            "parameters": [_norm_param(p) for p in (cmd.get("parameters") or [])],
+            "output": [_norm_param(p) for p in cmd["output"]] if cmd.get("output") else None,
+            "callback": [_norm_param(p) for p in cmd["callback"]] if cmd.get("callback") else None,
+            "templates": cmd.get("templates") or [],
+            "invocable": bool(cname),
+        })
+    desc['commands'] = normalized_commands
+
     return desc
 
 def _process_binding_config(binding_name: str, config: Dict[str, Any], binding_type: str = "llm") -> Dict[str, Any]:

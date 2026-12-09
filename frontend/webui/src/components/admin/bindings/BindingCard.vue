@@ -249,6 +249,16 @@ async function executeCommand(cmd) {
     }
 }
 
+// Fill a command's parameter form from a one-click zoo/spec template.
+function applyTemplate(cmd, tpl) {
+    if (!tpl || !tpl.parameters) return;
+    if (!commandParams.value[cmd.name]) commandParams.value[cmd.name] = {};
+    Object.keys(tpl.parameters).forEach((k) => {
+        commandParams.value[cmd.name][k] = tpl.parameters[k];
+    });
+    uiStore.addNotification(`Applied template: ${tpl.name || 'template'}`, 'info');
+}
+
 function refreshAfterProfilesChange() {
     emit('saved');
 }
@@ -604,37 +614,71 @@ function openAndSelectTab(tab) {
                                         <h5 class="font-bold text-sm text-gray-900 dark:text-white flex items-center gap-2">
                                             <IconTerminal class="w-4 h-4 text-blue-500" />
                                             <span>{{ cmd.title || cmd.name }}</span>
+                                            <code class="text-[10px] px-1.5 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300">{{ cmd.name }}</code>
                                         </h5>
-                                        <p class="text-xs text-gray-500 mt-0.5">{{ cmd.description }}</p>
+                                        <p v-if="cmd.description" class="text-xs text-gray-500 mt-0.5">{{ cmd.description }}</p>
                                     </div>
                                     <button
                                         @click="executeCommand(cmd)"
                                         class="btn btn-primary btn-sm flex items-center gap-1.5 shrink-0"
-                                        :disabled="currentTask && (currentTask.status === 'running' || currentTask.status === 'pending')"
+                                        :disabled="cmd.invocable === false || (currentTask && (currentTask.status === 'running' || currentTask.status === 'pending'))"
+                                        :title="cmd.invocable === false ? 'This command is declared but not implemented by the binding.' : 'Run this command'"
                                     >
                                         <IconPlayCircle class="w-4 h-4" />
                                         <span>Execute</span>
                                     </button>
                                 </div>
 
-                                <div v-if="cmd.parameters && cmd.parameters.length" class="space-y-2 bg-white dark:bg-gray-900/40 p-3 rounded-xl border dark:border-gray-700 mt-2">
+                                <!-- One-click presets (templates) -->
+                                <div v-if="cmd.templates && cmd.templates.length" class="flex flex-wrap items-center gap-1.5 mt-2">
+                                    <span class="text-[10px] font-bold uppercase text-gray-400">Presets:</span>
+                                    <button
+                                        v-for="(tpl, ti) in cmd.templates"
+                                        :key="ti"
+                                        @click="applyTemplate(cmd, tpl)"
+                                        type="button"
+                                        class="text-[11px] px-2 py-1 rounded-full bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/50"
+                                        :title="tpl.description || tpl.name"
+                                    >
+                                        {{ tpl.name }}<span v-if="tpl.size" class="opacity-60"> · {{ tpl.size }}</span>
+                                    </button>
+                                </div>
+
+                                <div v-if="cmd.parameters && cmd.parameters.length" class="space-y-2.5 bg-white dark:bg-gray-900/40 p-3 rounded-xl border dark:border-gray-700 mt-2">
                                     <div v-for="p in cmd.parameters" :key="p.name">
-                                        <label class="block text-[10px] font-bold uppercase text-gray-500 mb-1">{{ p.name }}</label>
-                                        <input
-                                            v-if="p.type !== 'bool'"
-                                            type="text"
-                                            v-model="commandParams[cmd.name][p.name]"
-                                            class="input-field text-xs"
-                                            :placeholder="p.default"
-                                        />
+                                        <label class="flex items-center gap-1 text-[10px] font-bold uppercase text-gray-500 mb-1">
+                                            <span>{{ p.name }}</span>
+                                            <span v-if="p.mandatory" class="text-rose-500" title="Required">*</span>
+                                            <span class="ml-auto font-normal normal-case text-gray-400">{{ p.type }}</span>
+                                        </label>
+
+                                        <!-- Boolean toggle -->
                                         <button
-                                            v-else
+                                            v-if="p.type === 'bool'"
                                             @click="commandParams[cmd.name][p.name] = !commandParams[cmd.name][p.name]"
                                             type="button"
                                             :class="[commandParams[cmd.name][p.name] ? 'bg-blue-600' : 'bg-gray-300 dark:bg-gray-600', 'relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors']"
                                         >
                                             <span :class="[commandParams[cmd.name][p.name] ? 'translate-x-4' : 'translate-x-0', 'pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out']"></span>
                                         </button>
+                                        <!-- Enum select -->
+                                        <select
+                                            v-else-if="p.options && p.options.length"
+                                            v-model="commandParams[cmd.name][p.name]"
+                                            class="input-field text-xs"
+                                        >
+                                            <option v-for="opt in p.options" :key="opt" :value="opt">{{ opt }}</option>
+                                        </select>
+                                        <!-- Free text -->
+                                        <input
+                                            v-else
+                                            type="text"
+                                            v-model="commandParams[cmd.name][p.name]"
+                                            class="input-field text-xs"
+                                            :placeholder="p.default != null ? String(p.default) : ''"
+                                        />
+
+                                        <p v-if="p.description" class="text-[10px] text-gray-400 mt-0.5">{{ p.description }}</p>
                                     </div>
                                 </div>
 
