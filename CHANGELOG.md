@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-09 01:39]
+
+- Fixing `custom-scrollbar` styling and aligning imports in the frontend assets.
+
 ## [2026-12-09 00:07]
 
 - Fixing minor build/export issues and refactoring imports for consistency:
