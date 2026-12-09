@@ -74,7 +74,14 @@ async def get_user_from_api_key(authorization: Optional[HTTPAuthorizationCredent
 
     require_key = settings.get("ollama_require_key", True)
     if not require_key:
-        user = db.query(DBUser).filter(DBUser.is_admin == True).first()
+        # Keyless mode: all traffic is attributed to the first admin account.
+        # Deterministic ordering prevents flapping between admins.
+        user = (
+            db.query(DBUser)
+            .filter(DBUser.is_admin == True)
+            .order_by(DBUser.id)
+            .first()
+        )
     else:
         if not authorization: raise HTTPException(status_code=401, detail="API Key required.")
         api_key = authorization.credentials
@@ -254,6 +261,16 @@ async def chat_completions(request: ChatCompletionRequest, user: DBUser = Depend
                         lambda: lc.generate_from_messages(openai_messages, temperature=request.temperature, n_predict=request.max_tokens, images=images, **generation_kwargs)
                     )
                     content, tool_calls = parse_tool_calls_from_text(result_content)
+                    # Meter this tool-path generation (streaming tool calls return
+                    # the full text at once, so token use can be estimated from
+                    # the produced characters — matching the non-tool branch).
+                    _record_api_generation(
+                        user=user,
+                        model_name=request.model,
+                        binding_alias=binding_alias,
+                        prompt_tokens=estimated_prompt_tokens,
+                        completion_tokens=max(0, len(content or "") // 4),
+                    )
                     completion_id, created_ts = f"chatcmpl-{uuid.uuid4().hex}", int(time.time())
                     yield f"data: {ChatCompletionStreamResponse(id=completion_id, model=request.model, created=created_ts, choices=[ChatCompletionResponseStreamChoice(index=0, delta=DeltaMessage(role='assistant'))]).model_dump_json()}\n\n"
                     if content: yield f"data: {ChatCompletionStreamResponse(id=completion_id, model=request.model, created=created_ts, choices=[ChatCompletionResponseStreamChoice(index=0, delta=DeltaMessage(content=content))]).model_dump_json()}\n\n"
@@ -327,6 +344,6 @@ async def chat_completions(request: ChatCompletionRequest, user: DBUser = Depend
             binding_name=binding_alias,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-            source="ollama_v1"
+            source="api"
         )
         return ChatCompletionResponse(model=request.model, choices=[ChatCompletionResponseChoice(index=0, message=ChatMessage(role="assistant", content=content, tool_calls=tool_calls), finish_reason="tool_calls" if tool_calls else "stop")], usage=UsageInfo(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, total_tokens=prompt_tokens + completion_tokens))

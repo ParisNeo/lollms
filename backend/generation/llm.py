@@ -1230,7 +1230,11 @@ def build_llm_generation_router(router: APIRouter):
         #     the precise reset time so the UI can inform the user.
         try:
             from backend.token_quota import get_quota_status
-            quota_status = get_quota_status(db, owner_db_user)
+            # Enforce the ACTING user's quota. Charging the discussion owner
+            # would let a guest on a shared chat exhaust the owner's budget
+            # while leaving the guest's own usage (recorded above against
+            # current_user) unchecked.
+            quota_status = get_quota_status(db, current_user)
             if quota_status.enforced and quota_status.exhausted:
                 quota_message = quota_status.message
 
@@ -2589,12 +2593,17 @@ def build_llm_generation_router(router: APIRouter):
                             ai_msg.set_metadata_item('forms', all_forms_combined, discussion_obj)
                             collected_forms[:] = all_forms_combined
 
-                        # Record generation metric in telemetry store
+                        # Record generation metric attributed to the CONSUMING
+                        # user (current_user), never the discussion owner. On a
+                        # shared discussion the owner merely granted access; the
+                        # tokens were burned by the acting user, so crediting the
+                        # owner produced inflated owner stats and starved the
+                        # actor's quota accounting.
                         estimated_prompt_tokens = len(final_prompt) // 4 if final_prompt else 0
                         record_generation_metric(
                             db=None,
-                            user_id=owner_db_user.id if owner_db_user else current_user.id,
-                            username=owner_username or current_user.username,
+                            user_id=current_user.id,
+                            username=current_user.username,
                             model_name=ai_msg.model_name or current_user.lollms_model_name or "unknown",
                             binding_name=ai_msg.binding_name or binding_alias,
                             prompt_tokens=estimated_prompt_tokens,

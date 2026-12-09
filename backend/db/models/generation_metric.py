@@ -1,5 +1,7 @@
+
 import uuid
 import datetime
+import logging
 from typing import Optional, Dict, Any
 from sqlalchemy import (
     Column, Integer, String, Float, DateTime, ForeignKey, Index
@@ -7,6 +9,8 @@ from sqlalchemy import (
 from sqlalchemy.sql import func
 from sqlalchemy.orm import Session
 from backend.db.base import Base
+
+logger = logging.getLogger(__name__)
 
 class GenerationMetric(Base):
     __tablename__ = "generation_metrics"
@@ -43,10 +47,11 @@ def calculate_co2_equivalents(co2_grams: float) -> Dict[str, float]:
         "led_bulb_hours": round((co2_grams / 400.0) * 100.0, 1)
     }
 
+
 def _maybe_alert_single_generation(
     *,
     user_id: Optional[int],
-    username: str,
+    username: Optional[str],
     model_name: str,
     total_tokens: int,
 ) -> None:
@@ -56,6 +61,10 @@ def _maybe_alert_single_generation(
     Fail-safe: any error (config lookup, DB, missing settings) is swallowed so
     token telemetry can never break the generation path. The threshold is read
     from the ``alert_token_single_generation`` global setting (0 disables it).
+
+    Uses its own short-lived session because callers frequently record metrics
+    through a detached/closed session (``db=None``); sharing the caller's
+    session here would risk committing or rolling back the caller's work.
     """
     if not total_tokens or total_tokens <= 0:
         return
@@ -75,60 +84,28 @@ def _maybe_alert_single_generation(
         try:
             emit_alert(
                 alert_db,
+                dedupe_key=f"token_single_{user_id or username or 'unknown'}",
                 category="tokens",
                 severity="warning",
-                title=f"Unusually large generation by {username}",
+                title=f"Unusually large generation by {username or 'unknown'}",
                 message=(
-                    f"A single generation by '{username}' on model '{model_name}' "
-                    f"consumed {total_tokens:,} tokens (threshold {threshold:,})."
+                    f"A single generation by '{username or 'unknown'}' on model "
+                    f"'{model_name}' consumed {total_tokens:,} tokens "
+                    f"(threshold {threshold:,})."
                 ),
-                details={
+                related_user_id=user_id,
+                related_username=username,
+                metadata={
                     "user_id": user_id,
                     "username": username,
                     "model_name": model_name,
                     "total_tokens": total_tokens,
                     "threshold": threshold,
                 },
-                source="token_monitor",
-                dedupe_key=f"token_single_{user_id or username}",
-                related_user_id=user_id,
-                related_username=username,
             )
         finally:
             alert_db.close()
-    except Exception:
-        # Never surface telemetry failures into the caller.
-        pass
-
-
-def _maybe_alert_single_generation(db: Session, user_id: Optional[int], username: Optional[str],
-                                   total: int, model_name: str) -> None:
-    """
-    Raise an admin alert when a single generation exceeds the configured limit.
-
-    Fail-safe: any error is swallowed so telemetry recording is never disrupted.
-    """
-    try:
-        from backend.settings import settings as settings_obj
-        limit = int(settings_obj.get("alert_token_single_generation", 0) or 0)
-        if limit <= 0 or total < limit:
-            return
-        from backend.admin_alerts import emit_alert
-        emit_alert(
-            db,
-            dedupe_key=f"single_generation:{user_id}",
-            category="tokens",
-            severity="warning",
-            title=f"Very large single generation ({total:,} tokens)",
-            message=(
-                f"A single '{model_name}' generation consumed {total:,} tokens "
-                f"(threshold {limit:,})."
-            ),
-            related_user_id=user_id,
-            related_username=username,
-            metadata={"tokens": total, "limit": limit, "model": model_name},
-        )
-    except Exception:
+    except Exception:  # pragma: no cover - telemetry must never surface
         pass
 
 
@@ -141,51 +118,109 @@ def record_generation_metric(
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
     source: str = "chat"
-):
+) -> bool:
     """
-    Safely records a generation metric into the database without blocking or interrupting client turns.
+    Safely record a generation metric without interrupting the caller's turn.
+
+    Attribution contract
+    --------------------
+    The caller MUST pass the *consuming* user's ``user_id`` **and** ``username``
+    (i.e. the authenticated actor who triggered the generation), not a
+    discussion owner who merely relayed shared access. Both are persisted so the
+    analytics layer can group stably by ``user_id`` while still displaying a
+    human-readable name.
+
+    Returns ``True`` when the row was committed, ``False`` otherwise. Failures
+    are logged (never raised) so telemetry can never break a generation — but a
+    silent drop would corrupt per-user accounting, so we log loudly instead.
     """
-    total = max(0, prompt_tokens) + max(0, completion_tokens)
+    prompt_tokens = max(0, int(prompt_tokens or 0))
+    completion_tokens = max(0, int(completion_tokens or 0))
+    total = prompt_tokens + completion_tokens
     energy = total * KWH_PER_TOKEN
     co2 = energy * CO2_G_PER_KWH
 
     clean_model = model_name or "unknown"
-    clean_username = username or "anonymous"
+    # Preserve a real username; only fall back to a placeholder when genuinely
+    # absent. Keeping the raw value lets analytics distinguish real users.
+    clean_username = (username or "").strip() or None
+    clean_source = (source or "chat").strip() or "chat"
 
-    def _persist(session: Session):
+    def _persist(session: Session) -> None:
         metric = GenerationMetric(
             user_id=user_id,
             username=clean_username,
             model_name=clean_model,
             binding_name=binding_name,
-            prompt_tokens=max(0, prompt_tokens),
-            completion_tokens=max(0, completion_tokens),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
             total_tokens=total,
             energy_kwh=energy,
             co2_g=co2,
-            source=source
+            source=clean_source,
         )
         session.add(metric)
         session.commit()
-        _maybe_alert_single_generation(session, user_id, clean_username, total, clean_model)
 
-    if db and hasattr(db, 'is_active') and db.is_active:
+    def _run_with_session(session: Session) -> None:
         try:
-            _persist(db)
+            _persist(session)
         except Exception:
             try:
-                db.rollback()
+                session.rollback()
             except Exception:
                 pass
-    else:
+            raise
+
+    # Prefer the caller's live session; it participates in the caller's
+    # transaction context and is the most reliable writer.
+    if db is not None and getattr(db, "is_active", False):
         try:
-            from backend.db.session import SessionLocal
+            _run_with_session(db)
+            _maybe_alert_single_generation(
+                user_id=user_id, username=clean_username,
+                model_name=clean_model, total_tokens=total,
+            )
+            return True
+        except Exception as err:
+            logger.warning(
+                "[generation_metric] failed to record via caller session "
+                "(user_id=%s, source=%s): %s", user_id, clean_source, err,
+            )
+            # Fall through to a dedicated session as a resilient retry.
+
+    try:
+        from backend.db.session import SessionLocal
+    except Exception as import_err:  # pragma: no cover
+        logger.error("[generation_metric] SessionLocal unavailable: %s", import_err)
+        return False
+
+    for attempt in range(2):
+        temp_session = None
+        try:
             temp_session = SessionLocal()
-            try:
-                _persist(temp_session)
-            except Exception:
-                temp_session.rollback()
-            finally:
-                temp_session.close()
-        except Exception:
-            pass
+            _run_with_session(temp_session)
+            _maybe_alert_single_generation(
+                user_id=user_id, username=clean_username,
+                model_name=clean_model, total_tokens=total,
+            )
+            return True
+        except Exception as err:
+            # SQLite can transiently fail with "database is locked" under
+            # concurrent writers; a brief retry resolves the common case so
+            # usage is not silently lost.
+            if attempt == 0 and "locked" in str(err).lower():
+                continue
+            logger.warning(
+                "[generation_metric] failed to record metric "
+                "(user_id=%s, source=%s, total=%s): %s",
+                user_id, clean_source, total, err,
+            )
+            return False
+        finally:
+            if temp_session is not None:
+                try:
+                    temp_session.close()
+                except Exception:
+                    pass
+    return False

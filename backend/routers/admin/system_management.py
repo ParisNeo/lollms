@@ -610,6 +610,7 @@ class ConsumptionBreakdownItem(BaseModel):
     name: str = ""
     model_name: Optional[str] = None
     username: Optional[str] = None
+    user_id: Optional[int] = None
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
@@ -753,7 +754,11 @@ def get_consumption_analytics(
         return dt.strftime("%Y-%m-%d")
 
     def _is_api_source(src):
-        return src in ("openai", "ollama", "lollms", "api", "openai_v1", "ollama_v1", "lollms_v1")
+        # Canonical classification: WebUI chat records ``source="chat"`` (and a
+        # legacy ``"webui"`` alias); every other source is an external API
+        # surface. This stays correct even when a new API tag is introduced,
+        # instead of requiring this tuple to be kept in sync forever.
+        return (src or "chat").strip().lower() not in ("chat", "webui")
 
     buckets = defaultdict(lambda: {
         "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "calls": 0,
@@ -766,7 +771,11 @@ def get_consumption_analytics(
         "api_input_tokens": 0, "api_output_tokens": 0, "api_tokens": 0, "api_calls": 0,
     }
     model_totals = defaultdict(lambda: {"model_name": "", "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "calls": 0})
-    user_totals = defaultdict(lambda: {"username": "", "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "calls": 0})
+    # Key user aggregates by ``user_id`` (not the mutable ``username`` string) so
+    # a renamed user never splits into two phantom rows and distinct users who
+    # happen to lack a name are never merged into one "anonymous" bucket. Rows
+    # that predate ``user_id`` persistence fall back to a username-keyed bucket.
+    user_totals = {}
     energy_kwh = 0.0
     co2_g = 0.0
 
@@ -815,9 +824,24 @@ def get_consumption_analytics(
         mt["total_tokens"] += tt
         mt["calls"] += 1
 
-        uname = row.username or "anonymous"
-        ut = user_totals[uname]
-        ut["username"] = uname
+        uid = row.user_id
+        if uid is not None:
+            ukey = f"id:{uid}"
+        elif row.username:
+            ukey = f"name:{row.username}"
+        else:
+            ukey = f"metric_anon:{row.id}"
+        ut = user_totals.get(ukey)
+        if ut is None:
+            ut = {
+                "user_id": uid,
+                "username": row.username or "",
+                "input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "calls": 0,
+            }
+            user_totals[ukey] = ut
+        # Keep the most recent non-empty username seen for this user_id.
+        if row.username:
+            ut["username"] = row.username
         ut["input_tokens"] += pt
         ut["output_tokens"] += ct
         ut["total_tokens"] += tt
@@ -853,7 +877,11 @@ def get_consumption_analytics(
     user_list = sorted(user_totals.values(), key=lambda x: x["total_tokens"], reverse=True)[:top_n]
     for u in user_list:
         u["percentage"] = round((u["total_tokens"] / user_share_base) * 100, 1)
-        u["name"] = u.get("username") or "anonymous"
+        display = u.get("username") or (
+            f"user #{u['user_id']}" if u.get("user_id") is not None else "anonymous"
+        )
+        u["username"] = display
+        u["name"] = display
 
     ratio = "—"
     if totals["output_tokens"] > 0:
@@ -977,14 +1005,18 @@ async def get_top_users(
         )
     rank_expr = metric_expr_map[metric_norm]
 
+    # Group by ``user_id`` only. Grouping by (user_id, username) split a single
+    # account into multiple rows whenever its username changed between
+    # generations, inflating the leaderboard and under-counting each real user.
+    # Rows lacking a ``user_id`` (legacy/unknown attribution) collapse into one
+    # NULL bucket; a representative username is resolved from the DB below.
     query = db.query(
         GenerationMetric.user_id,
-        GenerationMetric.username,
         func.coalesce(func.sum(GenerationMetric.prompt_tokens), 0).label("prompt_tokens"),
         func.coalesce(func.sum(GenerationMetric.completion_tokens), 0).label("completion_tokens"),
         func.coalesce(func.sum(GenerationMetric.total_tokens), 0).label("total_tokens"),
         func.count(GenerationMetric.id).label("calls"),
-    ).group_by(GenerationMetric.user_id, GenerationMetric.username)
+    ).group_by(GenerationMetric.user_id)
 
     if source:
         source_norm = source.strip().lower()
@@ -1005,25 +1037,34 @@ async def get_top_users(
 
     rows = query.order_by(desc(rank_expr)).limit(limit).all()
 
-    # Resolve icons in one shot to avoid N+1 queries.
+    # Resolve display username + icon in one shot to avoid N+1 queries. The
+    # authoritative username now comes from the users table (so renames are
+    # reflected), falling back to a synthetic label for orphaned/NULL ids.
     user_ids = [r[0] for r in rows if r[0] is not None]
-    icons_by_id: Dict[int, Optional[str]] = {}
+    meta_by_id: Dict[int, Dict[str, Optional[str]]] = {}
     if user_ids:
-        icon_rows = db.query(DBUser.id, DBUser.icon).filter(DBUser.id.in_(user_ids)).all()
-        icons_by_id = {uid: icon for uid, icon in icon_rows}
+        meta_rows = db.query(DBUser.id, DBUser.username, DBUser.icon).filter(DBUser.id.in_(user_ids)).all()
+        meta_by_id = {uid: {"username": uname, "icon": icon} for uid, uname, icon in meta_rows}
 
-    return [
-        TopUserStat(
+    result: List[TopUserStat] = []
+    for user_id, prompt_tokens, completion_tokens, total_tokens, calls in rows:
+        if user_id is not None:
+            meta = meta_by_id.get(user_id) or {}
+            uname = meta.get("username") or f"user #{user_id}"
+            icon = meta.get("icon")
+        else:
+            uname = "anonymous"
+            icon = None
+        result.append(TopUserStat(
             user_id=user_id if user_id is not None else 0,
-            username=username or "unknown",
-            icon=icons_by_id.get(user_id),
+            username=uname,
+            icon=icon,
             prompt_tokens=int(prompt_tokens or 0),
             completion_tokens=int(completion_tokens or 0),
             total_tokens=int(total_tokens or 0),
             calls=int(calls or 0),
-        )
-        for user_id, username, prompt_tokens, completion_tokens, total_tokens, calls in rows
-    ]
+        ))
+    return result
 
 
 class UserUsageTimelinePoint(BaseModel):

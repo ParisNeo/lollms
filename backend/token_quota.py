@@ -19,7 +19,7 @@ import datetime as _dt
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from backend.db.models.generation_metric import GenerationMetric
@@ -152,13 +152,30 @@ def resolve_effective_quota(user) -> Tuple[bool, bool, str, int, int]:
     return (enabled and not exempt, exempt, period, input_max, output_max)
 
 
-def compute_usage(db: Session, user_id: int, start: _dt.datetime, end: _dt.datetime) -> Tuple[int, int]:
-    """Sum prompt vs completion tokens consumed by a user in [start, end)."""
+def compute_usage(db: Session, user_id: int, start: _dt.datetime, end: _dt.datetime,
+                  username: Optional[str] = None) -> Tuple[int, int]:
+    """Sum prompt vs completion tokens consumed by a user in [start, end).
+
+    Rows are matched by ``user_id``. Legacy / mis-attributed rows that only
+    carry a ``username`` (``user_id`` NULL) are also counted when the caller
+    supplies that username, so a user is never *under*-charged because an old
+    row lost its foreign key (e.g. the user was deleted and restored, or an
+    early telemetry path did not persist the id). Matching either key keeps the
+    quota honest without double counting: a row is included once.
+    """
+    conditions = [GenerationMetric.user_id == user_id]
+    if username:
+        conditions.append(
+            and_(
+                GenerationMetric.user_id.is_(None),
+                GenerationMetric.username == username,
+            )
+        )
     row = db.query(
         func.coalesce(func.sum(GenerationMetric.prompt_tokens), 0),
         func.coalesce(func.sum(GenerationMetric.completion_tokens), 0),
     ).filter(
-        GenerationMetric.user_id == user_id,
+        or_(*conditions),
         GenerationMetric.created_at >= start,
         GenerationMetric.created_at < end,
     ).first()
@@ -171,7 +188,9 @@ def get_quota_status(db: Session, user, now: Optional[_dt.datetime] = None) -> Q
     """Build a full :class:`QuotaStatus` snapshot for the user's current period."""
     enforced, exempt, period, input_max, output_max = resolve_effective_quota(user)
     start, end = _period_window(period, now)
-    input_used, output_used = compute_usage(db, user.id, start, end)
+    input_used, output_used = compute_usage(
+        db, user.id, start, end, username=getattr(user, "username", None)
+    )
     return QuotaStatus(
         enforced=enforced,
         exempt=exempt,
