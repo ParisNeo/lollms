@@ -42,6 +42,14 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-09 02:12]
+
+- `fix: bump lollms-client to v1.23.1 and update related dependencies for stability`
+
+## [2026-12-09 02:02]
+
+- Fixing custom scrollbar implementation in binding card UI component.
+
 ## [2026-12-09 10:29]
 
 - feat: enhance token quota management and add logging to generation metrics
