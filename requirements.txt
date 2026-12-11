@@ -14,7 +14,7 @@ toml==0.10.2
 packaging==25.0
 jsonschema==4.25.1
 psutil==7.1.0
-filelock==4.2.1
+filelock==4.3.0
 pyyaml==6.0.3
 
 # --- Authentication, Cryptography & Security ---
