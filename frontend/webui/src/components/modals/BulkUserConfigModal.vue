@@ -49,9 +49,6 @@ const staged = ref({});
 const selectedUsernames = computed(() => (props.users || []).slice(0, 12).map(u => u.username));
 const selectedCount = computed(() => (props.userIds || []).length);
 // The seed user's display name. Falls back to the first selected user's
-// username so the header never shows an empty "Seeded from".
-const seedUsername = computed(() => seedUser.value?.username || (props.users || [])[0]?.username || '');
-// The seed user's display name. Falls back to the first selected user's
 // username so the header never shows an empty "Seeded from" even if the
 // snapshot endpoint omits the username.
 const seedUsername = computed(() => seedUser.value?.username || (props.users || [])[0]?.username || '');
@@ -214,7 +211,7 @@ onMounted(async () => {
                     Loading configuration for the first selected user…
                 </div>
 
-
+                <template v-else>
                     <section class="space-y-2">
                         <h4 class="text-[11px] font-black uppercase tracking-widest" style="color: var(--text-dim);">Landing page</h4>
                         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">

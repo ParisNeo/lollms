@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-11 03:45]
+
+- fix(webui): remove duplicate comment and add template v-else in bulk config modal
+
 ## [2026-12-11 03:33]
 
 - feat(user): add Power BI and Outlook capability flags
