@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-11 03:50]
+
+- Fixing minor imports and enhancing bundle mapping for frontend assets
+
 ## [2026-12-11 11:35]
 
 - feat: add static file serving and enhance auth/task stores
