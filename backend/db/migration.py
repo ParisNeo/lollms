@@ -58,7 +58,7 @@ def _bootstrap_global_settings(connection):
 
     all_possible_settings = {
         "allow_dangerous_flow_execution": { "value": False, "type": "boolean", "description": "Enable Flow Studio Python code execution. Enabling this allows arbitrary code execution on the server host.", "category": "Security" },
-        "host": { "value": SERVER_CONFIG.get("host", "0.0.0.0"), "type": "string", "description": "Server host address. Requires a restart to take effect.", "category": "Server" },
+        "host": { "value": SERVER_CONFIG.get("host", "0.0.0.0"), "type": "string", "description": "Server bind address. '0.0.0.0' listens on every network interface, '127.0.0.1' on this machine only, or a single IP for one interface. This value overrides SERVER_HOST from .env once set. Requires a restart.", "category": "Server" },
         "port": { "value": SERVER_CONFIG.get("port", 9642), "type": "integer", "description": "Server port. Requires a restart to take effect.", "category": "Server" },
         "https_enabled": { "value": SERVER_CONFIG.get("https_enabled", False), "type": "boolean", "description": "Enable HTTPS for the server. Requires a restart to take effect.", "category": "Server" },
         "ssl_certfile": { "value": SERVER_CONFIG.get("ssl_certfile", ""), "type": "string", "description": "Path to the SSL certificate file (e.g., cert.pem). Requires a restart.", "category": "Server" },
@@ -383,6 +383,50 @@ def _bootstrap_lollms_user(connection):
         print("INFO: AI user '@lollms' created successfully.")
     else:
         print("INFO: AI user '@lollms' already exists.")
+
+def migrate_apps_to_studio_subpaths(connection):
+    """
+    Retire the per-app server-port model.
+
+    Historic app rows carry a ``port``, a ``pid`` and a ``stopped`` status even
+    though apps are now served by the platform under
+    ``/api/apps-studio/serve/<owner>/<slug>/``. Clearing the port/pid columns
+    lets the port allocator stop colliding with leftovers and keeps the admin
+    screens honest about apps having no process.
+
+    Only rows whose metadata marks them as ``item_type == 'app'`` are touched;
+    MCPs keep their port and pid untouched. Idempotent and additive.
+    """
+    try:
+        rows = connection.execute(
+            text("SELECT id, app_metadata FROM apps WHERE is_installed = 1")
+        ).fetchall()
+    except Exception:
+        # Pre-migration databases may not have the column set yet.
+        return
+
+    for row in rows:
+        raw_metadata = row[1]
+        metadata = {}
+        if isinstance(raw_metadata, str) and raw_metadata.strip():
+            try:
+                metadata = json.loads(raw_metadata)
+            except (TypeError, ValueError):
+                metadata = {}
+        elif isinstance(raw_metadata, dict):
+            metadata = raw_metadata
+
+        if metadata.get("item_type", "app") != "app":
+            continue
+
+        connection.execute(
+            text(
+                "UPDATE apps SET port = NULL, pid = NULL, status = 'running' "
+                "WHERE id = :app_id"
+            ),
+            {"app_id": row[0]},
+        )
+
 
 def run_schema_migrations_and_bootstrap(connection, inspector):
     # --- STAGE 0: NUCLEAR CLEANUP FOR STABILITY ---
@@ -1368,6 +1412,10 @@ def run_schema_migrations_and_bootstrap(connection, inspector):
                 connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_app_client_id ON apps (client_id) WHERE client_id IS NOT NULL"))
                 connection.commit()
             except Exception: connection.rollback()
+
+        # Retire the per-app server-port model: apps are now served by the
+        # platform under /api/apps-studio/serve/<owner>/<slug>/.
+        migrate_apps_to_studio_subpaths(connection)
 
     if inspector.has_table("system_apps"):
         system_app_columns_db = [col['name'] for col in inspector.get_columns('system_apps')]

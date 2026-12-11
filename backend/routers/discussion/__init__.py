@@ -271,6 +271,10 @@ def build_discussions_router():
                         continue
                     if metadata.get("comic_project_kind"):
                         continue
+                    if metadata.get("character_project_kind"):
+                        continue
+                    if metadata.get("app_project_kind"):
+                        continue
                     is_shared_by_me = disc_id in owned_shared_ids
                     has_art = bool(metadata.get("has_artefacts", False))
 

@@ -148,6 +148,12 @@ const routes = [
     meta: { requiresAuth: true }
   },
   {
+    path: '/apps-studio',
+    name: 'AppsStudio',
+    component: () => import('../views/AppsStudioView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
     path: '/image-studio/edit/:id?',
     name: 'ImageEditor',
     component: () => import('../views/ImageEditorView.vue'),

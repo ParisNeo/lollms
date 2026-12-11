@@ -25,6 +25,12 @@ const props = defineProps({
     itemTypeName: { type: String, default: 'App' }
 });
 
+// Apps are served by the platform under their Apps Studio sub-path, so they own
+// no process: no port, no start/stop/restart, no runtime logs. MCPs still do.
+const isMcp = computed(() => (props.app.item_type || 'app') === 'mcp');
+const isApp = computed(() => !isMcp.value);
+
+
 const emit = defineEmits([
     'star', 'install', 'update', 'uninstall', 'details', 'help', 
     'view-task', 'cancel-install', 'start', 'stop', 'fix', 
@@ -98,7 +104,7 @@ const defaultIcon = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53M
                         class="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-200/60 dark:border-emerald-800/40 flex items-center gap-1"
                     >
                         <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                        Running <span v-if="app.port" class="opacity-75 font-mono">:{{ app.port }}</span>
+                        Running <span v-if="isMcp && app.port" class="opacity-75 font-mono">:{{ app.port }}</span>
                     </span>
                     <span 
                         v-else-if="app.is_installed" 
@@ -194,7 +200,27 @@ const defaultIcon = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53M
                         <IconArrowUpCircle class="w-3.5 h-3.5 mr-1.5" />Update v{{ app.repo_version }}
                     </button>
 
-                    <!-- Installed & Stopped: Start Trigger -->
+                    <!-- Apps are always served once installed: only "Open" applies. -->
+                    <div v-else-if="isApp && app.is_installed" class="flex items-center gap-1.5 w-full">
+                        <a 
+                            v-if="app.url" 
+                            :href="app.url" 
+                            target="_blank" 
+                            class="btn btn-primary btn-sm flex-1 text-xs justify-center font-semibold shadow-sm" 
+                            title="Open this app in a new tab"
+                        >
+                            <IconGlobeAlt class="w-3.5 h-3.5 mr-1" />Open
+                        </a>
+                        <button 
+                            @click="$emit('start', app)" 
+                            class="p-1.5 rounded-lg bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-200 transition-colors shadow-sm" 
+                            title="Re-import this app's files from disk"
+                        >
+                            <IconArrowPath class="w-4 h-4" />
+                        </button>
+                    </div>
+
+                    <!-- Installed & Stopped MCP: Start Trigger -->
                     <button 
                         v-else-if="app.is_installed && app.status !== 'running'" 
                         @click="$emit('start', app)" 
@@ -204,7 +230,7 @@ const defaultIcon = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53M
                         <IconPlayCircle class="w-4 h-4 mr-1.5" />Start
                     </button>
 
-                    <!-- Installed & Running: Open + Restart + Stop Group -->
+                    <!-- Installed & Running MCP: Open + Restart + Stop Group -->
                     <div v-else-if="app.is_installed && app.status === 'running'" class="flex items-center gap-1.5 w-full">
                         <a 
                             v-if="app.url" 
@@ -259,9 +285,9 @@ const defaultIcon = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53M
                         </svg>
                     </button>
 
-                    <!-- Logs Viewer -->
+                    <!-- Logs Viewer (MCPs only — apps run no process) -->
                     <button 
-                        v-if="app.is_installed" 
+                        v-if="app.is_installed && isMcp" 
                         @click="$emit('logs', app)" 
                         class="p-1.5 rounded-lg hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-500 dark:text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors" 
                         title="View Process Logs"

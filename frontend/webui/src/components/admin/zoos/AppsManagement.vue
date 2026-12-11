@@ -324,7 +324,7 @@ async function handleRefreshCache() {
                             <span>{{ runningApps.length }} Running</span>
                         </button>
                     </h3>
-                    <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">Explore, launch, and manage modular web apps with live port tracking.</p>
+                    <p class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">Explore, launch, and manage modular web apps. Installed apps are served by the Apps Studio under their own sub-path.</p>
                 </div>
 
                 <div class="flex items-center gap-2 w-full sm:w-auto">
@@ -342,10 +342,10 @@ async function handleRefreshCache() {
                 <div class="flex items-center justify-between gap-2 mb-2 px-1">
                     <div class="flex items-center gap-2">
                         <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                        <span class="text-xs font-bold text-emerald-900 dark:text-emerald-300 uppercase tracking-wider">Active Services & Port Allocations</span>
+                        <span class="text-xs font-bold text-emerald-900 dark:text-emerald-300 uppercase tracking-wider">Installed & Active</span>
                     </div>
-                    <span class="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 font-mono">
-                        {{ runningApps.length }} port{{ runningApps.length > 1 ? 's' : '' }} assigned
+                    <span class="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        {{ runningApps.length }} available
                     </span>
                 </div>
 
@@ -357,10 +357,14 @@ async function handleRefreshCache() {
                     >
                         <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
                         <span class="text-xs font-bold text-gray-900 dark:text-white max-w-[120px] truncate" :title="app.name">{{ app.name }}</span>
-                        <span class="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-emerald-600 dark:text-emerald-400">
+                        <!-- Apps are served from their studio sub-path: no port. -->
+                        <span 
+                            v-if="app.item_type === 'mcp' && app.port" 
+                            class="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-emerald-600 dark:text-emerald-400"
+                        >
                             :{{ app.port }}
                         </span>
-                        
+
                         <div class="flex items-center gap-1 pl-1 border-l border-gray-200 dark:border-gray-700">
                             <a 
                                 v-if="app.url" 
@@ -371,20 +375,22 @@ async function handleRefreshCache() {
                             >
                                 <IconGlobeAlt class="w-3.5 h-3.5" />
                             </a>
-                            <button 
-                                @click="handleRestartApp(app)" 
-                                class="p-1 text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 rounded-md transition-colors" 
-                                title="Restart"
-                            >
-                                <IconArrowPath class="w-3.5 h-3.5" />
-                            </button>
-                            <button 
-                                @click="handleAppAction(app.id, 'stop')" 
-                                class="p-1 text-amber-600 hover:text-amber-800 dark:text-amber-400 rounded-md transition-colors" 
-                                title="Stop"
-                            >
-                                <IconStopCircle class="w-3.5 h-3.5" />
-                            </button>
+                            <template v-if="app.item_type === 'mcp'">
+                                <button 
+                                    @click="handleRestartApp(app)" 
+                                    class="p-1 text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-200 rounded-md transition-colors" 
+                                    title="Restart"
+                                >
+                                    <IconArrowPath class="w-3.5 h-3.5" />
+                                </button>
+                                <button 
+                                    @click="handleAppAction(app.id, 'stop')" 
+                                    class="p-1 text-amber-600 hover:text-amber-800 dark:text-amber-400 rounded-md transition-colors" 
+                                    title="Stop"
+                                >
+                                    <IconStopCircle class="w-3.5 h-3.5" />
+                                </button>
+                            </template>
                         </div>
                     </div>
                 </div>

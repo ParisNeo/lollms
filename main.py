@@ -129,6 +129,7 @@ from backend.routers.voices_studio import voices_studio_router
 from backend.routers.image_studio import image_studio_router
 from backend.routers.comic_studio import comic_studio_router
 from backend.routers.character_studio import character_studio_router
+from backend.routers.apps_studio import apps_studio_router
 from backend.routers.music_studio import music_studio_router
 from backend.routers.video_studio import video_studio_router
 from backend.routers.notes import notes_router
@@ -864,7 +865,7 @@ app.include_router(core_router, prefix="/api/discussions", tags=["Discussions"])
 
 for _router in (
     discussion_groups_router, voices_studio_router, image_studio_router, comic_studio_router,
-    character_studio_router, music_studio_router, video_studio_router,
+    character_studio_router, apps_studio_router, music_studio_router, video_studio_router,
     notes_router, notebooks_router, public_router, lollms_v1_router, flow_studio_router,
     skills_router,
 ):
@@ -980,6 +981,48 @@ def _detect_first_run() -> bool:
     return not Path(url.replace("sqlite:///", "", 1)).exists()
 
 
+_WILDCARD_HOSTS = {"0.0.0.0", "::"}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _bind_scope_lines(host_setting: str, port_setting: int, protocol: str) -> list:
+    """
+    Describe what the bind address actually exposes, so an admin never mistakes a
+    private LAN address for an internet-facing one.
+    """
+    if host_setting not in _WILDCARD_HOSTS:
+        if host_setting in _LOOPBACK_HOSTS:
+            note = "loopback only, this machine cannot be reached from the network"
+        else:
+            note = "this interface only"
+        return [f"[magenta]Listening on:[/magenta] {protocol}://{host_setting}:{port_setting}/ ({note})"]
+
+    from backend.utils import get_accessible_host
+    lan_host = get_accessible_host()
+    lines = [
+        f"[yellow]Listening on ALL interfaces (host={host_setting}):[/yellow] "
+        "any device that can reach this port can open the UI."
+    ]
+    if lan_host != "localhost":
+        lines.append(f"[magenta]Local network URL:[/magenta] {protocol}://{lan_host}:{port_setting}/")
+    lines.append(f"[magenta]This machine only:[/magenta] {protocol}://localhost:{port_setting}/")
+    lines.append(
+        "Not reachable from the internet unless a router or firewall forwards this port. "
+        "Set host to 127.0.0.1 to forbid all non-local access."
+    )
+    return lines
+
+
+def _warn_if_bind_host_overridden(host_setting: str) -> None:
+    """The admin (DB) setting wins over SERVER_HOST; say so instead of ignoring the edit silently."""
+    configured = str(SERVER_CONFIG.get("host", "0.0.0.0"))
+    if str(host_setting) != configured:
+        ASCIIColors.warning(
+            f"Bind host '{host_setting}' comes from the admin setting stored in the database, "
+            f"not from SERVER_HOST='{configured}'. Change it in Admin -> Settings -> Server (host), then restart."
+        )
+
+
 def _run_setup_wizard():
     wizard_script = Path(__file__).resolve().parent / "scripts" / "setup_wizard.py"
     if not wizard_script.exists():
@@ -1060,16 +1103,9 @@ if __name__ == "__main__":
             ASCIIColors.warning(f"HTTPS config error: {e}. Server will start without HTTPS.")
 
     protocol = "https" if ssl_params else "http"
-    content = ""
-    if host_setting == "0.0.0.0":
-        from backend.utils import get_accessible_host
-        accessible_host = get_accessible_host()
-        if accessible_host != 'localhost':
-            content += f"[magenta]Recommended public access URL:[/magenta] {protocol}://{accessible_host}:{port_setting}/\n"
-        content += f"[magenta]Or access locally at:[/magenta] {protocol}://localhost:{port_setting}/\n"
-    else:
-        content += f"[magenta]Access UI at:[/magenta] {protocol}://{host_setting}:{port_setting}/\n"
-    content += f"[green]Using {workers} Workers[/green]"
+    _warn_if_bind_host_overridden(host_setting)
+    content = "\n".join(_bind_scope_lines(host_setting, port_setting, protocol))
+    content += f"\n[green]Using {workers} Workers[/green]"
     ASCIIColors.panel(content, f"LoLLMs Platform (v{APP_VERSION})")
 
     ASCIIColors.info("Startup complete. Starting HTTP server...")

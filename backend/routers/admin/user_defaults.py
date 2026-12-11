@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict
@@ -76,6 +76,14 @@ _EXTRA_CONFIG_FIELDS = _MODEL_POINTER_FIELDS | frozenset({
 # deliberately absent above — adding ``ttm_binding_model_name`` / ``ttm_models_config``
 # would be silently dropped by the ``hasattr`` guard. The admin UI must not offer
 # a TTM default-model picker until that column exists.
+
+# String columns whose value must be one of a small fixed set. Validated on the
+# bulk/defaults write path so a stale or hand-crafted payload cannot store an
+# out-of-range destination that the frontend would then fail to route.
+_ENUM_ALLOWED: Dict[str, frozenset] = {
+    "first_page": frozenset({"feed", "chat", "last_discussion", "new_discussion"}),
+    "reasoning_effort": frozenset({"low", "medium", "high", "max"}),
+}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -132,6 +140,108 @@ def _filter_valid_fields(raw: Dict[str, Any]) -> Dict[str, Any]:
     return accepted
 
 
+def build_catalog() -> Dict[str, Dict[str, Any]]:
+    """
+    Registry of governable settings, annotated with per-user persistability.
+
+    ``persistable`` is ``False`` for capability flags that are enforced in
+    router code instead of being stored on the ``User`` row (the personality
+    editor gates). A per-user bulk write for such a key would be silently
+    dropped by the ``hasattr`` guard, so the admin UI must hide it — those
+    flags can only be governed globally through the settings policy.
+    """
+    catalog = get_manageable_settings()
+    for key, entry in catalog.items():
+        entry["persistable"] = hasattr(DBUser, key)
+    return catalog
+
+
+def _coerce_field_value(
+    key: str, value: Any, expected_type: Optional[str]
+) -> Tuple[bool, Any]:
+    """
+    Coerce one admin-supplied value to the target column's Python type.
+
+    Returns ``(accepted, coerced_value)``. ``expected_type`` is ``None`` for the
+    extra config fields (model pointers, modality model configs, ids) that live
+    outside the settings-policy registry: their payload already carries the
+    column's own type, so they are accepted verbatim.
+    """
+    if expected_type is None:
+        return True, value
+
+    if expected_type == "boolean":
+        if isinstance(value, bool):
+            return True, value
+        if isinstance(value, (int, float)):
+            return True, bool(value)
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ("1", "true", "yes", "on"):
+                return True, True
+            if normalized in ("0", "false", "no", "off", ""):
+                return True, False
+        return False, None
+
+    if expected_type in ("integer", "int"):
+        if value is None or value == "":
+            return False, None
+        try:
+            return True, int(value)
+        except (TypeError, ValueError):
+            return False, None
+
+    if expected_type == "float":
+        if value is None or value == "":
+            return False, None
+        try:
+            return True, float(value)
+        except (TypeError, ValueError):
+            return False, None
+
+    if expected_type == "json":
+        if isinstance(value, (dict, list)):
+            return True, value
+        if value is None or value == "":
+            return False, None
+        try:
+            return True, json.loads(value)
+        except (TypeError, ValueError):
+            return False, None
+
+    # String column: ``None`` clears a nullable field, anything else is cast.
+    if value is None:
+        return True, None
+    text = str(value)
+    allowed = _ENUM_ALLOWED.get(key)
+    if allowed is not None and text not in allowed:
+        return False, None
+    return True, text
+
+
+def _coerce_updates(raw: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """
+    Coerce a whole bulk/defaults payload to real column types.
+
+    Returns the accepted ``{field: value}`` mapping plus the list of rejected
+    field names. Rejecting (rather than coercing to a wrong type) stops a
+    malformed payload from writing ``"true"`` into an integer column.
+    """
+    registry = get_manageable_settings()
+    accepted: Dict[str, Any] = {}
+    rejected: List[str] = []
+    for key, value in raw.items():
+        entry = registry.get(key)
+        expected_type = entry["type"] if entry else None
+        ok, coerced = _coerce_field_value(key, value, expected_type)
+        if ok:
+            accepted[key] = coerced
+        else:
+            logger.warning("Rejected user-config value for '%s': %r", key, value)
+            rejected.append(key)
+    return accepted, rejected
+
+
 def build_user_config_snapshot(db_user: DBUser) -> Dict[str, Any]:
     """
     Return the subset of a user's real columns that the bulk-config editor may
@@ -168,8 +278,13 @@ def load_new_user_defaults(db: Session) -> Dict[str, Any]:
 
 
 def save_new_user_defaults(db: Session, defaults: Dict[str, Any]) -> Dict[str, Any]:
-    """Persist the validated new-user defaults document and return it."""
-    cleaned = _filter_valid_fields(defaults)
+    """Persist the validated, type-coerced new-user defaults document."""
+    cleaned, rejected = _coerce_updates(_filter_valid_fields(defaults))
+    if rejected:
+        logger.warning(
+            "Dropped %d uncoercible new-user default(s): %s",
+            len(rejected), ", ".join(sorted(rejected)),
+        )
 
     record = (
         db.query(GlobalConfig)
@@ -240,7 +355,7 @@ async def get_new_user_defaults(
     """Return the current new-user defaults document plus the field catalog."""
     return {
         "defaults": load_new_user_defaults(db),
-        "catalog": get_manageable_settings(),
+        "catalog": build_catalog(),
     }
 
 
@@ -287,12 +402,12 @@ async def bulk_apply_user_config(
     if not payload.user_ids:
         raise HTTPException(status_code=400, detail="No user IDs provided.")
 
-    updates = _filter_valid_fields(payload.settings)
+    updates, rejected = _coerce_updates(_filter_valid_fields(payload.settings))
     if not updates:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No valid settings provided.",
-        )
+        detail = "No valid settings provided."
+        if rejected:
+            detail = f"No valid settings provided. Rejected: {', '.join(sorted(rejected))}."
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
     users = db.query(DBUser).filter(DBUser.id.in_(payload.user_ids)).all()
     if not users:
@@ -310,4 +425,5 @@ async def bulk_apply_user_config(
         "message": f"Applied {len(updates)} setting(s) to {len(users)} user(s).",
         "updated_users": len(users),
         "applied_fields": sorted(updates.keys()),
+        "skipped_fields": sorted(rejected),
     }

@@ -1,0 +1,1881 @@
+﻿
+# backend/routers/apps_studio.py
+"""
+Apps Studio backend.
+
+An **app** is a ``LollmsDiscussion`` tagged with ``app_project_kind == "app"``
+in its metadata. The discussion carries the *chat about the code* and its
+**artefacts** are the app's files (``index.html`` plus optional data/assets
+files), giving every app free versioning, history and revert through the
+existing ``LollmsArtefact`` system.
+
+Apps are plain HTML/CSS/JS bundles. They are **not** executed on a per-app
+server port anymore: every app is served by the platform's single HTTP server
+under its own sub-path,
+
+    /api/apps-studio/serve/<owner>/<slug>/
+
+so an app is reachable in an iframe (or a new tab) with no extra process,
+no port allocation and no virtualenv.
+
+Two kinds of projects coexist:
+
+* ``user``  - created by any user, fully editable by its owner.
+* ``zoo``   - materialised by an administrator from the Apps Zoo. Every
+  authenticated user may *use* it, but only administrators may update it.
+"""
+import json
+import mimetypes
+import re
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
+from urllib.parse import unquote
+
+from ascii_colors import trace_exception
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from backend.config import APPS_ZOO_ROOT_PATH
+from backend.db import get_db
+from backend.db.models.service import App as DBApp
+from backend.discussion import get_user_discussion
+from backend.discussion_manager import get_user_discussion_manager
+from backend.models import UserAuthDetails
+from backend.routers.discussion.artefacts import _resolve_asset_user
+from backend.session import (
+    get_current_active_user,
+    get_current_admin_user,
+    get_user_discussion_assets_path,
+)
+
+apps_studio_router = APIRouter(
+    prefix="/api/apps-studio",
+    tags=["Apps Studio"],
+)
+
+# The data service (per-app SQLite backend) lives in its own module and mounts
+# on the same prefix, so an app's JS uses one base path for everything.
+from backend.routers.apps_studio_data import (  # noqa: E402  (circular-safe late import)
+    BACKEND_SCHEMA_FILENAME,
+    apps_studio_data_router,
+)
+
+apps_studio_router.include_router(apps_studio_data_router)
+
+from backend.routers.apps_studio_sharing import build_app_sharing_router  # noqa: E402
+
+build_app_sharing_router(apps_studio_router)
+
+from backend.routers.apps_studio_export import build_app_export_router  # noqa: E402
+
+build_app_export_router(apps_studio_router)
+
+# Metadata keys.
+PROJECT_KIND_KEY = "app_project_kind"
+PROJECT_SETTINGS_KEY = "app_project_settings"
+
+APP_FILES_DIRNAME = "app_files"
+DEFAULT_ENTRY = "index.html"
+TRASH_PREFIX = ".trash/"
+
+# Extensions stored as text artefacts (everything else is a binary workspace asset).
+TEXT_EXTENSIONS = {
+    ".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".vue",
+    ".json", ".md", ".txt", ".csv", ".xml", ".svg", ".yml", ".yaml", ".toml",
+    ".py", ".sh", ".sql", ".map", ".webmanifest", ".gitignore", ".env",
+}
+
+# --------------------------------------------------------------------------- #
+# App layout contract
+#
+# An app is a *single* ``index.html`` (styles and script inlined) plus an
+# optional icon, README, license and backend declaration. Keeping the shape
+# small is deliberate: the builder has one artefact to author, and the served
+# bundle can never drift from what the studio shows.
+#
+# Files inside this allowlist are the app contract; anything else is a helper
+# asset an author explicitly added (kept, but not part of the contract).
+# --------------------------------------------------------------------------- #
+ENTRY_FILENAME = DEFAULT_ENTRY
+
+# Guardrail only (a warning, never a block): keeps an app lean enough to serve
+# and to keep in sync with its artefacts.
+MAX_APP_FILES = 200
+CONTRACT_FILES = {
+    DEFAULT_ENTRY,
+    "icon.png",
+    "README.md",
+    "LICENSE.md",
+    "app.backend.json",
+}
+
+
+
+MIME_OVERRIDES = {
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".wasm": "application/wasm",
+    ".mjs": "text/javascript",
+    ".js": "text/javascript",
+    ".webmanifest": "application/manifest+json",
+}
+
+
+# --------------------------------------------------------------------------- #
+# Settings helpers
+# --------------------------------------------------------------------------- #
+def _slugify(value: str) -> str:
+    """Lowercase, dash-separated slug safe to use as a URL path segment."""
+    slug = re.sub(r"[^a-z0-9]+", "-", (value or "").lower()).strip("-")
+    return slug[:60] or "app"
+
+
+def _normalize_settings(raw: Any) -> Dict[str, Any]:
+    settings = raw if isinstance(raw, dict) else {}
+    assets = settings.get("assets")
+    return {
+        "title": (settings.get("title") or "").strip(),
+        "slug": _slugify(settings.get("slug") or settings.get("title") or "app"),
+        "description": settings.get("description") or "",
+        "entry": settings.get("entry") or DEFAULT_ENTRY,
+        "source": "zoo" if settings.get("source") == "zoo" else "user",
+        "zoo_repository": settings.get("zoo_repository"),
+        "zoo_folder": settings.get("zoo_folder"),
+        "version": settings.get("version"),
+        "files_rev": settings.get("files_rev") or "",
+        "assets": [str(a) for a in assets if str(a).strip()] if isinstance(assets, list) else [],
+    }
+
+
+def _read_settings(discussion) -> Dict[str, Any]:
+    metadata = discussion.metadata or {}
+    settings = _normalize_settings(metadata.get(PROJECT_SETTINGS_KEY))
+    if not settings["title"]:
+        settings["title"] = metadata.get("title") or f"App {str(discussion.id)[:8]}"
+    return settings
+
+
+def _write_settings(discussion, settings: Dict[str, Any]) -> None:
+    discussion.set_metadata_item(PROJECT_SETTINGS_KEY, settings)
+
+
+def _bump_files_rev(settings: Dict[str, Any]) -> Dict[str, Any]:
+    settings["files_rev"] = uuid.uuid4().hex
+    return settings
+
+
+# --------------------------------------------------------------------------- #
+# Workspace / filesystem helpers
+# --------------------------------------------------------------------------- #
+def _files_root(username: str, project_id: str) -> Path:
+    return get_user_discussion_assets_path(username) / project_id / APP_FILES_DIRNAME
+
+
+def _ensure_project_workspace(username: str, discussion, project_id: str) -> Path:
+    """Point the discussion at its dedicated workspace and return the files root."""
+    workspace = get_user_discussion_assets_path(username) / project_id
+    try:
+        current = discussion.get_workspace_data_path()
+        if not current or Path(current).resolve() != workspace.resolve():
+            discussion.set_workspace_path(str(workspace))
+            discussion.commit()
+    except Exception as exc:
+        trace_exception(exc)
+    root = workspace / APP_FILES_DIRNAME
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _safe_rel_path(raw: str) -> str:
+    """Reject traversal and absolute paths; return a normalized POSIX relative path."""
+    decoded = unquote(unquote(raw or "")).replace("\\", "/").strip()
+    if not decoded:
+        raise HTTPException(status_code=400, detail="A file path is required.")
+    if "\x00" in decoded or decoded.startswith("/") or re.match(r"^[A-Za-z]:", decoded):
+        raise HTTPException(status_code=403, detail="Path traversal detected.")
+    parts = [p for p in decoded.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise HTTPException(status_code=403, detail="Path traversal detected.")
+    if not parts:
+        raise HTTPException(status_code=400, detail="Invalid file path.")
+    return "/".join(parts)
+
+
+def _is_text_path(path: str) -> bool:
+    suffix = Path(path).suffix.lower()
+    if not suffix:
+        return True
+    return suffix in TEXT_EXTENSIONS
+
+
+def _artefact_type_for(path: str) -> str:
+    return "code" if Path(path).suffix.lower() in {
+        ".html", ".htm", ".css", ".js", ".mjs", ".ts", ".jsx", ".tsx", ".vue",
+        ".py", ".sh", ".sql", ".json", ".xml",
+    } else "document"
+
+
+def _is_contract_file(path: str) -> bool:
+    """True for the files that make up the documented app contract."""
+    return path in CONTRACT_FILES
+
+
+def validate_app_layout(paths: List[str]) -> List[str]:
+    """
+    Check an app's file set against the contract.
+
+    Multi-file apps are allowed â€” ``index.html`` may reference sibling
+    ``.css``/``.js`` files and further ``.html`` documents â€” because every request
+    is confined to the app's own served root (see ``_resolve_within_root``). The
+    only hard requirement is a resolvable entry document; everything else is a
+    warning so a half-built app stays editable.
+    """
+    warnings: List[str] = []
+    normalised = {p.replace("\\", "/").lstrip("./") for p in paths}
+
+    if ENTRY_FILENAME not in normalised:
+        warnings.append(
+            f"Missing '{ENTRY_FILENAME}': an app needs an entry document."
+        )
+
+    if len(normalised) > MAX_APP_FILES:
+        warnings.append(
+            f"This app has {len(normalised)} files; keep it lean "
+            f"(limit {MAX_APP_FILES})."
+        )
+
+    return warnings
+
+
+# --------------------------------------------------------------------------- #
+# Artefact (file) helpers
+# --------------------------------------------------------------------------- #
+def _list_file_artefacts(discussion) -> Dict[str, Dict[str, Any]]:
+    files: Dict[str, Dict[str, Any]] = {}
+    try:
+        for art in discussion.list_artefacts() or []:
+            title = str(art.get("title") or "")
+            if not title or title.startswith(TRASH_PREFIX):
+                continue
+            files[title] = art
+    except Exception as exc:
+        trace_exception(exc)
+    return files
+
+
+def _write_text_file(
+    discussion, path: str, content: str, author: str, active: bool = False
+) -> None:
+    """
+    Create or update one text artefact, keeping the artefact history.
+
+    ``active=True`` loads the file into the discussion's context, which is how
+    the app's own chat receives the app it is working on: the builder must see
+    ``index.html`` (and the backend declaration) to change them coherently.
+    """
+    existing = None
+    try:
+        existing = discussion.get_artefact(title=path)
+    except Exception:
+        existing = None
+    if existing:
+        discussion.artefacts.update(
+            title=path,
+            new_content=content,
+            bump_version=True,
+            active=active,
+        )
+    else:
+        discussion.add_artefact(
+            path,
+            content,
+            author=author,
+            active=active,
+            artefact_type=_artefact_type_for(path),
+        )
+
+
+# Files the app-builder chat must always see: the entry document it edits and
+# the backend declaration it must respect.
+CONTEXT_FILES = {DEFAULT_ENTRY, "app.backend.json", "BACKEND.md", "README.md"}
+
+
+def _is_context_file(path: str) -> bool:
+    return path in CONTEXT_FILES
+
+
+def _soft_delete_file(discussion, path: str) -> bool:
+    """
+    Archive one file artefact under ``.trash/`` and drop it from the live tree.
+
+    The archived copy keeps the last content (and therefore its version chain),
+    so an accidental deletion stays recoverable from the discussion history.
+    """
+    try:
+        live = discussion.get_artefact(title=path)
+    except Exception:
+        live = None
+    if not live:
+        return False
+
+    try:
+        _write_text_file(discussion, f"{TRASH_PREFIX}{path}", live.get("content") or "", "system")
+        discussion.artefacts.remove(path)
+    except Exception as exc:
+        trace_exception(exc)
+        return False
+    return True
+
+
+def _materialize_files(username: str, discussion, project_id: str, force: bool = False) -> Path:
+    """
+    Mirror the project's text artefacts onto disk so the static server (and any
+    relative ``src``/``href`` in the app) can read them.
+
+    A ``.files_rev`` marker stores the revision that produced the current tree;
+    matching revisions skip the copy entirely, so serving stays cheap.
+    """
+    settings = _read_settings(discussion)
+    root = _ensure_project_workspace(username, discussion, project_id)
+    marker = root / ".files_rev"
+
+    revision = settings["files_rev"] or ""
+    if not force and revision:
+        try:
+            if marker.read_text(encoding="utf-8").strip() == revision:
+                return root
+        except OSError:
+            pass
+
+    artefacts = _list_file_artefacts(discussion)
+    keep: Set[Path] = set()
+    for path, art in artefacts.items():
+        try:
+            payload = discussion.get_artefact(title=path)
+        except Exception:
+            payload = None
+        content = (payload or art or {}).get("content")
+        if content is None:
+            continue
+        target = (root / path).resolve()
+        if not target.is_relative_to(root.resolve()):
+            continue
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            keep.add(target)
+        except OSError as exc:
+            trace_exception(exc)
+
+    # Uploaded binary assets are not artefacts: they are tracked by settings and
+    # must survive pruning, so add every existing asset path to the keep set.
+    for asset in settings["assets"]:
+        asset_path = (root / asset).resolve()
+        if asset_path.is_relative_to(root.resolve()) and asset_path.is_file():
+            keep.add(asset_path)
+
+    _prune_stale_files(root, keep)
+
+    try:
+        marker.write_text(revision or "0", encoding="utf-8")
+    except OSError:
+        pass
+    return root
+
+
+def _prune_stale_files(root: Path, keep: Set[Path]) -> None:
+    """
+    Remove on-disk files that no longer belong to the project.
+
+    ``keep`` must list every path that is still valid: text artefacts that were
+    just written plus the registered binary assets. Anything else under the
+    served root is a leftover (a deleted file, or a file removed upstream in the
+    zoo) and would otherwise keep being served from a stale copy.
+    """
+    marker = (root / ".files_rev").resolve()
+    for candidate in root.rglob("*"):
+        if not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        if resolved == marker or resolved in keep:
+            continue
+        try:
+            candidate.unlink()
+        except OSError:
+            trace_exception(exc)
+
+    # Drop directories that became empty, deepest first, but never the root.
+    for directory in sorted(
+        (p for p in root.rglob("*") if p.is_dir()),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    ):
+        try:
+            if directory != root and not any(directory.iterdir()):
+                directory.rmdir()
+        except OSError:
+            continue
+
+
+# --------------------------------------------------------------------------- #
+# Project discovery
+# --------------------------------------------------------------------------- #
+def _iter_metadata_by_id(dm) -> Dict[str, Dict[str, Any]]:
+    """Read raw discussion metadata in a single roundtrip (list_discussions omits it)."""
+    result: Dict[str, Dict[str, Any]] = {}
+    try:
+        with dm.get_session() as s_meta:
+            for d_id, raw_meta in s_meta.query(
+                dm.DiscussionModel.id,
+                dm.DiscussionModel.discussion_metadata,
+            ).all():
+                if isinstance(raw_meta, str):
+                    try:
+                        raw_meta = json.loads(raw_meta)
+                    except Exception:
+                        raw_meta = {}
+                result[d_id] = raw_meta if isinstance(raw_meta, dict) else {}
+    except Exception as exc:
+        trace_exception(exc)
+    return result
+
+
+def _list_user_projects(username: str) -> List[Dict[str, Any]]:
+    """Every app project owned by ``username`` (tagged discussions)."""
+    projects: List[Dict[str, Any]] = []
+    try:
+        dm = get_user_discussion_manager(username)
+        metadata_by_id = _iter_metadata_by_id(dm)
+        for row in dm.list_discussions() or []:
+            if not isinstance(row, dict):
+                continue
+            discussion_id = row.get("id")
+            meta = metadata_by_id.get(discussion_id)
+            if not isinstance(meta, dict) or meta.get(PROJECT_KIND_KEY) != "app":
+                continue
+            settings = _normalize_settings(meta.get(PROJECT_SETTINGS_KEY))
+            if not settings["title"]:
+                settings["title"] = meta.get("title") or f"App {str(discussion_id)[:8]}"
+            projects.append({
+                "id": discussion_id,
+                "settings": settings,
+                "created_at": str(row.get("created_at")) if row.get("created_at") else None,
+                "updated_at": str(row.get("updated_at")) if row.get("updated_at") else None,
+            })
+    except Exception as exc:
+        trace_exception(exc)
+    return projects
+
+
+def _find_project_id_by_slug(username: str, slug: str) -> Optional[str]:
+    for project in _list_user_projects(username):
+        if project["settings"]["slug"] == slug:
+            return project["id"]
+    return None
+
+
+def _load_project(username: str, project_id: str):
+    """Load an app-project discussion for ``username``, validating its kind."""
+    discussion = get_user_discussion(username, project_id, create_if_missing=False)
+    if not discussion:
+        raise HTTPException(status_code=404, detail="App project not found.")
+    if (discussion.metadata or {}).get(PROJECT_KIND_KEY) != "app":
+        raise HTTPException(status_code=400, detail="Not an app project.")
+    return discussion
+
+
+def _unique_slug(username: str, base: str, ignore_id: Optional[str] = None) -> str:
+    taken = {
+        p["settings"]["slug"]
+        for p in _list_user_projects(username)
+        if p["id"] != ignore_id
+    }
+    slug = _slugify(base)
+    candidate, counter = slug, 2
+    while candidate in taken:
+        candidate = f"{slug}-{counter}"
+        counter += 1
+    return candidate
+
+
+# --------------------------------------------------------------------------- #
+# Public view models
+# --------------------------------------------------------------------------- #
+def app_serve_url(owner: str, slug: str) -> str:
+    """Canonical sub-path URL of an app (relative to the platform origin)."""
+    return f"/api/apps-studio/serve/{owner}/{slug}/"
+
+
+def _backend_summary(discussion) -> Dict[str, Any]:
+    """Declared backend schema for the UI, or an empty shell when undeclared."""
+    from backend.routers.apps_studio_data import parse_backend_schema
+    from backend.routers.apps_studio_data import SchemaError
+
+    try:
+        artefact = discussion.get_artefact(title=BACKEND_SCHEMA_FILENAME)
+    except Exception:
+        artefact = None
+    raw = (artefact or {}).get("content") or ""
+    try:
+        schema = parse_backend_schema(raw)
+    except SchemaError as exc:
+        return {"declared": False, "scope": "user", "tables": [], "error": str(exc)}
+    return {
+        "declared": bool(schema["tables"]),
+        "scope": schema["scope"],
+        "error": None,
+        "tables": [
+            {"name": table["name"], "columns": table["columns"]}
+            for table in schema["tables"].values()
+        ],
+    }
+
+
+def _bundle(discussion, owner: str) -> Dict[str, Any]:
+    settings = _read_settings(discussion)
+    artefacts = _list_file_artefacts(discussion)
+    files = [
+        {
+            "path": path,
+            "version": art.get("version"),
+            "artefact_type": art.get("artefact_type", "document"),
+            "binary": False,
+        }
+        for path, art in sorted(artefacts.items())
+    ]
+    files.extend(
+        {"path": asset, "version": None, "artefact_type": "asset", "binary": True}
+        for asset in settings["assets"]
+    )
+    return {
+        "id": discussion.id,
+        "owner": owner,
+        "title": settings["title"],
+        "slug": settings["slug"],
+        "description": settings["description"],
+        "entry": settings["entry"],
+        "source": settings["source"],
+        "version": settings["version"],
+        "zoo_repository": settings["zoo_repository"],
+        "zoo_folder": settings["zoo_folder"],
+        "files": files,
+        "url": app_serve_url(owner, settings["slug"]),
+        "data_url": f"/api/apps-studio/data/{owner}/{settings['slug']}",
+        "backend": _backend_summary(discussion),
+        "layout_warnings": validate_app_layout([entry["path"] for entry in files]),
+        "created_at": discussion.created_at.isoformat() if discussion.created_at else None,
+        "updated_at": discussion.updated_at.isoformat() if discussion.updated_at else None,
+    }
+
+
+def _project_summary(discussion_id: str, settings: Dict[str, Any], owner: str,
+                     db_app: Optional[DBApp] = None) -> Dict[str, Any]:
+    return {
+        "id": discussion_id,
+        "owner": owner,
+        "title": settings["title"],
+        "slug": settings["slug"],
+        "description": settings["description"],
+        "entry": settings["entry"],
+        "source": settings["source"],
+        "version": settings["version"] or (db_app.version if db_app else None),
+        "zoo_repository": settings["zoo_repository"],
+        "zoo_folder": settings["zoo_folder"],
+        "url": app_serve_url(owner, settings["slug"]),
+        "icon": db_app.icon if db_app else None,
+        "db_app_id": db_app.id if db_app else None,
+    }
+
+
+def _can_edit(project_source: str, is_admin: bool, is_owner: bool) -> bool:
+    if project_source == "zoo":
+        return bool(is_admin)
+    return bool(is_owner)
+
+
+def _full_bundle(discussion, owner: str, current_user: UserAuthDetails) -> Dict[str, Any]:
+    """
+    Bundle plus the inlined text contents and the caller's edit rights.
+
+    Every endpoint that hands a project to the studio UI returns this shape, so
+    the editor never has to guess whether ``contents``/``can_edit`` are present.
+    """
+    bundle = _bundle(discussion, owner)
+    is_admin = bool(getattr(current_user, "is_admin", False))
+    bundle["can_edit"] = _can_edit(bundle["source"], is_admin, owner == current_user.username)
+
+    contents: Dict[str, str] = {}
+    for entry in bundle["files"]:
+        if entry["binary"]:
+            continue
+        try:
+            artefact = discussion.get_artefact(title=entry["path"])
+        except Exception:
+            artefact = None
+        if artefact and artefact.get("content") is not None:
+            contents[entry["path"]] = artefact["content"]
+    bundle["contents"] = contents
+    return bundle
+
+
+# --------------------------------------------------------------------------- #
+# Reusable creation / sync helpers (also used by the Apps Zoo installer)
+# --------------------------------------------------------------------------- #
+def create_app_project(
+    username: str,
+    title: str,
+    entry: str = DEFAULT_ENTRY,
+    description: str = "",
+    source: str = "user",
+    zoo_repository: Optional[str] = None,
+    zoo_folder: Optional[str] = None,
+    version: Optional[str] = None,
+    slug: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create a tagged discussion that acts as an app project."""
+    project_id = str(uuid.uuid4())
+    discussion = get_user_discussion(username, project_id, create_if_missing=True)
+    if not discussion:
+        raise HTTPException(status_code=500, detail="Failed to create the app project.")
+
+    clean_title = (title or "New App").strip() or "New App"
+    settings = _bump_files_rev({
+        "title": clean_title,
+        "slug": _unique_slug(username, slug or clean_title),
+        "description": description or "",
+        "entry": entry or DEFAULT_ENTRY,
+        "source": "zoo" if source == "zoo" else "user",
+        "zoo_repository": zoo_repository,
+        "zoo_folder": zoo_folder,
+        "version": version,
+        "files_rev": "",
+        "assets": [],
+    })
+
+    try:
+        _ensure_project_workspace(username, discussion, project_id)
+    except Exception as exc:
+        trace_exception(exc)
+
+    discussion.set_metadata_item("title", clean_title)
+    discussion.set_metadata_item(PROJECT_KIND_KEY, "app")
+    discussion.set_metadata_item("app_project_owner", username)
+    _write_settings(discussion, settings)
+    discussion.commit()
+
+    return {"id": project_id, "owner": username, **settings}
+
+
+def sync_project_from_directory(
+    username: str,
+    project_id: str,
+    source_dir: Path,
+    author: Optional[str] = None,
+    settings_overrides: Optional[Dict[str, Any]] = None,
+) -> int:
+    """
+    Import every text file of ``source_dir`` into the project's artefacts and
+    copy binary assets into the project workspace.
+
+    Returns the number of files imported. Unreadable files are skipped (an app
+    folder may legitimately contain compiled caches, venvs, or logs).
+    """
+    discussion = _load_project(username, project_id)
+    settings = _read_settings(discussion)
+    root = _ensure_project_workspace(username, discussion, project_id)
+    imported = 0
+    assets: List[str] = list(settings["assets"])
+    source_text_files: Set[str] = set()
+    source_binary_files: Set[str] = set()
+
+    for path in sorted(Path(source_dir).rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            relative = path.relative_to(source_dir).as_posix()
+        except ValueError:
+            continue
+        if any(part in _SYNC_SKIP_DIRS for part in Path(relative).parts):
+            continue
+        if path.name in _SYNC_SKIP_FILES:
+            continue
+        if relative.startswith(TRASH_PREFIX):
+            continue
+
+        if _is_text_path(relative):
+            try:
+                content = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            _write_text_file(discussion, relative, content, author or username)
+            source_text_files.add(relative)
+            imported += 1
+        else:
+            target = (root / relative).resolve()
+            if not target.is_relative_to(root.resolve()):
+                continue
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+                source_binary_files.add(relative)
+                if relative not in assets:
+                    assets.append(relative)
+            except OSError:
+                continue
+
+    if settings.get("source") == "zoo":
+        # A zoo project mirrors its source: files deleted upstream must vanish
+        # here too, otherwise the studio would serve code that no longer exists.
+        _retire_missing_artefacts(discussion, source_text_files)
+        assets = [asset for asset in assets if asset in source_binary_files]
+
+    settings["assets"] = list(dict.fromkeys(assets))
+    if settings_overrides:
+        settings.update({k: v for k, v in settings_overrides.items() if v is not None})
+    _bump_files_rev(settings)
+    _write_settings(discussion, settings)
+    discussion.commit()
+    _materialize_files(username, discussion, project_id, force=True)
+    return imported
+
+
+_SYNC_SKIP_DIRS = {"venv", "__pycache__", ".git", "node_modules", ".pytest_cache"}
+_SYNC_SKIP_FILES = {"app.log", "log.log", "config.yaml", ".env", "config.toml"}
+
+
+def _retire_missing_artefacts(discussion, keep: Set[str]) -> None:
+    """Delete live file artefacts that no longer exist in the zoo source."""
+    for path in list(_list_file_artefacts(discussion)):
+        if path in keep:
+            continue
+        try:
+            discussion.artefacts.remove(path)
+        except Exception as exc:
+            trace_exception(exc)
+
+
+# --------------------------------------------------------------------------- #
+# Pydantic payloads
+# --------------------------------------------------------------------------- #
+class ProjectSettingsPayload(BaseModel):
+    title: Optional[str] = None
+    slug: Optional[str] = None
+    description: Optional[str] = None
+    entry: Optional[str] = None
+
+
+class FilePayload(BaseModel):
+    path: str
+    content: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# Project CRUD
+# --------------------------------------------------------------------------- #
+@apps_studio_router.get("/apps", response_model=List[Dict[str, Any]])
+async def list_apps(
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """List my app projects plus every admin-installed (zoo) app."""
+    summaries: List[Dict[str, Any]] = []
+    seen_ids = set()
+
+    for project in _list_user_projects(current_user.username):
+        settings = project["settings"]
+        summaries.append(_project_summary(project["id"], settings, current_user.username))
+        seen_ids.add(project["id"])
+
+    zoo_apps = (
+        db.query(DBApp)
+        .filter(DBApp.is_installed.is_(True))
+        .order_by(DBApp.updated_at.desc())
+        .all()
+    )
+    for app in zoo_apps:
+        metadata = app.app_metadata or {}
+        project_id = metadata.get("studio_discussion_id")
+        owner = metadata.get("studio_owner")
+        slug = metadata.get("studio_slug")
+        if not project_id or not owner or not slug:
+            continue
+        if project_id in seen_ids:
+            continue
+        summaries.append({
+            "id": project_id,
+            "owner": owner,
+            "title": app.name,
+            "slug": slug,
+            "description": app.description or "",
+            "entry": metadata.get("studio_entry") or DEFAULT_ENTRY,
+            "source": "zoo",
+            "version": app.version,
+            "zoo_repository": metadata.get("repository"),
+            "zoo_folder": metadata.get("folder_name"),
+            "url": app_serve_url(owner, slug),
+            "icon": app.icon,
+            "db_app_id": app.id,
+        })
+        seen_ids.add(project_id)
+
+    summaries.sort(key=lambda item: (item["source"] != "zoo", (item["title"] or "").lower()))
+    return summaries
+
+
+@apps_studio_router.post("/apps", response_model=Dict[str, Any], status_code=201)
+async def create_app(
+    title: str = Form(default="New App"),
+    description: str = Form(default=""),
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    created = create_app_project(
+        username=current_user.username,
+        title=title,
+        description=description,
+    )
+    discussion = _load_project(current_user.username, created["id"])
+    _write_text_file(
+        discussion,
+        DEFAULT_ENTRY,
+        _starter_html(created["title"]),
+        current_user.username,
+    )
+    settings = _bump_files_rev(_read_settings(discussion))
+    _write_settings(discussion, settings)
+    discussion.commit()
+    bootstrap_project_files(current_user.username, created["id"], current_user.username)
+    discussion = _load_project(current_user.username, created["id"])
+    return _full_bundle(discussion, current_user.username, current_user)
+
+
+@apps_studio_router.get("/apps/{project_id}", response_model=Dict[str, Any])
+async def get_app(
+    project_id: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Return settings + file list + contents (only app files are inlined)."""
+    discussion = _load_project_for_any_user(project_id, current_user)
+    owner = _owner_of(discussion)
+    bundle = _full_bundle(discussion, owner, current_user)
+    return bundle
+
+
+@apps_studio_router.put("/apps/{project_id}/settings", response_model=Dict[str, Any])
+async def update_app_settings(
+    project_id: str,
+    payload: ProjectSettingsPayload,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    discussion = _load_project_editable(project_id, current_user)
+    settings = _read_settings(discussion)
+
+    if payload.title is not None:
+        clean_title = payload.title.strip()
+        if clean_title:
+            settings["title"] = clean_title
+            discussion.set_metadata_item("title", clean_title)
+    if payload.slug is not None:
+        candidate = _unique_slug(
+            _owner_of(discussion), payload.slug, ignore_id=discussion.id
+        )
+        if candidate != settings["slug"]:
+            settings["slug"] = candidate
+    if payload.description is not None:
+        settings["description"] = payload.description
+    if payload.entry is not None and payload.entry.strip():
+        settings["entry"] = _safe_rel_path(payload.entry.strip())
+
+    _write_settings(discussion, settings)
+    discussion.commit()
+    return _full_bundle(discussion, _owner_of(discussion), current_user)
+
+
+class DuplicateAppPayload(BaseModel):
+    title: Optional[str] = None
+
+
+@apps_studio_router.post("/apps/{project_id}/duplicate", response_model=Dict[str, Any], status_code=201)
+async def duplicate_app(
+    project_id: str,
+    payload: Optional[DuplicateAppPayload] = None,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """
+    Copy an app (every editable file plus its binary assets) into a new project.
+
+    Duplication is a USE-then-CREATE operation: reading the source needs only
+    view access (so a friend's shared app, or a zoo app, can be forked into
+    something you own), while the copy itself is always owned by the caller and
+    therefore fully editable — which is exactly how a user turns a read-only app
+    into their own starting point.
+    """
+    source = _load_project_for_any_user(project_id, current_user)
+    settings = _read_settings(source)
+    source_owner = _owner_of(source)
+
+    requested_title = (payload.title or "").strip() if payload else ""
+    new_title = requested_title or f"{settings['title']} (copy)"
+
+    created = create_app_project(
+        username=current_user.username,
+        title=new_title,
+        description=settings["description"],
+        entry=settings["entry"],
+        # A duplicate is a plain user app: it keeps no zoo link, so the copy
+        # stays editable by its owner instead of inheriting admin-only rights.
+        source="user",
+        version=settings["version"],
+    )
+    target = _load_project(current_user.username, created["id"])
+
+    copied = _copy_project_files(source, target, current_user.username)
+
+    fields = _read_settings(target)
+    fields["files_rev"] = _bump_files_rev(fields)["files_rev"]
+    _write_settings(target, fields)
+    target.commit()
+
+    discussion = _load_project(current_user.username, created["id"])
+    bundle = _full_bundle(discussion, current_user.username, current_user)
+    bundle["copied_files"] = copied
+    return bundle
+
+
+def _copy_project_files(source, target, author: str) -> List[str]:
+    """
+    Copy every text artefact and registered binary asset from one project to another.
+
+    Text files go through `_write_text_file` so the copy starts with a real
+    artefact (and therefore its own version history) rather than a bare file.
+    """
+    copied: List[str] = []
+    for path in _list_file_artefacts(source):
+        try:
+            payload = source.get_artefact(title=path)
+        except Exception as exc:
+            trace_exception(exc)
+            continue
+        content = (payload or {}).get("content")
+        if content is None:
+            continue
+        try:
+            _write_text_file(target, path, content, author)
+            copied.append(path)
+        except Exception as exc:
+            trace_exception(exc)
+
+    copied.extend(_copy_binary_assets(source, target, author))
+    return copied
+
+
+def _copy_binary_assets(source, target, author: str) -> List[str]:
+    """Copy uploaded (non-artefact) files, which live on disk and are tracked in settings."""
+    source_settings = _read_settings(source)
+    target_settings = _read_settings(target)
+    source_root = _materialize_files(_owner_of(source), source, source.id)
+    target_root = _ensure_project_workspace(author, target, target.id)
+
+    copied: List[str] = []
+    assets = list(target_settings["assets"])
+    for relative in source_settings["assets"]:
+        origin = (source_root / relative).resolve()
+        if not origin.is_relative_to(source_root.resolve()) or not origin.is_file():
+            continue
+        destination = (target_root / relative).resolve()
+        if not destination.is_relative_to(target_root.resolve()):
+            continue
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(origin, destination)
+            copied.append(relative)
+            if relative not in assets:
+                assets.append(relative)
+        except OSError as exc:
+            trace_exception(exc)
+
+    if assets != target_settings["assets"]:
+        target_settings["assets"] = assets
+        _write_settings(target, target_settings)
+        target.commit()
+    return copied
+
+
+@apps_studio_router.delete("/apps/{project_id}", status_code=200)
+async def delete_app(
+    project_id: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    discussion = _load_project_editable(project_id, current_user)
+    owner = _owner_of(discussion)
+    purge_project_data(owner, project_id)
+    return {"message": f"App project '{project_id}' deleted."}
+
+
+def purge_project_data(owner: str, project_id: str) -> None:
+    """
+    Delete an app project's discussion store and every workspace directory it
+    owns.
+
+    The discussion manager keeps its own ``<project_id>_artefacts`` folder next
+    to the materialised ``<project_id>/app_files`` tree, so both must go â€”
+    deleting only one leaves an orphaned workspace that slowly fills the disk.
+    """
+    try:
+        get_user_discussion_manager(owner).delete_discussion(project_id)
+    except Exception as exc:
+        trace_exception(exc)
+        raise HTTPException(status_code=500, detail=f"Failed to delete the app project: {exc}")
+
+    assets_root = get_user_discussion_assets_path(owner)
+    for candidate in (assets_root / project_id, assets_root / f"{project_id}_artefacts"):
+        if candidate.exists():
+            shutil.rmtree(candidate, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #
+# File management (artefact-backed)
+# --------------------------------------------------------------------------- #
+@apps_studio_router.put("/apps/{project_id}/files", response_model=Dict[str, Any])
+async def write_app_file(
+    project_id: str,
+    payload: FilePayload,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Create or update one text file of the app."""
+    discussion = _load_project_editable(project_id, current_user)
+    path = _safe_rel_path(payload.path)
+    if not _is_text_path(path):
+        raise HTTPException(
+            status_code=400,
+            detail="Binary files must be uploaded through the assets endpoint.",
+        )
+
+    _write_text_file(
+        discussion,
+        path,
+        payload.content,
+        current_user.username,
+        active=_is_context_file(path),
+    )
+    settings = _bump_files_rev(_read_settings(discussion))
+    _write_settings(discussion, settings)
+    discussion.commit()
+    return _full_bundle(discussion, _owner_of(discussion), current_user)
+
+
+@apps_studio_router.delete("/apps/{project_id}/files/{file_path:path}", response_model=Dict[str, Any])
+async def delete_app_file(
+    project_id: str,
+    file_path: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    discussion = _load_project_editable(project_id, current_user)
+    path = _safe_rel_path(file_path)
+    owner = _owner_of(discussion)
+    settings = _read_settings(discussion)
+
+    if _soft_delete_file(discussion, path):
+        _bump_files_rev(settings)
+        _write_settings(discussion, settings)
+        discussion.commit()
+        _materialize_files(owner, discussion, project_id, force=True)
+        try:
+            ( _files_root(owner, project_id) / path ).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return _full_bundle(discussion, owner, current_user)
+
+    # Not a text artefact: maybe a binary asset.
+    if path in settings["assets"]:
+        settings["assets"] = [a for a in settings["assets"] if a != path]
+        _bump_files_rev(settings)
+        _write_settings(discussion, settings)
+        discussion.commit()
+        _materialize_files(owner, discussion, project_id, force=True)
+        return _full_bundle(discussion, owner, current_user)
+
+    raise HTTPException(status_code=404, detail=f"File '{path}' not found.")
+
+
+# ─── File versions ────────────────────────────────────────────────────────────
+# App files are discussion artefacts, so every save already stored a new
+# version. These endpoints expose that history to the companion overlay:
+# read = USE (owner, share recipient, zoo viewer), revert = EDIT.
+
+
+class FileVersionPayload(BaseModel):
+    version: int
+
+
+def _require_file_artefact(discussion, path: str) -> Dict[str, Any]:
+    """Return the live artefact for ``path`` or raise a clean 404."""
+    try:
+        artefact = discussion.get_artefact(title=path)
+    except Exception as exc:
+        trace_exception(exc)
+        artefact = None
+    if not artefact:
+        raise HTTPException(status_code=404, detail=f"File '{path}' not found.")
+    return artefact
+
+
+def _normalize_version_history(raw_history) -> list:
+    """Coerce the artefact manager's history into a newest-first JSON list."""
+    entries: list = []
+    for item in raw_history or []:
+        is_mapping = isinstance(item, dict)
+        version = item.get("version") if is_mapping else getattr(item, "version", None)
+        if version is None:
+            continue
+        created = item.get("created_at") if is_mapping else getattr(item, "created_at", None)
+        size = item.get("content_size") if is_mapping else getattr(item, "content_size", None)
+        entries.append(
+            {
+                "version": int(version),
+                "created_at": created.isoformat() if hasattr(created, "isoformat") else created,
+                "content_size": size,
+            }
+        )
+    entries.sort(key=lambda entry: entry["version"], reverse=True)
+    return entries
+
+
+@apps_studio_router.get(
+    "/apps/{project_id}/files/{file_path:path}/history",
+    response_model=Dict[str, Any],
+)
+async def get_app_file_history(
+    project_id: str,
+    file_path: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Version history of one app file."""
+    discussion = _load_project_for_any_user(project_id, current_user)
+    path = _safe_rel_path(file_path)
+    artefact = _require_file_artefact(discussion, path)
+    try:
+        raw_history = discussion.artefacts.get_version_history(path)
+    except Exception as exc:
+        trace_exception(exc)
+        raw_history = []
+    current_version = artefact.get("version")
+    return {
+        "path": path,
+        "current_version": int(current_version) if current_version is not None else None,
+        "versions": _normalize_version_history(raw_history),
+    }
+
+
+@apps_studio_router.get(
+    "/apps/{project_id}/files/{file_path:path}/content",
+    response_model=Dict[str, Any],
+)
+async def get_app_file_version_content(
+    project_id: str,
+    file_path: str,
+    version: Optional[int] = None,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Content of one file version (the live version when ``version`` is omitted)."""
+    discussion = _load_project_for_any_user(project_id, current_user)
+    path = _safe_rel_path(file_path)
+    if version is None:
+        artefact = _require_file_artefact(discussion, path)
+    else:
+        try:
+            artefact = discussion.get_artefact(title=path, version=version)
+        except Exception as exc:
+            trace_exception(exc)
+            artefact = None
+        if not artefact:
+            raise HTTPException(
+                status_code=404, detail=f"Version {version} of '{path}' not found."
+            )
+    return {
+        "path": path,
+        "version": artefact.get("version"),
+        "content": artefact.get("content") or "",
+    }
+
+
+@apps_studio_router.post(
+    "/apps/{project_id}/files/{file_path:path}/revert",
+    response_model=Dict[str, Any],
+)
+async def revert_app_file(
+    project_id: str,
+    file_path: str,
+    payload: FileVersionPayload,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Restore a previous version of one app file (recorded as a new version)."""
+    discussion = _load_project_editable(project_id, current_user)
+    path = _safe_rel_path(file_path)
+    _require_file_artefact(discussion, path)
+    owner = _owner_of(discussion)
+    try:
+        discussion.artefacts.revert(path, target_version=payload.version)
+    except Exception as exc:
+        trace_exception(exc)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not restore version {payload.version}: {exc}",
+        )
+    settings = _bump_files_rev(_read_settings(discussion))
+    _write_settings(discussion, settings)
+    discussion.commit()
+    _materialize_files(owner, discussion, project_id, force=True)
+    return _full_bundle(discussion, owner, current_user)
+
+
+@apps_studio_router.post("/apps/{project_id}/assets", response_model=Dict[str, Any])
+async def upload_app_asset(
+    project_id: str,
+    file: UploadFile = File(...),
+    path: str = Form(default=""),
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Upload a binary asset (image/audio/font/data blob) into the app folder."""
+    discussion = _load_project_editable(project_id, current_user)
+    owner = _owner_of(discussion)
+    relative = _safe_rel_path(path or (file.filename or "asset.bin"))
+    root = _ensure_project_workspace(owner, discussion, project_id)
+    target = (root / relative).resolve()
+    if not target.is_relative_to(root.resolve()):
+        raise HTTPException(status_code=403, detail="Path traversal detected.")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    settings = _read_settings(discussion)
+    if relative not in settings["assets"]:
+        settings["assets"].append(relative)
+    _bump_files_rev(settings)
+    _write_settings(discussion, settings)
+    discussion.commit()
+    # Re-materialise so the pruning pass learns about the new asset and does
+    # not remove it on the next serve.
+    _materialize_files(owner, discussion, project_id, force=True)
+    return _full_bundle(discussion, owner, current_user)
+
+
+@apps_studio_router.post("/apps/{project_id}/sync-from-zoo", response_model=Dict[str, Any])
+async def sync_from_zoo(
+    project_id: str,
+    current_user: UserAuthDetails = Depends(get_current_admin_user),
+):
+    """Re-import the project's files from its Apps Zoo source folder (admin only)."""
+    owner = _owner_of_any(project_id, current_user)
+    discussion = _load_project(owner, project_id)
+    settings = _read_settings(discussion)
+    if settings["source"] != "zoo" or not settings["zoo_repository"] or not settings["zoo_folder"]:
+        raise HTTPException(status_code=400, detail="This app is not linked to an Apps Zoo source.")
+
+    source_dir = APPS_ZOO_ROOT_PATH / settings["zoo_repository"] / settings["zoo_folder"]
+    if not source_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"Zoo source folder not found: {source_dir}")
+
+    owner = _owner_of(discussion)
+    imported = sync_project_from_directory(owner, project_id, source_dir, current_user.username)
+    discussion = _load_project(owner, project_id)
+    bundle = _bundle(discussion, owner)
+    bundle["imported_files"] = imported
+    return bundle
+
+
+# --------------------------------------------------------------------------- #
+# Ownership helpers
+# --------------------------------------------------------------------------- #
+def _owner_of(discussion) -> str:
+    """Authoritative owner username of a project discussion (stored in metadata)."""
+    metadata = discussion.metadata or {}
+    owner = metadata.get("app_project_owner")
+    if owner:
+        return str(owner)
+    raise HTTPException(status_code=500, detail="App project is missing its owner record.")
+
+
+def _owner_of_any(project_id: str, current_user: UserAuthDetails) -> str:
+    """Resolve the owner of a project the caller may not own (zoo apps)."""
+    metadata_owner = _lookup_owner_in_db(project_id)
+    if metadata_owner:
+        return metadata_owner
+    return current_user.username
+
+
+def _lookup_owner_in_db(project_id: str) -> Optional[str]:
+    """Owner of a zoo-backed project, resolved from the installed app's metadata."""
+    from backend.db.session import SessionLocal
+
+    db = SessionLocal()
+    try:
+        rows = db.query(DBApp).filter(DBApp.is_installed.is_(True)).all()
+        for row in rows:
+            metadata = row.app_metadata or {}
+            if metadata.get("studio_discussion_id") == project_id:
+                return metadata.get("studio_owner")
+    except Exception as exc:
+        trace_exception(exc)
+    finally:
+        db.close()
+    return None
+
+
+def _lookup_shared_owner_in_db(project_id: str, viewer: str) -> Optional[str]:
+    """
+    Owner of a project that is explicitly shared with ``viewer``.
+
+    The grant list is checked here, against the requesting user, so an app that
+    is merely shared with *somebody* never becomes readable by everybody.
+    """
+    from backend.db.models.user import User as DBUser
+    from backend.db.session import SessionLocal
+    from backend.routers.apps_studio_sharing import read_shares
+
+    db = SessionLocal()
+    try:
+        usernames = [row[0] for row in db.query(DBUser.username).all()]
+    except Exception as exc:
+        trace_exception(exc)
+        return None
+    finally:
+        db.close()
+
+    for username in usernames:
+        try:
+            discussion = get_user_discussion(username, project_id, create_if_missing=False)
+        except Exception:
+            continue
+        if not discussion:
+            continue
+        if (discussion.metadata or {}).get(PROJECT_KIND_KEY) != "app":
+            continue
+        if viewer in read_shares(discussion):
+            return username
+    return None
+
+
+def _resolve_share_owner(project_id: str, viewer: str) -> Optional[str]:
+    """
+    Owner of a project the caller can *use* through a share grant or the zoo.
+
+    Resolution is metadata-only on purpose: we must not open someone else's
+    discussion to decide whether we are allowed to. A zoo linkage is checked
+    first because such apps are public by construction.
+    """
+    owner = _lookup_owner_in_db(project_id)
+    if owner:
+        return owner
+    return _lookup_shared_owner_in_db(project_id, viewer)
+
+
+def _load_project_for_any_user(project_id: str, current_user: UserAuthDetails):
+    """
+    Load a project the caller may **use**: their own, a zoo app, or one shared
+    with them by a friend. Never grants write access â€” that is ``_can_edit``.
+    """
+    owned = get_user_discussion(current_user.username, project_id, create_if_missing=False)
+    if owned and (owned.metadata or {}).get(PROJECT_KIND_KEY) == "app":
+        try:
+            if _owner_of(owned):
+                return owned
+        except HTTPException:
+            pass
+
+    owner = _resolve_share_owner(project_id, current_user.username)
+    if not owner:
+        raise HTTPException(status_code=404, detail="App project not found.")
+    discussion = get_user_discussion(owner, project_id, create_if_missing=False)
+    if not discussion or (discussion.metadata or {}).get(PROJECT_KIND_KEY) != "app":
+        raise HTTPException(status_code=404, detail="App project not found.")
+    return discussion
+
+
+def _load_project_editable(project_id: str, current_user: UserAuthDetails):
+    """Load a project and enforce the edit policy (owner, or admin for zoo apps)."""
+    discussion = _load_project_for_any_user(project_id, current_user)
+    owner = _owner_of(discussion)
+    settings = _read_settings(discussion)
+    is_admin = bool(getattr(current_user, "is_admin", False))
+    if not _can_edit(settings["source"], is_admin, owner == current_user.username):
+        raise HTTPException(
+            status_code=403,
+            detail="Only an administrator can modify an app installed from the Apps Zoo.",
+        )
+    return discussion
+
+
+# --------------------------------------------------------------------------- #
+# Static app serving â€” one sub-path per app, no dedicated server port
+# --------------------------------------------------------------------------- #
+def _inject_base(html: str, base_href: str) -> str:
+    """Inject/replace a ``<base href>`` so relative app assets resolve."""
+    base_tag = f'<base href="{base_href}">'
+    html = re.sub(r"<base\b[^>]*>", "", html, count=1, flags=re.IGNORECASE)
+    if re.search(r"<head[^>]*>", html, re.IGNORECASE):
+        return re.sub(r"(<head[^>]*>)", r"\1" + base_tag, html, count=1, flags=re.IGNORECASE)
+    if re.search(r"<html[^>]*>", html, re.IGNORECASE):
+        return re.sub(r"(<html[^>]*>)", r"\1<head>" + base_tag + "</head>", html, count=1, flags=re.IGNORECASE)
+    return base_tag + html
+
+
+def _inject_backend_sdk(html: str, owner: str, slug: str) -> str:
+    """
+    Add the data-service client to an app document.
+
+    Apps get their backend (``window.appDB``) for free: the platform injects the
+    SDK so an app never has to know its own mount path or credentials.
+    """
+    from backend.routers.apps_studio_data import sdk_script
+
+    tag = f"<script>{sdk_script(owner, slug)}</script>"
+    if re.search(r"</body>", html, re.IGNORECASE):
+        return re.sub(r"</body>", lambda _m: tag + "</body>", html, count=1, flags=re.IGNORECASE)
+    return html + tag
+
+
+def _resolve_served_app(owner: str, slug: str) -> str:
+    project_id = _find_project_id_by_slug(owner, slug)
+    if not project_id:
+        raise HTTPException(status_code=404, detail=f"App '{slug}' not found for user '{owner}'.")
+    return project_id
+
+
+def _resolve_within_root(root: Path, requested: str) -> Path:
+    """
+    Resolve ``requested`` inside ``root`` or refuse.
+
+    Every app request — markup, stylesheet, script, image, download — goes
+    through this single function, so containment is enforced in exactly one
+    place. It rejects:
+
+    * absolute paths and Windows drive letters,
+    * ``..`` segments (also after double percent-decoding, which is why
+      ``_safe_rel_path`` decodes twice),
+    * NUL bytes and empty paths,
+    * symlinks that escape the root (``resolve()`` + ``is_relative_to``).
+    """
+    relative = _safe_rel_path(requested)
+    candidate = (root / relative).resolve()
+    if not candidate.is_relative_to(root.resolve()):
+        raise HTTPException(status_code=403, detail="Path traversal detected.")
+    return candidate
+
+
+
+@apps_studio_router.get("/serve/{owner_username}/{slug}")
+@apps_studio_router.get("/serve/{owner_username}/{slug}/{file_path:path}")
+async def serve_app(
+    request: Request,
+    owner_username: str,
+    slug: str,
+    file_path: str = "",
+    current_user: UserAuthDetails = Depends(_resolve_asset_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Serve one app over a per-app sub-path.
+
+    Authenticates through the shared asset resolver (Bearer header, ``?token=``
+    or the ``access_token`` cookie) because iframe/browser sub-resource requests
+    cannot carry an Authorization header.
+    """
+    project_id = _resolve_served_app(owner_username, slug)
+    # Authorize before touching any file: serving is a USE operation, so the
+    # caller must own the app, hold a share grant, or be reaching a zoo app.
+    discussion = _load_project_for_any_user(project_id, current_user)
+    if _owner_of(discussion) != owner_username:
+        # The URL's owner must match the real one, otherwise `{owner}` in the
+        # path would be meaningless for a shared app.
+        raise HTTPException(status_code=404, detail="App project not found.")
+    settings = _read_settings(discussion)
+    root = _materialize_files(owner_username, discussion, project_id)
+
+    requested = file_path or settings["entry"]
+    candidate = _resolve_within_root(root, requested)
+
+    if not candidate.is_file():
+        # Single-page apps: fall back to the entry document for unknown routes.
+        entry_candidate = (root / settings["entry"]).resolve()
+        if entry_candidate.is_file() and not Path(requested).suffix:
+            candidate = entry_candidate
+        else:
+            raise HTTPException(status_code=404, detail=f"App file not found: '{requested}'")
+
+    base_href = f"/api/apps-studio/serve/{owner_username}/{slug}/"
+    headers = {"Cache-Control": "no-cache, must-revalidate"}
+
+    if candidate.suffix.lower() in (".html", ".htm"):
+        try:
+            raw = candidate.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not read the app entry document: {exc}")
+        document = _inject_backend_sdk(
+            _inject_base(raw, base_href), owner_username, slug
+        )
+        response = HTMLResponse(content=document, headers=headers)
+        _attach_app_cookie(response, request)
+        return response
+
+    # SVG is text and frequently inlined by apps; serve it as an image without
+    # passing it through the HTML base-injection path.
+
+    media_type = (
+        mimetypes.guess_type(candidate.name)[0]
+        or MIME_OVERRIDES.get(candidate.suffix.lower())
+        or "application/octet-stream"
+    )
+    response = FileResponse(str(candidate), media_type=media_type, headers=headers)
+    _attach_app_cookie(response, request)
+    return response
+
+
+def _attach_app_cookie(response, request: Optional[Request]) -> None:
+    """Scope the caller's JWT to the app-serving path so child assets authenticate."""
+    if request is None:
+        return
+    token = getattr(request.state, "asset_token", None)
+    if not token:
+        return
+    try:
+        response.set_cookie(
+            key="access_token",
+            value=token,
+            max_age=3600,
+            path="/api/apps-studio/",
+            httponly=True,
+            samesite="lax",
+        )
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Starter template
+# --------------------------------------------------------------------------- #
+# An app is ONE self-contained index.html. Everything â€” markup, styles and
+# script â€” lives in that file so the builder only has a single artefact to
+# author, and the app never depends on sibling files that a build step could
+# desynchronise.
+_STARTER_INDEX = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #0f172a; color: #e2e8f0;
+  }
+  main { width: min(34rem, 92vw); padding: 2rem; }
+  h1 { margin: 0 0 .35rem; font-size: 1.5rem; }
+  .hint { margin: 0 0 1.5rem; color: #94a3b8; font-size: .85rem; line-height: 1.5; }
+  .who { display: inline-flex; align-items: center; gap: .4rem; padding: .25rem .6rem;
+         border-radius: 999px; background: #1e293b; border: 1px solid #334155;
+         font-size: .75rem; color: #cbd5e1; margin-bottom: 1.5rem; }
+  .who b { color: #a5b4fc; }
+  form { display: flex; gap: .5rem; }
+  input { flex: 1; padding: .55rem .7rem; border-radius: .5rem;
+          border: 1px solid #334155; background: #0f172a; color: inherit; font: inherit; }
+  button { padding: .55rem .9rem; border-radius: .5rem; border: 0;
+           background: #6366f1; color: #fff; font: inherit; cursor: pointer; }
+  button:hover { background: #4f46e5; }
+  ul { list-style: none; margin: 1rem 0 0; padding: 0; display: grid; gap: .4rem; }
+  li { display: flex; justify-content: space-between; align-items: center; gap: .5rem;
+       padding: .5rem .7rem; border-radius: .5rem; background: #1e293b;
+       border: 1px solid #334155; font-size: .85rem; }
+  li button { background: #dc2626; padding: .2rem .5rem; font-size: .75rem; }
+  .empty { color: #64748b; font-size: .8rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>__TITLE__</h1>
+  <p class="hint">
+    This whole app is a single <code>index.html</code>. Ask the Apps Studio to
+    change it, or edit it directly.
+  </p>
+  <div class="who" id="who">identifyingâ€¦</div>
+
+  <form id="note-form">
+    <input id="note-title" placeholder="Note title" autocomplete="off" required>
+    <button type="submit">Add</button>
+  </form>
+  <ul id="note-list"></ul>
+</main>
+
+<script>
+// `window.appDB` is injected by the platform before this script runs. It talks
+// to this app's own SQLite backend (declared in app.backend.json) and resolves
+// the current viewer â€” the app never handles a JWT.
+const list = document.getElementById('note-list');
+const form = document.getElementById('note-form');
+const titleInput = document.getElementById('note-title');
+const who = document.getElementById('who');
+
+function showEmpty(message) {
+  list.innerHTML = '';
+  const item = document.createElement('li');
+  item.className = 'empty';
+  item.textContent = message;
+  list.appendChild(item);
+}
+
+function renderRow(row) {
+  const item = document.createElement('li');
+
+  const label = document.createElement('span');
+  label.textContent = row.title;   // textContent: never inject HTML
+
+  const remove = document.createElement('button');
+  remove.textContent = 'Delete';
+  remove.addEventListener('click', async () => {
+    await appDB.table('notes').remove(row.id);
+    refresh();
+  });
+
+  item.append(label, remove);
+  return item;
+}
+
+async function refresh() {
+  try {
+    const page = await appDB.table('notes').list({ limit: 100, order: 'id' });
+    if (!page.rows.length) {
+      showEmpty('No notes yet.');
+      return;
+    }
+    list.innerHTML = '';
+    page.rows.forEach((row) => list.appendChild(renderRow(row)));
+  } catch (error) {
+    showEmpty('Backend unavailable: ' + error.message);
+  }
+}
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const title = titleInput.value.trim();
+  if (!title) return;
+  await appDB.table('notes').create({ title });
+  titleInput.value = '';
+  refresh();
+});
+
+(async () => {
+  try {
+    const me = await appDB.me();
+    who.innerHTML = '';
+    const dot = document.createElement('span');
+    dot.textContent = 'â—';
+    const name = document.createElement('b');
+    name.textContent = me.username;
+    who.append(dot, document.createTextNode(' signed in as '), name);
+  } catch (error) {
+    who.textContent = 'not signed in';
+  }
+  refresh();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def _starter_html(title: str) -> str:
+    """The initial, working single-file app."""
+    return _STARTER_INDEX.replace("__TITLE__", title)
+
+
+
+
+_STARTER_SCHEMA = """{
+  "scope": "user",
+  "tables": {
+    "notes": {
+      "columns": {
+        "title": { "type": "text", "notNull": true },
+        "body": { "type": "text" },
+        "done": { "type": "bool", "default": false }
+      }
+    }
+  }
+}
+"""
+
+_STARTER_BACKEND_DOC = """# Backend
+
+This app has a real SQLite database provided by the platform. Declare its shape
+in `app.backend.json`; the platform creates the tables for you.
+
+## app.backend.json
+
+```json
+{
+  "scope": "user",
+  "tables": {
+    "notes": {
+      "columns": {
+        "title": { "type": "text", "notNull": true },
+        "done": { "type": "bool", "default": false }
+      }
+    }
+  }
+}
+```
+
+* `scope` â€” `user` (default: one database **per viewer**, private) or `shared`
+  (one database per app, visible to everyone, with `created_by` recorded).
+* Column types â€” `text`, `int`, `float`, `bool`, `datetime`, `json`.
+* Every table also gets `id`, `created_at`, `updated_at`
+  (and `created_by` for shared tables). Never declare those yourself.
+
+## Client API (`window.appDB`, injected automatically)
+
+```js
+await appDB.table('notes').list({ limit: 50, offset: 0, order: 'id', desc: true });
+await appDB.table('notes').create({ title: 'Hello' });
+await appDB.table('notes').get(1);
+await appDB.table('notes').update(1, { done: true });
+await appDB.table('notes').remove(1);
+await appDB.schema();
+await appDB.query('SELECT done, COUNT(*) AS n FROM notes GROUP BY done');
+```
+
+`list()` also accepts `filter`: a JSON object of equality matches, e.g.
+`{ filter: { done: false } }`.
+
+## Notes
+
+* Tables and columns may be added at any time; existing rows are preserved.
+  Removing a declaration never deletes stored data.
+* `/query` is **read-only**: `SELECT` / `WITH ... SELECT` only.
+* Identifiers must be lowercase `snake_case`.
+
+## Identity
+
+```js
+const me = await appDB.me();   // { username, is_admin, viewer, data_scope }
+```
+
+The platform resolves the caller from its own session and hands the identity
+back, so the app never stores or forwards a JWT. `me()` is cached; pass `true`
+to refresh it.
+
+## Rules of thumb
+
+* One `index.html`, no build step.
+* Never trust content you render: use `textContent`, not `innerHTML`, for user
+  data.
+* Declare a table before using it.
+"""
+
+
+
+
+
+_STARTER_README = """# __TITLE__
+
+A **single-file** LoLLMs app: everything lives in `index.html`.
+
+## Contract
+
+| File | Required | Purpose |
+| --- | --- | --- |
+| `index.html` | yes | The whole app: markup, styles and script. |
+| `icon.png` | no | Icon shown in the Apps Studio and the sidebar. |
+| `README.md` | no | This file â€” what the app does. |
+| `LICENSE.md` | no | License for the app. |
+| `app.backend.json` | no | Database declaration (see `BACKEND.md`). |
+
+The platform serves `index.html` from the app's own sub-path and injects
+`window.appDB` before your script runs. No build step, no bundler, no port.
+
+## Platform endpoints available to the app
+
+These are already authenticated for the current user â€” the app never handles a
+token itself.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET  /api/apps-studio/data/{owner}/{slug}/me` | Who is using the app (`username`, `is_admin`). |
+| `GET  /api/apps-studio/data/{owner}/{slug}/schema` | The tables this app declared. |
+| `CRUD /api/apps-studio/data/{owner}/{slug}/tables/{table}` | Rows of a declared table. |
+| `POST /api/apps-studio/data/{owner}/{slug}/query` | Read-only `SELECT`. |
+
+`window.appDB` wraps all of them:
+
+```js
+const me = await appDB.me();          // { username, is_admin, ... }
+await appDB.table('notes').list();     // { rows, total }
+await appDB.table('notes').create({ title: 'Hi' });
+```
+
+Identity is resolved from the platform session, so an app can safely render
+"hello &lt;username&gt;" or gate features on `is_admin` without ever seeing a JWT.
+"""
+
+_STARTER_LICENSE = """MIT License
+
+Copyright (c) __YEAR__ __OWNER__
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+
+
+def bootstrap_project_files(username: str, project_id: str, author: str) -> None:
+    """
+    Seed a brand-new project with the single-file starter app and its docs.
+
+    ``index.html`` is written by ``create_app`` (it carries the project title),
+    so only the optional sidecar files are seeded here. ``app.backend.json`` is
+    included so the app starts with a working database and a `notes` table.
+    """
+    discussion = _load_project(username, project_id)
+    title = _read_settings(discussion)["title"]
+    year = str(__import__("datetime").date.today().year)
+
+    for path, content in (
+        ("README.md", _STARTER_README.replace("__TITLE__", title)),
+        ("LICENSE.md", _STARTER_LICENSE.replace("__YEAR__", year).replace("__OWNER__", author)),
+        (BACKEND_SCHEMA_FILENAME, _STARTER_SCHEMA),
+        ("BACKEND.md", _STARTER_BACKEND_DOC),
+    ):
+        # Contract files are loaded into the chat context: the builder must see
+        # the backend declaration it has to respect.
+        _write_text_file(discussion, path, content, author, active=_is_context_file(path))
+
+    settings = _bump_files_rev(_read_settings(discussion))
+    _write_settings(discussion, settings)
+    discussion.commit()
+
+
+
+
+
+
+

@@ -78,28 +78,44 @@ def get_local_ip_addresses():
         except Exception:
             return ["127.0.0.1"]
 
-def get_public_ip():
-    """Tries to determine the primary public IP address of the machine."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.settimeout(2)
-            s.connect(("8.8.8.8", 80))
-            ip_address = s.getsockname()[0]
-            return ip_address
-    except Exception:
-        return None
+def get_primary_local_ip() -> Optional[str]:
+    """
+    Address of the interface used for outbound traffic, typically a private
+    RFC-1918 LAN address (10/8, 172.16/12, 192.168/16).
+
+    This is NOT the internet-facing address: the UDP probe opens no connection
+    and sends no payload, it only asks the OS which source address it would use.
+    """
+    for probe in ("10.255.255.255", "8.8.8.8"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(2)
+                s.connect((probe, 80))
+                return s.getsockname()[0]
+        except OSError:
+            continue
+    return None
+
+
+def get_public_ip() -> Optional[str]:
+    """Deprecated alias of get_primary_local_ip(); the old name wrongly implied internet reachability."""
+    return get_primary_local_ip()
+
 
 def get_accessible_host() -> str:
-    """Determines the accessible host for services based on server config."""
+    """
+    Host advertised for reachability, in priority order: an explicit bind host, a
+    configured public domain, the primary local (LAN) IP, then localhost.
+    """
     main_server_host = settings.get("host", "0.0.0.0")
     if main_server_host not in ["0.0.0.0", "::"]:
         return main_server_host
     public_domain = settings.get("public_domain_name")
     if public_domain and public_domain.strip():
         return public_domain.strip()
-    public_ip = get_public_ip()
-    if public_ip:
-        return public_ip
+    local_ip = get_primary_local_ip()
+    if local_ip:
+        return local_ip
     return "localhost"
 
 def find_next_available_port(start_port: int, host: str = "127.0.0.1") -> int:

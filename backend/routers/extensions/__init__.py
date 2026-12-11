@@ -251,37 +251,16 @@ def delete_mcp(
 # --- APPS LOGIC (Consolidated) ---
 
 def _format_app_public(app: DBApp) -> AppPublic:
-    accessible_host = get_accessible_host()
-    url_to_return = app.url
-    item_type = (app.app_metadata or {}).get('item_type', 'app')
+    """Format an app row for the personal-extensions API.
 
-    if app.is_installed and app.status == 'running' and app.port:
-        url_to_return = f"http://{accessible_host}:{app.port}"
-        if item_type == 'mcp':
-            url_to_return += '/mcp'
+    Delegates URL/port resolution to ``serialize_app_to_public`` in
+    ``app_utils`` — the single place that knows apps have no port and are
+    served from their Apps Studio sub-path while MCPs keep a port URL.
+    """
+    from backend.routers.extensions.app_utils import serialize_app_to_public
 
-    return AppPublic(
-        id=app.id,
-        name=app.name,
-        client_id=app.client_id,
-        url=url_to_return,
-        icon=app.icon,
-        active=app.active,
-        type=app.type,
-        authentication_type=app.authentication_type,
-        authentication_key="********" if app.authentication_key else "",
-        owner_username=app.owner.username if app.owner else "System",
-        created_at=app.created_at,
-        updated_at=app.updated_at,
-        sso_redirect_uri=app.sso_redirect_uri,
-        sso_user_infos_to_share=app.sso_user_infos_to_share or [],
-        is_installed=app.is_installed,
-        port=app.port,
-        status=app.status,
-        autostart=app.autostart,
-        allow_openai_api_access=app.allow_openai_api_access,
-        item_type=item_type
-    )
+    payload = serialize_app_to_public(app, None)
+    return AppPublic(**payload)
 
 @apps_router.get("", response_model=List[AppPublic])
 def list_apps(db: Session = Depends(get_db), current_user: UserAuthDetails = Depends(get_current_active_user)):
@@ -330,11 +309,16 @@ def update_app(app_id: str, app_update: AppUpdate, db: Session = Depends(get_db)
         raise HTTPException(status_code=403, detail="Not authorized to edit this app.")
 
     update_data = app_update.model_dump(exclude_unset=True)
-    
+    item_type = (app_db.app_metadata or {}).get('item_type', 'app')
+
+    # Apps are served by the platform (no process, no port); only MCPs own a port.
+    if item_type == 'app':
+        update_data.pop('port', None)
+
     if app_db.is_installed:
         if 'active' in update_data:
             raise HTTPException(status_code=400, detail="Cannot change 'active' status of an installed app directly. Use the start/stop controls in Apps Management.")
-        if app_update.port and app_update.port != app_db.port:
+        if item_type == 'mcp' and app_update.port and app_update.port != app_db.port:
             if db.query(DBApp).filter(DBApp.port == app_update.port, DBApp.id != app_id).first():
                 raise HTTPException(status_code=409, detail=f"Port {app_update.port} is already in use by another app.")
 

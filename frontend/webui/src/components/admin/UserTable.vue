@@ -146,7 +146,10 @@ function openEmailModal() {
     uiStore.openModal('emailAllUsers', { users: selectedUsers });
 }
 
-// Opens the bulk-config modal seeded from the first selected user's live config.
+// Opens the surgical "force settings" modal. It stages NOTHING by default: the
+// admin picks individual parameters to pin, and every unstaged field keeps each
+// selected user's own value (an optional clone mode reproduces the old
+// full-config copy).
 function openBulkConfigModal() {
     const selectedUsers = allUsers.value.filter(u => selectedUserIds.value.includes(u.id));
     if (selectedUsers.length === 0) {
@@ -486,7 +489,10 @@ onMounted(() => {
                 <button @click="bulkDisconnect" :disabled="isBulkBusy" class="btn btn-secondary btn-sm">Disconnect</button>
                 <button @click="bulkGrantAdmin" :disabled="isBulkBusy" class="btn btn-secondary btn-sm">Grant admin</button>
                 <button @click="bulkRevokeAdmin" :disabled="isBulkBusy" class="btn btn-secondary btn-sm">Revoke admin</button>
-                <button @click="openBulkConfigModal" class="btn btn-primary btn-sm">Apply config…</button>
+                <button @click="openBulkConfigModal" class="btn btn-primary btn-sm"
+                        title="Force only the parameters you pick — every other setting on each selected user stays untouched">
+                    Force settings…
+                </button>
                 <div class="grow"></div>
                 <button @click="selectedUserIds = []" class="text-[10px] font-bold uppercase" :style="{ color: 'var(--text-dim)' }">Clear</button>
             </div>

@@ -29,9 +29,10 @@ from backend.task_manager import task_manager, Task
 from backend.zoo_cache import get_all_items, get_all_categories, force_build_full_cache
 from backend.settings import settings
 from backend.routers.extensions.app_utils import (
-    to_task_info, pull_repo_task, install_item_task, get_all_zoo_metadata, 
+    to_task_info, pull_repo_task, install_item_task, get_all_zoo_metadata,
     get_installed_app_path, start_app_task, stop_app_task, open_log_files,
-    update_item_task, sync_installs_task, restart_app_task
+    update_item_task, sync_installs_task, restart_app_task,
+    serialize_app_to_public, app_public_url
 )
 from backend.utils import find_next_available_port, get_accessible_host
 from ascii_colors import trace_exception
@@ -209,7 +210,14 @@ def get_available_zoo_apps(
                 except (packaging_version.InvalidVersion, TypeError):
                     pass
 
-        if item_data_from_db['status'] == 'running' and item_data_from_db['port']:
+        # Apps are served from their studio sub-path; MCPs from their port.
+        if item_data_from_db['item_type'] == 'app':
+            studio_url = app_public_url(app.app_metadata or {})
+            if studio_url:
+                item_data_from_db['url'] = studio_url
+                item_data_from_db['status'] = 'running' if app.is_installed else 'stopped'
+            item_data_from_db['port'] = None
+        elif item_data_from_db['status'] == 'running' and item_data_from_db['port']:
             item_data_from_db['url'] = f"http://{accessible_host}:{item_data_from_db['port']}"
 
         if app.is_installed:
@@ -298,11 +306,26 @@ def get_app_readme(repository: str, folder_name: str):
     return readme_path.read_text(encoding="utf-8")
 
 @apps_zoo_router.post("/install", response_model=TaskInfo, status_code=202)
-def install_zoo_app(request: AppInstallRequest):
+def install_zoo_app(
+    request: AppInstallRequest,
+    current_user: UserAuthDetails = Depends(get_current_admin_user),
+):
+    """
+    Install one zoo app.
+
+    Apps are materialised into the installing administrator's Apps Studio and
+    become available to every user through their own sub-path — no process, no
+    port. ``request.port`` is ignored for apps and only honoured for MCPs.
+    """
     task = task_manager.submit_task(
         name=f"Installing app: {request.folder_name}",
         target=install_item_task,
-        args=(request.repository, request.folder_name, request.port, request.autostart, APPS_ZOO_ROOT_PATH)
+        args=(
+            request.repository, request.folder_name, request.port,
+            request.autostart, APPS_ZOO_ROOT_PATH, current_user.username,
+        ),
+        description=f"Importing '{request.folder_name}' into the Apps Studio.",
+        owner_username=current_user.username,
     )
     return task
     
@@ -327,20 +350,22 @@ def get_next_port(port: Optional[int] = None, db: Session = Depends(get_db)):
 
 @apps_zoo_router.get("/installed", response_model=List[AppPublic])
 def get_installed_apps(db: Session = Depends(get_db)):
-    installed_items = db.query(DBApp).filter(DBApp.is_installed == True).options(joinedload(DBApp.owner)).order_by(DBApp.updated_at.desc()).all()
-    
+    installed_items = (
+        db.query(DBApp)
+        .filter(DBApp.is_installed == True)
+        .options(joinedload(DBApp.owner))
+        .order_by(DBApp.updated_at.desc())
+        .all()
+    )
+
     zoo_meta = get_all_zoo_metadata()
-    accessible_host = get_accessible_host()
-    
+
     response_items = []
     for item in installed_items:
-        public_item = AppPublic.from_orm(item)
-        public_item.item_type = (item.app_metadata or {}).get('item_type')
-        
-        # Dynamically construct the URL for running apps
-        if public_item.status == 'running' and public_item.port:
-            public_item.url = f"http://{accessible_host}:{public_item.port}"
-        
+        # serialize_app_to_public owns the "apps have no port, they are served
+        # from a sub-path" rule, so every admin screen stays consistent.
+        public_item = AppPublic.model_validate(serialize_app_to_public(item, db))
+
         zoo_item = zoo_meta.get(item.name)
         if zoo_item and item.version:
             try:
@@ -351,12 +376,6 @@ def get_installed_apps(db: Session = Depends(get_db)):
                     public_item.repo_version = repo_ver
             except (packaging_version.InvalidVersion, TypeError):
                 pass
-        
-        item_path = get_installed_app_path(db, item.id)
-        if (item_path / 'config.schema.json').exists():
-            public_item.has_config_schema = True
-        if (item_path / '.env').exists() or (item_path / '.env.example').exists():
-            public_item.has_dot_env_config = True
 
         response_items.append(public_item)
 
@@ -414,18 +433,36 @@ def update_installed_app_from_zoo(app_id: str, db: Session = Depends(get_db)):
 def uninstall_app(app_id: str, db: Session = Depends(get_db)):
     app = db.query(DBApp).filter(DBApp.id == app_id, DBApp.is_installed == True).first()
     if not app: raise HTTPException(404, "Installed app not found.")
-    if app.status == 'running': raise HTTPException(400, "Cannot uninstall a running app. Please stop it first.")
+
+    metadata = app.app_metadata or {}
+    item_type = metadata.get('item_type', 'app')
+    if item_type == 'mcp' and app.status == 'running':
+        raise HTTPException(400, "Cannot uninstall a running MCP. Please stop it first.")
 
     try:
         app_path = get_installed_app_path(db, app.id)
         if app_path.exists():
             shutil.rmtree(app_path)
-        
+
+        # Apps also own an Apps Studio project: remove it so no orphaned
+        # discussion (with its artefact history) is left behind.
+        project_id = metadata.get('studio_discussion_id')
+        studio_owner = metadata.get('studio_owner')
+        if project_id and studio_owner:
+            try:
+                # Shared helper so the discussion store AND every workspace
+                # directory (including the `<id>_artefacts` sibling) are removed.
+                from backend.routers.apps_studio import purge_project_data
+
+                purge_project_data(studio_owner, project_id)
+            except Exception as studio_err:
+                trace_exception(studio_err)
+
         db.delete(app)
         db.commit()
 
         force_build_full_cache()
-        
+
         return AppActionResponse(success=True, message=f"'{app.name}' uninstalled successfully.")
     except Exception as e:
         db.rollback()
@@ -436,14 +473,19 @@ def uninstall_app(app_id: str, db: Session = Depends(get_db)):
 def update_installed_app_settings(app_id: str, payload: AppUpdate, db: Session = Depends(get_db)):
     app = db.query(DBApp).filter(DBApp.id == app_id, DBApp.is_installed == True).first()
     if not app: raise HTTPException(404, "Installed app not found.")
-    if app.status == 'running': raise HTTPException(400, "Cannot change settings of a running app.")
+
+    item_type = (app.app_metadata or {}).get('item_type', 'app')
+    # Apps are read from disk on every request, so only a running MCP blocks edits.
+    if item_type == 'mcp' and app.status == 'running':
+        raise HTTPException(400, "Cannot change settings of a running MCP.")
 
     update_data = payload.model_dump(exclude_unset=True)
+    update_data.pop('port', None)
     for key, val in update_data.items():
         setattr(app, key, val)
     db.commit()
     db.refresh(app)
-    return AppPublic.from_orm(app)
+    return AppPublic.model_validate(serialize_app_to_public(app, db))
     
 @apps_zoo_router.get("/installed/{app_id}/logs", response_model=AppLog)
 def get_app_logs(app_id: str, db: Session = Depends(get_db)):
@@ -532,55 +574,3 @@ def update_app_env(app_id: str, payload: EnvUpdateRequest = Body(...), db: Sessi
     return AppActionResponse(success=True, message=".env file updated successfully.")
 
 
-@apps_zoo_router.post("/installed/{app_id}/start", response_model=TaskInfo, status_code=202)
-def start_app(app_id: str, current_user: UserAuthDetails = Depends(get_current_admin_user), db: Session = Depends(get_db)):
-    app = db.query(DBApp).filter(DBApp.id == app_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="App not found.")
-    
-    task = task_manager.submit_task(
-        name=f"Starting app: {app.name}",
-        target=start_app_process,
-        args=(app.id, db.get_bind().url),
-        description=f"Initiating startup sequence for {app.name}",
-        owner_username=current_user.username
-    )
-    return task
-
-@apps_zoo_router.post("/installed/{app_id}/stop", response_model=TaskInfo, status_code=202)
-def stop_app(app_id: str, current_user: UserAuthDetails = Depends(get_current_admin_user), db: Session = Depends(get_db)):
-    app = db.query(DBApp).filter(DBApp.id == app_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="App not found.")
-        
-    task = task_manager.submit_task(
-        name=f"Stopping app: {app.name}",
-        target=stop_app_process,
-        args=(app.id, db.get_bind().url),
-        description=f"Initiating shutdown sequence for {app.name}",
-        owner_username=current_user.username
-    )
-    return task
-
-@apps_zoo_router.get("/installed/{app_id}/logs", response_model=dict)
-def get_app_log(app_id: str, current_user: UserAuthDetails = Depends(get_current_admin_user), db: Session = Depends(get_db)):
-    from backend.config import APPS_ROOT_PATH
-    app = db.query(DBApp).filter(DBApp.id == app_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="App not found.")
-    
-    if not app.folder_name:
-        return {"log_content": "Log not available: App folder name is missing."}
-        
-    log_file_path = APPS_ROOT_PATH / app.folder_name / "log.log"
-    if not log_file_path.exists():
-        return {"log_content": f"Log file not found at: {log_file_path}"}
-        
-    try:
-        with open(log_file_path, "r", encoding="utf-8") as f:
-            # Read last 500 lines for performance
-            lines = f.readlines()
-            log_content = "".join(lines[-500:])
-        return {"log_content": log_content}
-    except Exception as e:
-        return {"log_content": f"Error reading log file: {e}"}

@@ -737,6 +737,8 @@ export const useAdminStore = defineStore('admin', () => {
 
     async function fetchInstalledApps(force=false) { if(!force && installedApps.value.length > 0) return; isLoadingInstalledApps.value = true; try { const res = await apiClient.get('/api/apps_zoo/installed'); installedApps.value = res.data; } finally { isLoadingInstalledApps.value = false; } }
     async function fetchNextAvailablePort(port = null) { const params = port ? { port } : {}; const res = await apiClient.get('/api/apps_zoo/get-next-available-port', { params }); return res.data.port; }
+    // Apps are served by the platform (no port, no process): "start" only
+    // re-materialises their files, so it is a no-op lifecycle refresh.
     async function startApp(appId) { const res = await apiClient.post(`/api/apps_zoo/installed/${appId}/start`); tasksStore.addTask(res.data); }
     async function stopApp(appId) { const res = await apiClient.post(`/api/apps_zoo/installed/${appId}/stop`); tasksStore.addTask(res.data); }
     async function restartApp(appId) { const res = await apiClient.post(`/api/apps_zoo/installed/${appId}/restart`); tasksStore.addTask(res.data); }

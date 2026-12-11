@@ -155,6 +155,15 @@
                 <IconMicrophone class="w-3.5 h-3.5 mb-0.5" />
                 <span>VOICE</span>
             </button>
+            <button
+                @click="handleTabClick('apps')"
+                class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
+                :class="activeTab === 'apps' ? 'bg-white dark:bg-gray-900/50 text-emerald-600 dark:text-emerald-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
+                title="Apps Studio"
+            >
+                <IconCode class="w-3.5 h-3.5 mb-0.5" />
+                <span>APPS</span>
+            </button>
         </div>
     </div>
 </template>
@@ -184,6 +193,7 @@ import IconShare from '../../assets/icons/IconShare.vue';
 import IconUserCircle from '../../assets/icons/IconUserCircle.vue';
 import IconBookOpen from '../../assets/icons/IconBookOpen.vue';
 import IconMicrophone from '../../assets/icons/IconMicrophone.vue';
+import IconCode from '../../assets/icons/IconCode.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -243,6 +253,8 @@ function handleTabClick(tab) {
         if (!route.path.startsWith('/comic-studio')) router.push('/comic-studio');
     } else if (tab === 'voices') {
         if (!route.path.startsWith('/voices-studio')) router.push('/voices-studio');
+    } else if (tab === 'apps') {
+        if (!route.path.startsWith('/apps-studio')) router.push('/apps-studio');
     }
 }
 
@@ -278,6 +290,8 @@ function syncTabFromRoute(path) {
         activeTab.value = 'comics';
     } else if (path.startsWith('/voices-studio')) {
         activeTab.value = 'voices';
+    } else if (path.startsWith('/apps-studio')) {
+        activeTab.value = 'apps';
     } else if (path === '/' || path.startsWith('/chat')) {
         activeTab.value = uiStore.mainView === 'feed' ? 'feed' : 'chat';
     }

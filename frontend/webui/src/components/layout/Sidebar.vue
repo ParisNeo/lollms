@@ -14,6 +14,7 @@ import PersonalityList from './PersonalityList.vue';
 import VoicesStudioList from './VoicesStudioList.vue';
 import ComicProjectList from './ComicProjectList.vue';
 import CharacterProjectList from './CharacterProjectList.vue';
+import AppsProjectList from './AppsProjectList.vue';
 
 import logoDefault from '../../assets/logo.png';
 import IconPlus from '../../assets/icons/IconPlus.vue';
@@ -34,6 +35,7 @@ import IconMusicalNote from '../../assets/icons/IconMusicalNote.vue';
 import IconVideoCamera from '../../assets/icons/IconVideoCamera.vue';
 import IconPencil from '../../assets/icons/IconPencil.vue';
 import IconSparkles from '../../assets/icons/IconSparkles.vue';
+import IconCode from '../../assets/icons/IconCode.vue';
 
 const hasActiveVectorizers = computed(() => Array.isArray(dataStore.availableVectorizers) && dataStore.availableVectorizers.length > 0);
 
@@ -90,7 +92,7 @@ const STUDIO_ROUTES = [
     '/notes-studio', '/skills-studio', '/artefacts-studio', 
     '/personality-studio', '/flow-studio', '/voices-studio', 
     '/music-studio', '/image-studio', '/comic-studio', '/character-studio', '/video-studio',
-    '/notebooks', '/notebook-studio', '/datastores'
+    '/apps-studio', '/notebooks', '/notebook-studio', '/datastores'
 ];
 
 watch(() => route.path, (newPath) => {
@@ -134,6 +136,7 @@ const currentContext = computed(() => {
     if (path.startsWith('/voices-studio')) return 'voices';
     if (path.startsWith('/comic-studio')) return 'comic';
     if (path.startsWith('/character-studio')) return 'character';
+    if (path.startsWith('/apps-studio')) return 'apps';
     if (path.startsWith('/notebooks') || path.startsWith('/notebook-studio')) return 'notebooks';
     if (path.startsWith('/datastores')) return 'data';
     if (path.startsWith('/flow-studio')) return 'flows';
@@ -155,6 +158,7 @@ const plusButtonTitle = computed(() => {
         case 'video': return 'New Video Project';
         case 'personality': return 'New Personality';
         case 'character': return 'New Character';
+        case 'apps': return 'New App';
         default: return 'New Discussion';
     }
 });
@@ -203,6 +207,10 @@ async function handlePlusClick() {
             if (route.path !== '/comic-studio') await router.push('/comic-studio');
             setTimeout(() => window.dispatchEvent(new CustomEvent('lollms:new-comic')), 120);
             break;
+        case 'apps':
+            if (route.path !== '/apps-studio') await router.push('/apps-studio');
+            setTimeout(() => window.dispatchEvent(new CustomEvent('lollms:new-app')), 120);
+            break;
         case 'chat':
         default:
             discussionsStore.createNewDiscussion();
@@ -230,6 +238,7 @@ async function handlePlusClick() {
             <VoicesStudioList v-else-if="currentContext === 'voices'" class="h-full" />
             <ComicProjectList v-else-if="currentContext === 'comic'" class="h-full" />
             <CharacterProjectList v-else-if="currentContext === 'character'" class="h-full" />
+            <AppsProjectList v-else-if="currentContext === 'apps'" class="h-full" />
             <DiscussionList v-else class="h-full" />
           </div>
         </div>
@@ -390,6 +399,15 @@ async function handlePlusClick() {
                 <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-blue-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" />
                 </svg>
+            </router-link>
+
+            <router-link
+              to="/apps-studio"
+              class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
+              title="Apps Studio"
+              active-class="bg-emerald-100/50 text-emerald-600 dark:bg-emerald-900/20"
+            >
+                <IconCode class="w-5 h-5 text-emerald-500" />
             </router-link>
 
             <router-link
