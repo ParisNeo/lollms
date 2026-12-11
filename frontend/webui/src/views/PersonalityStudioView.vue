@@ -5,6 +5,7 @@ import { useRoute, useRouter } from 'vue-router';
 import PageViewLayout from '../components/layout/PageViewLayout.vue';
 import PersonalityEditorModal from '@/components/modals/PersonalityEditorModal.vue';
 import SharePersonalityModal from '@/components/modals/SharePersonalityModal.vue';
+import PersonalityAssetTree from '@/components/studio/PersonalityAssetTree.vue';
 import CodeMirrorEditor from '@/components/ui/CodeMirrorComponent/index.vue';
 import apiClient from '@/services/api';
 import { useUiStore } from '@/stores/ui';
@@ -21,6 +22,9 @@ import IconAnimateSpin from '../assets/icons/IconAnimateSpin.vue';
 import IconShare from '../assets/icons/IconShare.vue';
 import IconPlus from '../assets/icons/IconPlus.vue';
 import IconTrash from '../assets/icons/IconTrash.vue';
+import IconFolder from '../assets/icons/IconFolder.vue';
+import IconCode from '../assets/icons/IconCode.vue';
+import IconPencil from '../assets/icons/IconPencil.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -32,10 +36,11 @@ const titleIcon = markRaw(IconUserCircle);
 
 const { isLocked } = useSettingsPolicy();
 const ALLOW_USER_SKILLS_KEY = 'personality_skills_editable';
-const ALLOW_USER_TOOLS_KEY = 'personality_tools_editable';
 const hasGlobalAdminRights = computed(() => Boolean(authStore.user?.is_admin));
 const allowUserSkills = computed(() => hasGlobalAdminRights.value || !isLocked(ALLOW_USER_SKILLS_KEY));
-const allowUserTools = computed(() => hasGlobalAdminRights.value || !isLocked(ALLOW_USER_TOOLS_KEY));
+// Tools execute arbitrary Python, so creating/editing toolsets is admin-only,
+// independent of any capability toggle. Skills remain user-editable.
+const allowUserTools = computed(() => hasGlobalAdminRights.value);
 
 const catalog = ref({ global: [], personal: [], shared: [] });
 const catalogSearch = ref('');
@@ -51,18 +56,16 @@ const activeTab = ref('SOUL');
 const tabs = ['SOUL', 'Skills', 'Tools', 'Databases', 'Metadata'];
 
 const soulBuffer = ref('');
-const skillBuffer = ref('');
-const toolBuffer = ref('');
 const savedSoul = ref('');
-const savedSkill = ref('');
-const savedTool = ref('');
-
-const activeSkillName = ref(null);
-const isNewSkill = ref(false);
-const activeToolName = ref(null);
-const isNewTool = ref(false);
-const newNameInput = ref('');
 const isSavingContent = ref(false);
+
+// Bundle (skill/toolset) selection state for the tree editor.
+const activeBundleName = ref(null);
+// Bumped whenever a bundle is created/selected so the tree editor remounts and
+// (re)loads its entry file deterministically (auto-opens SKILL.md / TOOLS.py).
+const bundleReloadKey = ref(0);
+const bundles = ref([]);
+const isLoadingBundles = ref(false);
 
 const metaForm = ref({
   display_name: '',
@@ -83,24 +86,23 @@ const editorHandbag = ref(null);
 const showShareModal = ref(false);
 const shareHandbagName = ref(null);
 const shareOwner = ref(null);
-const skillImportInput = ref(null);
 
 const showLibraryPicker = ref(false);
 const librarySkills = ref([]);
 const isLoadingLibrary = ref(false);
 const selectedLibrarySkill = ref(null);
 
+// Internal name-entry modal for creating/renaming a skill/toolset bundle
+// (replaces the jarring browser window.prompt).
+const bundleNameModal = ref({ open: false, mode: 'create', kind: 'skills', target: null, value: '', title: '', label: '' });
+
 const editorContent = computed({
   get() {
     if (activeTab.value === 'SOUL') return soulBuffer.value;
-    if (activeTab.value === 'Skills') return skillBuffer.value;
-    if (activeTab.value === 'Tools') return toolBuffer.value;
     return '';
   },
   set(value) {
     if (activeTab.value === 'SOUL') soulBuffer.value = value;
-    else if (activeTab.value === 'Skills') skillBuffer.value = value;
-    else if (activeTab.value === 'Tools') toolBuffer.value = value;
   },
 });
 
@@ -112,24 +114,6 @@ const activeResource = computed(() => {
       content: soulBuffer.value,
       generateEndpoint: '/api/personalities/studio/generate_soul',
       hint: 'Define the personality, tone, expertise, and behavioral boundaries.',
-    };
-  }
-  if (activeTab.value === 'Skills') {
-    return {
-      type: 'skill',
-      label: 'Skill',
-      content: skillBuffer.value,
-      generateEndpoint: '/api/personalities/studio/generate_skill',
-      hint: 'Create reusable Markdown instructions for a specific task or workflow.',
-    };
-  }
-  if (activeTab.value === 'Tools') {
-    return {
-      type: 'tool',
-      label: 'Tool',
-      content: toolBuffer.value,
-      generateEndpoint: '/api/personalities/studio/generate_tool',
-      hint: 'Create or update a Python tool. Review generated code before saving.',
     };
   }
   return null;
@@ -153,10 +137,18 @@ function canEditTools(item) {
   return canEdit(item) && allowUserTools.value;
 }
 
-const canEditActiveResource = computed(() => {
-  if (activeTab.value === 'SOUL') return canEdit(selectedHandbag.value);
+/** Whether the currently active bundle (skill/toolset) can be mutated. */
+const canEditActiveBundle = computed(() => {
   if (activeTab.value === 'Skills') return canEditSkills(selectedHandbag.value);
   if (activeTab.value === 'Tools') return canEditTools(selectedHandbag.value);
+  return false;
+});
+
+/** Whether the bundle list exposes per-entry rename/delete actions. */
+const canMutateBundles = computed(() => canEditActiveBundle.value);
+
+const canEditActiveResource = computed(() => {
+  if (activeTab.value === 'SOUL') return canEdit(selectedHandbag.value);
   return false;
 });
 
@@ -171,9 +163,7 @@ const identityDirty = computed(() => {
   );
 });
 const soulDirty = computed(() => soulBuffer.value !== savedSoul.value);
-const skillDirty = computed(() => skillBuffer.value !== savedSkill.value || (isNewSkill.value && Boolean(newNameInput.value)));
-const toolDirty = computed(() => toolBuffer.value !== savedTool.value || (isNewTool.value && Boolean(newNameInput.value)));
-const hasUnsavedChanges = computed(() => identityDirty.value || soulDirty.value || skillDirty.value || toolDirty.value);
+const hasUnsavedChanges = computed(() => identityDirty.value || soulDirty.value);
 
 const allCatalogItems = computed(() => [
   ...catalog.value.personal,
@@ -345,16 +335,9 @@ async function fetchHandbagDetail(item, { force = false } = {}) {
   isLoadingDetail.value = true;
   detail.value = null;
   soulBuffer.value = '';
-  skillBuffer.value = '';
-  toolBuffer.value = '';
   savedSoul.value = '';
-  savedSkill.value = '';
-  savedTool.value = '';
-  activeSkillName.value = null;
-  isNewSkill.value = false;
-  activeToolName.value = null;
-  isNewTool.value = false;
-  newNameInput.value = '';
+  activeBundleName.value = null;
+  bundles.value = [];
 
   try {
     const response = await apiClient.get(
@@ -431,8 +414,6 @@ async function handleEditorSaved(saved) {
   closeEditor();
   await fetchCatalog();
 
-  // Locate the personality that was just created or edited so the studio
-  // opens it instead of leaving the previous (or empty) selection in place.
   const targetScope = saved?.scope || 'personal';
   const targetName = saved?.handbag_name || saved?.name || null;
   const savedItem = targetName
@@ -446,13 +427,11 @@ async function handleEditorSaved(saved) {
     return;
   }
 
-  // Edit-without-rename case: same handbag still selected, refresh it.
   if (selectedHandbag.value) {
     await refreshDetail();
     return;
   }
 
-  // Fallback: select the first available personality so the workspace is not empty.
   const fallback = allCatalogItems.value.find((item) => isActive(item)) ||
     catalog.value.personal[0] || catalog.value.global[0] || catalog.value.shared[0];
   if (fallback) {
@@ -504,11 +483,9 @@ async function deleteHandbag(item) {
       selectedHandbag.value = null;
       detail.value = null;
       soulBuffer.value = '';
-      skillBuffer.value = '';
-      toolBuffer.value = '';
       savedSoul.value = '';
-      savedSkill.value = '';
-      savedTool.value = '';
+      activeBundleName.value = null;
+      bundles.value = [];
     }
     await fetchCatalog();
   } catch (error) {
@@ -633,93 +610,124 @@ async function generateIcon() {
   }
 }
 
-async function selectSkill(name) {
-  if (name !== activeSkillName.value && skillDirty.value && !window.confirm('Discard unsaved skill changes?')) return;
-  activeSkillName.value = name;
-  isNewSkill.value = false;
-  newNameInput.value = '';
-  if (!name) {
-    skillBuffer.value = '';
-    savedSkill.value = '';
-    return;
-  }
+// ---------------------------------------------------------------------------
+// Skill / toolset bundle management
+// ---------------------------------------------------------------------------
+
+function bundlesEndpoint(kind) {
+  return `/api/personalities/studio/handbags/${selectedHandbag.value.scope}/${encodeURIComponent(selectedHandbag.value.handbag_name)}/${kind}`;
+}
+
+async function fetchBundles(kind) {
+  if (!selectedHandbag.value) return;
+  isLoadingBundles.value = true;
   try {
-    const response = await apiClient.get(
-      `/api/personalities/studio/handbags/${selectedHandbag.value.scope}/${encodeURIComponent(selectedHandbag.value.handbag_name)}/skills/${encodeURIComponent(name)}`,
-      { params: detailParams(selectedHandbag.value) }
-    );
-    skillBuffer.value = response.data.content;
-    savedSkill.value = skillBuffer.value;
+    const response = await apiClient.get(bundlesEndpoint(kind), { params: detailParams(selectedHandbag.value) });
+    bundles.value = Array.isArray(response.data?.bundles) ? response.data.bundles : [];
   } catch (error) {
-    uiStore.addNotification(describeError(error) || 'Failed to load skill.', 'error');
+    bundles.value = [];
+    uiStore.addNotification(describeError(error) || 'Failed to load bundles.', 'error');
+  } finally {
+    isLoadingBundles.value = false;
   }
 }
 
-function startNewSkill() {
-  if (!canEditSkills(selectedHandbag.value)) {
-    uiStore.addNotification('Skill editing is disabled by your administrator.', 'warning');
+/** Reload the bundle list for the active tab and keep/refresh the selection. */
+async function reloadActiveBundles() {
+  const kind = activeTab.value === 'Skills' ? 'skills' : 'tools';
+  await fetchBundles(kind);
+  if (activeBundleName.value && !bundles.value.some((bundle) => bundle.name === activeBundleName.value)) {
+    activeBundleName.value = null;
+  }
+}
+
+function selectBundle(bundle) {
+  activeBundleName.value = bundle.name;
+}
+
+/** Open the internal name modal for creating a skill/toolset bundle. */
+function createBundle() {
+  const kind = activeTab.value === 'Skills' ? 'skills' : 'tools';
+  const label = kind === 'skills' ? 'skill' : 'toolset';
+  bundleNameModal.value = {
+    open: true,
+    mode: 'create',
+    kind,
+    target: null,
+    value: kind === 'skills' ? 'new_skill' : 'new_toolset',
+    title: `New ${label}`,
+    label: `Name for the new ${label} folder`,
+  };
+}
+
+async function handleBundleDeleted() {
+  uiStore.addNotification('Bundle deleted.', 'success');
+  activeBundleName.value = null;
+  await reloadActiveBundles();
+}
+
+/** Open the internal name modal for renaming a skill/toolset bundle. */
+function renameBundle(bundle) {
+  if (!canMutateBundles.value) return;
+  const kind = activeTab.value === 'Skills' ? 'skills' : 'tools';
+  const label = kind === 'skills' ? 'skill' : 'toolset';
+  bundleNameModal.value = {
+    open: true,
+    mode: 'rename',
+    kind,
+    target: bundle.name,
+    value: bundle.name,
+    title: `Rename ${label}`,
+    label: `New name for "${bundle.name}"`,
+  };
+}
+
+/** Execute the create/rename action confirmed from the name modal. */
+async function submitBundleName() {
+  const modal = bundleNameModal.value;
+  const name = (modal.value || '').trim();
+  if (!name) {
+    uiStore.addNotification('A name is required.', 'warning');
     return;
   }
-  if (skillDirty.value && !window.confirm('Discard unsaved skill changes?')) return;
-  activeSkillName.value = null;
-  isNewSkill.value = true;
-  newNameInput.value = 'new_skill.md';
-  skillBuffer.value = '';
-  savedSkill.value = '';
+  const kind = modal.kind;
+  const label = kind === 'skills' ? 'skill' : 'toolset';
+  try {
+    if (modal.mode === 'create') {
+      const response = await apiClient.post(bundlesEndpoint(kind), { name });
+      await reloadActiveBundles();
+      activeBundleName.value = response.data?.name || name;
+      bundleReloadKey.value += 1;
+      uiStore.addNotification(`${label} created - its entry file is ready to edit.`, 'success');
+    } else {
+      const response = await apiClient.post(`${bundlesEndpoint(kind)}/${encodeURIComponent(modal.target)}/rename`, { new_name: name });
+      const finalName = response.data?.name || name;
+      await reloadActiveBundles();
+      if (activeBundleName.value === modal.target) {
+        activeBundleName.value = finalName;
+        bundleReloadKey.value += 1;
+      }
+      uiStore.addNotification(`${label} renamed.`, 'success');
+    }
+    bundleNameModal.value.open = false;
+  } catch (error) {
+    uiStore.addNotification(describeError(error) || `${modal.mode === 'create' ? 'Create' : 'Rename'} failed.`, 'error');
+  }
 }
 
-async function deleteSkill(name) {
-  if (!canEditSkills(selectedHandbag.value) || !name || !window.confirm(`Delete skill "${name}"?`)) return;
+/** Delete a skill/toolset bundle (removes the entire folder). */
+async function deleteBundle(bundle) {
+  if (!canMutateBundles.value) return;
+  const label = activeTab.value === 'Skills' ? 'skill' : 'toolset';
+  if (!window.confirm(`Delete the ${label} "${bundle.name}" and its entire folder? This cannot be undone.`)) return;
+  const kind = activeTab.value === 'Skills' ? 'skills' : 'tools';
   try {
-    await apiClient.delete(
-      `/api/personalities/studio/handbags/${selectedHandbag.value.scope}/${encodeURIComponent(selectedHandbag.value.handbag_name)}/skills/${encodeURIComponent(name)}`
-    );
-    if (activeSkillName.value === name) {
-      activeSkillName.value = null;
-      skillBuffer.value = '';
-      savedSkill.value = '';
-    }
-    await refreshDetail();
-    uiStore.addNotification('Skill deleted.', 'success');
+    await apiClient.delete(`${bundlesEndpoint(kind)}/${encodeURIComponent(bundle.name)}`, { params: detailParams(selectedHandbag.value) });
+    if (activeBundleName.value === bundle.name) activeBundleName.value = null;
+    await reloadActiveBundles();
+    uiStore.addNotification(`${label} deleted.`, 'success');
   } catch (error) {
     uiStore.addNotification(describeError(error) || 'Delete failed.', 'error');
-  }
-}
-
-async function saveSkill() {
-  const name = (isNewSkill.value ? newNameInput.value : activeSkillName.value)?.trim();
-  if (!name || !canEditSkills(selectedHandbag.value)) {
-    uiStore.addNotification('A skill filename is required.', 'warning');
-    return;
-  }
-  isSavingContent.value = true;
-  try {
-    await apiClient.post(
-      `/api/personalities/studio/handbags/${selectedHandbag.value.scope}/${encodeURIComponent(selectedHandbag.value.handbag_name)}/skills`,
-      { name, content: skillBuffer.value }
-    );
-    activeSkillName.value = name;
-    isNewSkill.value = false;
-    newNameInput.value = '';
-    savedSkill.value = skillBuffer.value;
-    await refreshDetail();
-    uiStore.addNotification('Skill saved.', 'success');
-  } catch (error) {
-    uiStore.addNotification(describeError(error) || 'Save failed.', 'error');
-  } finally {
-    isSavingContent.value = false;
-  }
-}
-
-async function exportSkillToLibrary() {
-  if (!activeSkillName.value || !selectedHandbag.value) return;
-  try {
-    await apiClient.post(
-      `/api/personalities/studio/handbags/${selectedHandbag.value.scope}/${encodeURIComponent(selectedHandbag.value.handbag_name)}/skills/${encodeURIComponent(activeSkillName.value)}/to-library`
-    );
-    uiStore.addNotification('Skill exported to your library.', 'success');
-  } catch (error) {
-    uiStore.addNotification(describeError(error) || 'Export failed.', 'error');
   }
 }
 
@@ -739,60 +747,6 @@ async function openLibraryPicker() {
   }
 }
 
-function parseSkillFrontmatterName(text) {
-  if (typeof text !== 'string') return null;
-  const stripped = text.replace(/^\uFEFF/, '').replace(/^\s+/, '');
-  if (!stripped.startsWith('---')) return null;
-  const end = stripped.indexOf('\n---', 3);
-  if (end === -1) return null;
-  for (const line of stripped.slice(3, end).split(/\r?\n/)) {
-    const match = line.match(/^\s*name\s*:\s*(.+)$/i);
-    if (match) {
-      const value = match[1].trim().replace(/^['"]|['"]$/g, '');
-      if (value) return value;
-    }
-  }
-  return null;
-}
-
-async function handleSkillFileImport(event) {
-  const file = event.target.files?.[0];
-  event.target.value = '';
-  if (!file || !selectedHandbag.value) return;
-  if (!file.name.toLowerCase().endsWith('.md')) {
-    uiStore.addNotification('Only Markdown (.md) skill files are allowed.', 'warning');
-    return;
-  }
-  const text = await file.text().catch(() => '');
-  let resolvedName = parseSkillFrontmatterName(text);
-  if (!resolvedName) {
-    const answer = window.prompt(
-      'This skill has no "name:" in its YAML frontmatter. Enter a name for the skill:',
-      file.name.replace(/\.md$/i, '')
-    );
-    if (answer === null) return;
-    resolvedName = answer.trim();
-    if (!resolvedName) {
-      uiStore.addNotification('A skill name is required.', 'warning');
-      return;
-    }
-  }
-  const form = new FormData();
-  form.append('file', file);
-  try {
-    await apiClient.post(
-      `/api/personalities/studio/handbags/${selectedHandbag.value.scope}/${encodeURIComponent(selectedHandbag.value.handbag_name)}/skills/import`,
-      form,
-      { params: { name: resolvedName }, headers: { 'Content-Type': 'multipart/form-data' } }
-    );
-    await refreshDetail();
-    await selectSkill(`${resolvedName}.md`);
-    uiStore.addNotification(`Skill "${resolvedName}" imported.`, 'success');
-  } catch (error) {
-    uiStore.addNotification(describeError(error) || 'Import failed.', 'error');
-  }
-}
-
 async function confirmImportFromLibrary() {
   const chosen = selectedLibrarySkill.value;
   if (!chosen || !selectedHandbag.value) return;
@@ -803,88 +757,10 @@ async function confirmImportFromLibrary() {
       { name: lookupName }
     );
     showLibraryPicker.value = false;
-    await refreshDetail();
+    await reloadActiveBundles();
     uiStore.addNotification(`Skill "${chosen.name}" imported.`, 'success');
   } catch (error) {
     uiStore.addNotification(describeError(error) || 'Import failed.', 'error');
-  }
-}
-
-async function selectTool(name) {
-  if (name !== activeToolName.value && toolDirty.value && !window.confirm('Discard unsaved tool changes?')) return;
-  activeToolName.value = name;
-  isNewTool.value = false;
-  newNameInput.value = '';
-  if (!name) {
-    toolBuffer.value = '';
-    savedTool.value = '';
-    return;
-  }
-  try {
-    const response = await apiClient.get(
-      `/api/personalities/studio/handbags/${selectedHandbag.value.scope}/${encodeURIComponent(selectedHandbag.value.handbag_name)}/tools/${encodeURIComponent(name)}`,
-      { params: detailParams(selectedHandbag.value) }
-    );
-    toolBuffer.value = response.data.content;
-    savedTool.value = toolBuffer.value;
-  } catch (error) {
-    uiStore.addNotification(describeError(error) || 'Failed to load tool.', 'error');
-  }
-}
-
-function startNewTool() {
-  if (!canEditTools(selectedHandbag.value)) {
-    uiStore.addNotification('Tool editing is disabled by your administrator. Attach external MCPs instead.', 'warning');
-    return;
-  }
-  if (toolDirty.value && !window.confirm('Discard unsaved tool changes?')) return;
-  activeToolName.value = null;
-  isNewTool.value = true;
-  newNameInput.value = 'new_tool.py';
-  toolBuffer.value = '';
-  savedTool.value = '';
-}
-
-async function deleteTool(name) {
-  if (!canEditTools(selectedHandbag.value) || !name || !window.confirm(`Delete tool "${name}"?`)) return;
-  try {
-    await apiClient.delete(
-      `/api/personalities/studio/handbags/${selectedHandbag.value.scope}/${encodeURIComponent(selectedHandbag.value.handbag_name)}/tools/${encodeURIComponent(name)}`
-    );
-    if (activeToolName.value === name) {
-      activeToolName.value = null;
-      toolBuffer.value = '';
-      savedTool.value = '';
-    }
-    await refreshDetail();
-    uiStore.addNotification('Tool deleted.', 'success');
-  } catch (error) {
-    uiStore.addNotification(describeError(error) || 'Delete failed.', 'error');
-  }
-}
-
-async function saveTool() {
-  const name = (isNewTool.value ? newNameInput.value : activeToolName.value)?.trim();
-  if (!name || !canEditTools(selectedHandbag.value)) {
-    uiStore.addNotification('A tool filename is required.', 'warning');
-    return;
-  }
-  isSavingContent.value = true;
-  try {
-    await apiClient.put(
-      `/api/personalities/studio/handbags/${selectedHandbag.value.scope}/${encodeURIComponent(selectedHandbag.value.handbag_name)}/tools/${encodeURIComponent(name)}`,
-      { content: toolBuffer.value }
-    );
-    activeToolName.value = name;
-    isNewTool.value = false;
-    newNameInput.value = '';
-    savedTool.value = toolBuffer.value;
-    await refreshDetail();
-    uiStore.addNotification('Tool saved.', 'success');
-  } catch (error) {
-    uiStore.addNotification(describeError(error) || 'Save failed.', 'error');
-  } finally {
-    isSavingContent.value = false;
   }
 }
 
@@ -901,23 +777,7 @@ async function applyPromptToActiveResource() {
     if (typeof content !== 'string' || !content) {
       throw new Error('The AI endpoint returned an unexpected response. Verify that a model is configured.');
     }
-    if (resource.type === 'soul') {
-      soulBuffer.value = content;
-    } else if (resource.type === 'skill') {
-      skillBuffer.value = content;
-      if (!activeSkillName.value && !isNewSkill.value) {
-        isNewSkill.value = true;
-        newNameInput.value = 'ai_skill.md';
-        savedSkill.value = '';
-      }
-    } else if (resource.type === 'tool') {
-      toolBuffer.value = content;
-      if (!activeToolName.value && !isNewTool.value) {
-        isNewTool.value = true;
-        newNameInput.value = 'ai_tool.py';
-        savedTool.value = '';
-      }
-    }
+    soulBuffer.value = content;
     aiPrompt.value = '';
     uiStore.addNotification(`AI drafted the ${resource.label.toLowerCase()}. Review it, then save.`, 'success');
   } catch (error) {
@@ -929,13 +789,9 @@ async function applyPromptToActiveResource() {
 
 watch(activeTab, (newTab) => {
   if (!detail.value) return;
-  if (newTab === 'Skills' && !activeSkillName.value && !isNewSkill.value && !skillBuffer.value) {
-    if (detail.value.skills?.length) selectSkill(detail.value.skills[0]);
-    else if (canEditSkills(selectedHandbag.value)) startNewSkill();
-  }
-  if (newTab === 'Tools' && !activeToolName.value && !isNewTool.value && !toolBuffer.value) {
-    if (detail.value.tools?.length) selectTool(detail.value.tools[0]);
-    else if (canEditTools(selectedHandbag.value)) startNewTool();
+  if (newTab === 'Skills' || newTab === 'Tools') {
+    activeBundleName.value = null;
+    fetchBundles(newTab === 'Skills' ? 'skills' : 'tools');
   }
 });
 
@@ -971,85 +827,6 @@ onMounted(() => {
   <PageViewLayout title="Personality Studio" :title-icon="titleIcon" :show-sidebar="false">
     <template #main>
       <div class="flex flex-col xl:flex-row h-full w-full overflow-hidden bg-gray-50 dark:bg-gray-950 text-gray-900 dark:text-gray-100">
-        <aside v-if="false" class="hidden">
-          <div class="p-4 border-b border-gray-200 dark:border-gray-800 space-y-3">
-            <div class="flex items-center justify-between gap-2">
-              <div>
-                <h2 class="font-bold text-sm">Personality Library</h2>
-                <p class="text-[11px] text-gray-500 mt-0.5">Choose a persona to inspect or customize.</p>
-              </div>
-              <button @click="fetchCatalog" class="btn btn-secondary btn-sm px-2" :disabled="isLoading" title="Refresh library">⟳</button>
-            </div>
-            <div class="grid grid-cols-2 gap-2">
-              <button @click="openCreateEditor" class="btn btn-primary btn-sm text-xs justify-center">
-                <IconPlus class="w-3.5 h-3.5 mr-1" /> New
-              </button>
-              <button @click="uploadInput?.click()" class="btn btn-secondary btn-sm text-xs justify-center">Import ZIP</button>
-              <input ref="uploadInput" type="file" accept=".zip,application/zip" class="hidden" @change="handleUploadZip" />
-            </div>
-            <input v-model="catalogSearch" type="search" class="input-field w-full text-sm" placeholder="Search personalities…" />
-            <div class="flex gap-1 p-1 rounded-lg bg-gray-100 dark:bg-gray-800">
-              <button
-                v-for="filter in [{ value: 'all', label: 'All' }, { value: 'personal', label: 'Mine' }, { value: 'global', label: 'Global' }, { value: 'shared', label: 'Shared' }]"
-                :key="filter.value"
-                @click="catalogFilter = filter.value"
-                class="flex-1 px-2 py-1 rounded-md text-[11px] font-semibold transition-colors"
-                :class="catalogFilter === filter.value ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-300 shadow-sm' : 'text-gray-500 hover:text-gray-800 dark:hover:text-gray-200'"
-              >{{ filter.label }}</button>
-            </div>
-          </div>
-
-          <div class="flex-1 overflow-y-auto p-2 min-h-0">
-            <div v-if="isLoading" class="p-6 text-center text-sm text-gray-500">
-              <IconAnimateSpin class="w-5 h-5 animate-spin mx-auto mb-2" /> Loading library…
-            </div>
-            <div v-else-if="loadError" class="m-2 p-3 rounded-lg bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-xs">
-              <p class="font-semibold mb-1">Could not load personalities</p>
-              <p>{{ loadError }}</p>
-              <button @click="fetchCatalog" class="btn btn-secondary btn-sm mt-3">Try again</button>
-            </div>
-            <div v-else-if="visibleCatalogCount === 0" class="p-6 text-center">
-              <IconUserCircle class="w-10 h-10 mx-auto text-gray-300 dark:text-gray-600 mb-2" />
-              <p class="text-sm font-medium text-gray-600 dark:text-gray-300">No personalities found</p>
-              <p class="text-xs text-gray-500 mt-1">Clear your search or create a new personality.</p>
-            </div>
-            <div v-else class="space-y-4">
-              <section v-for="section in catalogSections" :key="section.scope">
-                <h3 class="px-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-gray-400">
-                  {{ section.label }} <span class="font-normal">({{ section.items.length }})</span>
-                </h3>
-                <div class="space-y-1">
-                  <button
-                    v-for="item in section.items"
-                    :key="itemKey(item)"
-                    @click="fetchHandbagDetail(item)"
-                    class="w-full flex items-center gap-3 p-2 rounded-xl text-left border transition-all"
-                    :class="isSameHandbag(selectedHandbag, item)
-                      ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-900 shadow-sm'
-                      : 'border-transparent hover:bg-gray-100 dark:hover:bg-gray-800'"
-                  >
-                    <div class="relative w-9 h-9 rounded-lg shrink-0 overflow-hidden flex items-center justify-center text-white text-xs font-bold" :style="{ backgroundColor: hashColor(item.handbag_name) }">
-                      <img v-if="item.icon" :src="item.icon" class="w-full h-full object-cover" :alt="`${item.name} icon`" />
-                      <span v-else>{{ initials(item.name) }}</span>
-                    </div>
-                    <div class="min-w-0 flex-1">
-                      <div class="flex items-center gap-1.5">
-                        <span class="truncate text-sm font-semibold">{{ item.name }}</span>
-                        <span v-if="isActive(item)" class="w-2 h-2 rounded-full bg-emerald-500 shrink-0" title="Active personality"></span>
-                      </div>
-                      <p class="text-[11px] text-gray-500 truncate">{{ item.description || item.category || item.handbag_name }}</p>
-                    </div>
-                  </button>
-                </div>
-              </section>
-            </div>
-          </div>
-          <div class="px-4 py-2 border-t border-gray-200 dark:border-gray-800 text-[10px] text-gray-400 flex justify-between">
-            <span>{{ visibleCatalogCount }} shown</span>
-            <span class="flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> Active</span>
-          </div>
-        </aside>
-
         <main class="flex-1 flex flex-col min-w-0 min-h-0 bg-white dark:bg-gray-900">
           <div v-if="selectedHandbag" class="shrink-0 px-4 py-3 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900">
             <div class="flex items-center gap-3">
@@ -1102,7 +879,7 @@ onMounted(() => {
                   :class="activeTab === tab ? 'border-blue-500 text-blue-600 dark:text-blue-400' : 'border-transparent text-gray-500 hover:text-gray-800 dark:hover:text-gray-200'"
                 >
                   {{ tab }}
-                  <span v-if="(tab === 'SOUL' && soulDirty) || (tab === 'Skills' && skillDirty) || (tab === 'Tools' && toolDirty) || (tab === 'Metadata' && identityDirty)" class="absolute top-2 right-1 w-1.5 h-1.5 rounded-full bg-amber-500"></span>
+                  <span v-if="(tab === 'SOUL' && soulDirty) || (tab === 'Metadata' && identityDirty)" class="absolute top-2 right-1 w-1.5 h-1.5 rounded-full bg-amber-500"></span>
                 </button>
               </nav>
               <span class="hidden md:block text-[10px] text-gray-400 pr-2">{{ detail.skills?.length || 0 }} skills · {{ detail.tools?.length || 0 }} tools</span>
@@ -1177,53 +954,71 @@ onMounted(() => {
               </section>
 
               <template v-else-if="activeTab === 'Skills' || activeTab === 'Tools'">
+                <!-- Bundle (folder) list -->
                 <div class="w-48 sm:w-56 shrink-0 border-r border-gray-200 dark:border-gray-800 flex flex-col bg-gray-50 dark:bg-gray-800/30 min-h-0">
                   <div class="p-3 border-b border-gray-200 dark:border-gray-800">
                     <div class="flex justify-between items-center gap-2">
                       <div>
                         <h3 class="text-xs font-bold uppercase tracking-wider text-gray-500">{{ activeTab }}</h3>
-                        <p class="text-[10px] text-gray-400 mt-0.5">{{ activeTab === 'Skills' ? 'Reusable instructions' : 'Executable capabilities' }}</p>
+                        <p class="text-[10px] text-gray-400 mt-0.5">{{ activeTab === 'Skills' ? 'Skills & references' : 'Toolsets & helpers' }}</p>
                       </div>
-                      <button v-if="activeTab === 'Skills' ? canEditSkills(selectedHandbag) : canEditTools(selectedHandbag)" @click="activeTab === 'Skills' ? startNewSkill() : startNewTool()" class="btn btn-secondary btn-sm px-2 text-xs"><IconPlus class="w-3.5 h-3.5" /> New</button>
+                      <button
+                        v-if="activeTab === 'Skills' ? canEditSkills(selectedHandbag) : canEditTools(selectedHandbag)"
+                        @click="createBundle"
+                        class="btn btn-secondary btn-sm px-2 text-xs"
+                        title="Create bundle"
+                      ><IconPlus class="w-3.5 h-3.5" /> New</button>
                     </div>
                   </div>
                   <div class="flex-1 overflow-y-auto p-2 min-h-0">
-                    <template v-if="activeTab === 'Skills'">
-                      <div v-for="skill in (detail.skills || [])" :key="skill" @click="selectSkill(skill)" class="group px-3 py-2 text-sm cursor-pointer rounded-lg hover:bg-gray-200 dark:hover:bg-gray-700 flex items-center justify-between gap-1" :class="{ 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 font-medium': activeSkillName === skill && !isNewSkill }">
-                        <span class="truncate">{{ skill }}</span>
-                        <button v-if="canEditSkills(selectedHandbag)" @click.stop="deleteSkill(skill)" class="opacity-0 group-hover:opacity-100 p-0.5 text-gray-400 hover:text-red-500 shrink-0" title="Delete skill"><IconTrash class="w-3.5 h-3.5" /></button>
-                      </div>
-                      <p v-if="!detail.skills?.length" class="p-3 text-xs text-gray-400 italic">No skills attached yet.</p>
-                    </template>
+                    <div v-if="isLoadingBundles" class="p-3 text-center text-xs text-gray-500"><IconAnimateSpin class="w-4 h-4 animate-spin mx-auto" /></div>
                     <template v-else>
-                      <div v-for="tool in (detail.tools || [])" :key="tool" @click="selectTool(tool)" class="group px-3 py-2 text-sm cursor-pointer rounded-lg hover:bg-gray-200 dark:hover:bg-gray-700 flex items-center justify-between gap-1" :class="{ 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 font-medium': activeToolName === tool && !isNewTool }">
-                        <span class="truncate">{{ tool }}</span>
-                        <button v-if="canEditTools(selectedHandbag)" @click.stop="deleteTool(tool)" class="opacity-0 group-hover:opacity-100 p-0.5 text-gray-400 hover:text-red-500 shrink-0" title="Delete tool"><IconTrash class="w-3.5 h-3.5" /></button>
+                      <div
+                        v-for="bundle in bundles"
+                        :key="bundle.name"
+                        @click="selectBundle(bundle)"
+                        class="group px-3 py-2 text-sm cursor-pointer rounded-lg flex items-center gap-2"
+                        :class="activeBundleName === bundle.name ? 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 font-medium' : 'hover:bg-gray-200 dark:hover:bg-gray-700'"
+                      >
+                        <IconFolder class="w-4 h-4 shrink-0 text-amber-500" />
+                        <span class="truncate flex-1">{{ bundle.name }}</span>
+                        <div v-if="canMutateBundles" class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 shrink-0">
+                          <button @click.stop="renameBundle(bundle)" class="p-1 text-gray-400 hover:text-blue-600 dark:hover:text-blue-400" title="Rename"><IconPencil class="w-3.5 h-3.5" /></button>
+                          <button @click.stop="deleteBundle(bundle)" class="p-1 text-gray-400 hover:text-red-500" title="Delete"><IconTrash class="w-3.5 h-3.5" /></button>
+                        </div>
+                        <span class="text-[9px] uppercase font-bold px-1 rounded" :class="bundle.kind === 'folder' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300' : 'bg-gray-200 text-gray-500 dark:bg-gray-700'">{{ bundle.kind }}</span>
                       </div>
-                      <p v-if="!detail.tools?.length" class="p-3 text-xs text-gray-400 italic">No tools attached yet.</p>
+                      <p v-if="!bundles.length" class="p-3 text-xs text-gray-400 italic">No {{ activeTab.toLowerCase() }} yet.</p>
                     </template>
                   </div>
                   <div v-if="activeTab === 'Skills' && canEditSkills(selectedHandbag)" class="p-2 border-t border-gray-200 dark:border-gray-800 space-y-1.5">
-                    <button @click="skillImportInput?.click()" class="btn btn-secondary btn-sm w-full text-xs">Import SKILL.md</button>
-                    <input ref="skillImportInput" type="file" accept=".md,text/markdown" class="hidden" @change="handleSkillFileImport" />
                     <button @click="openLibraryPicker" class="btn btn-secondary btn-sm w-full text-xs">Browse Library</button>
                   </div>
-                  <div v-if="activeTab === 'Tools' && !allowUserTools" class="p-3 border-t border-gray-200 dark:border-gray-800 text-[10px] text-amber-600 dark:text-amber-400">Tool editing is disabled by your administrator. Use external MCP servers instead.</div>
+                  <div v-if="activeTab === 'Tools' && !allowUserTools" class="p-3 border-t border-gray-200 dark:border-gray-800 text-[10px] text-amber-600 dark:text-amber-400">Tools can only be created or edited by administrators. Use external MCP servers to add capabilities.</div>
                 </div>
 
                 <section class="flex-1 flex flex-col min-w-0 min-h-0">
-                  <div class="shrink-0 p-2 border-b border-gray-200 dark:border-gray-800 flex items-center justify-between gap-2">
-                    <div class="flex items-center gap-2 min-w-0">
-                      <span class="text-sm font-medium text-gray-700 dark:text-gray-300 truncate">{{ (activeTab === 'Skills' ? isNewSkill : isNewTool) ? `New ${activeTab.slice(0, -1)}` : (activeTab === 'Skills' ? activeSkillName : activeToolName) || `Select a ${activeTab.slice(0, -1).toLowerCase()}` }}</span>
-                      <input v-if="(activeTab === 'Skills' ? isNewSkill : isNewTool)" v-model="newNameInput" :placeholder="activeTab === 'Skills' ? 'skill.md' : 'tool.py'" class="input-field text-xs px-2 py-1 h-7 w-36" />
-                    </div>
-                    <div class="flex items-center gap-2 shrink-0">
-                      <button v-if="activeTab === 'Skills' && !isNewSkill && activeSkillName && canEditSkills(selectedHandbag)" @click="exportSkillToLibrary" class="btn btn-secondary btn-sm text-xs hidden sm:inline-flex">Export to Library</button>
-                      <button @click="activeTab === 'Skills' ? saveSkill() : saveTool()" :disabled="isSavingContent || !(activeTab === 'Skills' ? skillDirty : toolDirty) || (activeTab === 'Skills' ? !canEditSkills(selectedHandbag) : !canEditTools(selectedHandbag))" class="btn btn-primary btn-sm text-xs"><IconCheckCircle class="w-4 h-4 mr-1" /> {{ (activeTab === 'Skills' ? skillDirty : toolDirty) ? 'Save' : 'Saved' }}</button>
-                    </div>
-                  </div>
-                  <div class="flex-1 relative min-h-0">
-                    <CodeMirrorEditor v-model="editorContent" :language="activeTab === 'Tools' ? 'python' : 'markdown'" class="absolute inset-0" :read-only="activeTab === 'Skills' ? !canEditSkills(selectedHandbag) : !canEditTools(selectedHandbag)" />
+                  <PersonalityAssetTree
+                    v-if="activeBundleName"
+                    :key="`${activeTab}-${activeBundleName}-${bundleReloadKey}`"
+                    :kind="activeTab === 'Skills' ? 'skills' : 'tools'"
+                    :scope="selectedHandbag.scope"
+                    :handbag-name="selectedHandbag.handbag_name"
+                    :owner-id="selectedHandbag.owner_id ?? null"
+                    :bundle-name="activeBundleName"
+                    :can-edit="canEditActiveBundle"
+                    @deleted="handleBundleDeleted"
+                  />
+                  <div v-else class="flex-1 flex flex-col items-center justify-center text-center p-8 text-gray-400">
+                    <IconCode v-if="activeTab === 'Tools'" class="w-12 h-12 mb-3 text-gray-300 dark:text-gray-600" />
+                    <IconFolder v-else class="w-12 h-12 mb-3 text-gray-300 dark:text-gray-600" />
+                    <h3 class="text-sm font-semibold text-gray-600 dark:text-gray-300">Select a {{ activeTab === 'Skills' ? 'skill' : 'toolset' }}</h3>
+                    <p class="text-xs mt-1 max-w-xs">Each {{ activeTab === 'Skills' ? 'skill is a folder with a SKILL.md entry point plus optional references and scripts' : 'toolset is a folder with a TOOLS.py entry point plus optional helper files' }}.</p>
+                    <button
+                      v-if="activeTab === 'Skills' ? canEditSkills(selectedHandbag) : canEditTools(selectedHandbag)"
+                      @click="createBundle"
+                      class="btn btn-primary btn-sm text-xs mt-4"
+                    ><IconPlus class="w-3.5 h-3.5 mr-1" /> New {{ activeTab === 'Skills' ? 'Skill' : 'Toolset' }}</button>
                   </div>
                 </section>
               </template>
@@ -1269,11 +1064,11 @@ onMounted(() => {
                 <span class="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Current target</span>
                 <span v-if="activeResource" class="px-2 py-0.5 rounded-full bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 text-[10px] font-bold">{{ activeResource.label }}</span>
               </div>
-              <p class="text-xs text-gray-500 mt-2 leading-relaxed">{{ activeResource?.hint || 'Open Soul, Skills, or Tools to generate content with AI. Metadata and databases are not AI editor targets.' }}</p>
+              <p class="text-xs text-gray-500 mt-2 leading-relaxed">{{ activeResource?.hint || 'Open the Soul tab to generate content with AI. Skills, tools, metadata, and databases are edited directly.' }}</p>
             </div>
             <div>
               <label class="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1.5">What should the AI do?</label>
-              <textarea v-model="aiPrompt" rows="5" class="input-field w-full text-sm resize-none" :placeholder="activeResource ? 'e.g. Make the tone concise and add a verification checklist…' : 'Open an editable content tab first.'" :disabled="!activeResource || !canEditActiveResource"></textarea>
+              <textarea v-model="aiPrompt" rows="5" class="input-field w-full text-sm resize-none" :placeholder="activeResource ? 'e.g. Make the tone concise and add a verification checklist…' : 'Open the Soul tab first.'" :disabled="!activeResource || !canEditActiveResource"></textarea>
             </div>
             <button @click="applyPromptToActiveResource" :disabled="!aiPrompt.trim() || isGenerating || !activeResource || !canEditActiveResource" class="btn btn-primary w-full text-sm justify-center">
               <IconSparkles v-if="!isGenerating" class="w-4 h-4 mr-2" /><IconAnimateSpin v-else class="w-4 h-4 mr-2 animate-spin" />
@@ -1290,7 +1085,34 @@ onMounted(() => {
       <PersonalityEditorModal v-if="showEditor" :personality="editorHandbag" @close="closeEditor" @saved="handleEditorSaved" />
 
       <Teleport to="body">
-        <div v-if="showLibraryPicker" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" @click.self="showLibraryPicker = false">
+        <!-- Internal name modal for creating / renaming a skill or toolset -->
+      <div v-if="bundleNameModal.open" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" @click.self="bundleNameModal.open = false">
+        <div class="w-full max-w-sm rounded-2xl shadow-2xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700" @keydown.enter="submitBundleName">
+          <div class="px-5 py-4 border-b border-gray-200 dark:border-gray-700">
+            <h3 class="text-sm font-semibold text-gray-800 dark:text-gray-100">{{ bundleNameModal.title }}</h3>
+            <p class="text-[11px] text-gray-500 mt-0.5">{{ bundleNameModal.label }}</p>
+          </div>
+          <div class="px-5 py-4">
+            <input
+              v-model="bundleNameModal.value"
+              type="text"
+              autofocus
+              @keyup.enter="submitBundleName"
+              placeholder="e.g. math_algebra"
+              class="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900 text-gray-800 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+            <p class="text-[10px] text-gray-400 mt-1.5">This becomes the folder name. Only letters, numbers, dashes and underscores are recommended.</p>
+          </div>
+          <div class="px-5 py-3 border-t border-gray-200 dark:border-gray-700 flex justify-end gap-2">
+            <button class="btn btn-secondary btn-sm text-xs" @click="bundleNameModal.open = false">Cancel</button>
+            <button class="btn btn-primary btn-sm text-xs" :disabled="!bundleNameModal.value.trim()" @click="submitBundleName">
+              {{ bundleNameModal.mode === 'create' ? 'Create' : 'Rename' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="showLibraryPicker" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" @click.self="showLibraryPicker = false">
           <div class="w-full max-w-md bg-white dark:bg-gray-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[80vh]">
             <div class="flex items-center justify-between px-4 py-3 border-b border-gray-200 dark:border-gray-700">
               <div><h3 class="text-sm font-semibold">Import Skill from Library</h3><p class="text-[11px] text-gray-500 mt-0.5">Add a reusable skill to {{ selectedHandbag?.name }}.</p></div>
@@ -1315,3 +1137,6 @@ onMounted(() => {
     </template>
   </PageViewLayout>
 </template>
+</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>

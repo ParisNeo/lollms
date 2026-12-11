@@ -265,9 +265,11 @@ def build_discussions_router():
                     disc_id = disc_data['id']
                     metadata = _parse_meta(disc_data)
                     # Voice-project workspaces (Text Visualizer / Meeting Memo)
-                    # live in their own Voices Studio space — never surface them
-                    # in the standard chat discussion list.
+                    # and comic-book projects live in their own studio spaces —
+                    # never surface them in the standard chat discussion list.
                     if metadata.get("voice_project_kind"):
+                        continue
+                    if metadata.get("comic_project_kind"):
                         continue
                     is_shared_by_me = disc_id in owned_shared_ids
                     has_art = bool(metadata.get("has_artefacts", False))

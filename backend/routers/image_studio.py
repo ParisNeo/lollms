@@ -189,7 +189,13 @@ async def get_user_images(
     current_user: UserAuthDetails = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ):
-    query = db.query(UserImage).filter(UserImage.owner_user_id == current_user.id)
+    # Images generated inside a discussion workspace (e.g. Character Studio)
+    # are tagged with a discussion_id and live in that workspace's data zone.
+    # They must NOT leak into the global Image Studio gallery.
+    query = db.query(UserImage).filter(
+        UserImage.owner_user_id == current_user.id,
+        UserImage.discussion_id == None
+    )
 
     if album_id:
         if album_id == 'none':

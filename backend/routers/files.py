@@ -427,12 +427,16 @@ async def fetch_web_content_for_staging(
 ):
     """Scrapes a web page URL and returns clean markdown for staging."""
     _validate_url(payload.url)
+    # Lazy import: scrapemaster.core runs pipmaster.ensure_packages() at import
+    # time, which fails (Errno 13) on a venv the service user cannot write to.
+    # Guard it so the endpoint degrades gracefully instead of 500-ing / spamming.
     try:
         from scrapemaster import ScrapeMaster
-    except ImportError:
-        import pipmaster as pm
-        pm.install("ScrapeMaster")
-        from scrapemaster import ScrapeMaster
+    except Exception as ex:  # ImportError or pipmaster install failure
+        raise HTTPException(
+            status_code=503,
+            detail=f"Web scraping is unavailable on this server (ScrapeMaster not installed: {type(ex).__name__})."
+        )
 
     try:
         scraper = ScrapeMaster(payload.url, strategy=["selenium", "beautifulsoup"], headless=True)

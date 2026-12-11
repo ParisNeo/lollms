@@ -32,6 +32,41 @@ try:
 except ImportError:
     MOVIEPY_AVAILABLE = False
 
+
+def _store_asset_in_discussion_workspace(
+    task: Task,
+    discussion,
+    source_path: Path,
+    prompt: Optional[str],
+) -> None:
+    """
+    Copy a generated image file INTO the discussion's own workspace and register
+    it as a FILE artefact.
+
+    Character projects are LollmsDiscussions with a dedicated ``workspace_path``
+    (see ``character_studio.create_project``). ``import_file(mode="as_is")``
+    reads the source PNG (already written to the global user-images pool so the
+    id-based thumbnail endpoint keeps working) and materializes a real copy in
+    the discussion's ``workspace_data`` plus an artefact record — so every
+    generated asset lives with the project, not solely in the global pool.
+    Failures are logged and swallowed: workspace mirroring must never break
+    image generation.
+    """
+    if discussion is None:
+        return
+    if not discussion.get_workspace_data_path():
+        return
+    try:
+        discussion.import_file(
+            path=str(source_path),
+            mode="as_is",
+            title=Path(source_path).stem,
+            activate=False,
+        )
+        discussion.commit()
+    except Exception as exc:
+        task.log(f"Could not store asset in discussion workspace: {exc}", "WARNING")
+
 def _generate_image_task(task: Task, username: str, discussion_id: str, prompt: str, negative_prompt: str, width: Optional[int], height: Optional[int], generation_params: dict, parent_message_id: Optional[str] = None):
     # ... (existing code for _generate_image_task remains the same)
     task.log("Starting image generation task...")
@@ -179,6 +214,46 @@ def _image_studio_generate_task(task: Task, username: str, request_data: dict):
         generation_params.pop('model', None)
         n_images = generation_params.pop('n', 1)
         size_str = generation_params.pop('size', "1024x1024")
+        # When the caller supplies a discussion_id (e.g. Character Studio), the
+        # generated images are tagged with that discussion_id so they belong to
+        # that workspace (and are hidden from the global Image Studio gallery).
+        # The pixel files stay on disk as normal image assets — no base64 copy is
+        # injected into the discussion data zone.
+        target_discussion_id = generation_params.pop('discussion_id', None)
+        target_discussion = None
+        if target_discussion_id:
+            target_discussion = get_user_discussion(username, target_discussion_id)
+            if not target_discussion:
+                task.log(f"Discussion '{target_discussion_id}' not found; images will be unassigned.", "WARNING")
+                target_discussion_id = None
+
+        # Character-consistency conditioning: when the caller supplies existing
+        # images as references, condition the generation on them via the TTI
+        # binding's ``edit_image`` (img2img / init-image path), which every
+        # binding implements. This keeps a character's design stable across
+        # slots (full-body -> close-up -> poses -> turnaround) instead of
+        # re-imagining it from the text prompt alone.
+        reference_image_ids = generation_params.pop('reference_image_ids', None) or []
+        try:
+            reference_strength = float(generation_params.pop('reference_strength', 0.65))
+        except (TypeError, ValueError):
+            reference_strength = 0.65
+
+        reference_images_b64: List[str] = []
+        for image_id in reference_image_ids:
+            image_record = db.query(UserImage).filter(
+                UserImage.id == image_id,
+                UserImage.owner_user_id == user.id,
+            ).first()
+            if not image_record:
+                continue
+            ref_path = user_images_path / image_record.filename
+            if ref_path.is_file():
+                with open(ref_path, "rb") as ref_file:
+                    reference_images_b64.append(base64.b64encode(ref_file.read()).decode('utf-8'))
+        use_reference_conditioning = bool(reference_images_b64)
+        if use_reference_conditioning:
+            task.log(f"Conditioning on {len(reference_images_b64)} reference image(s) (strength={reference_strength}).")
         
         try:
             if isinstance(size_str, str) and 'x' in size_str:
@@ -199,9 +274,29 @@ def _image_studio_generate_task(task: Task, username: str, request_data: dict):
                 task.log("Task cancelled by user.", "WARNING")
                 break
             task.log(f"Generating image {i+1}/{n_images}...")
-            
-            image_bytes = lc.tti.generate_image(**generation_params)
-            
+
+            image_bytes = None
+            if use_reference_conditioning:
+                # img2img-style conditioning on the character's existing art.
+                # ``images`` is passed as a list, matching the proven edit path
+                # in ``_image_studio_edit_task`` (every binding handles lists).
+                try:
+                    image_bytes = lc.tti.edit_image(
+                        images=reference_images_b64,
+                        prompt=generation_params.get('prompt', ''),
+                        negative_prompt=generation_params.get('negative_prompt', ''),
+                        width=generation_params.get("width"),
+                        height=generation_params.get("height"),
+                        strength=reference_strength,
+                    )
+                except Exception as ref_err:
+                    # Never let inconsistent reference support break generation;
+                    # fall back to plain text-to-image for this frame.
+                    task.log(f"Reference conditioning failed ({ref_err}); falling back to text-to-image.", "WARNING")
+                    image_bytes = None
+            if not image_bytes:
+                image_bytes = lc.tti.generate_image(**generation_params)
+
             if not image_bytes:
                 task.log(f"Image {i+1} generation failed (empty response).", "ERROR")
                 continue
@@ -221,11 +316,19 @@ def _image_studio_generate_task(task: Task, username: str, request_data: dict):
                 width=generation_params.get("width"),
                 height=generation_params.get("height"),
                 seed=generation_params.get("seed"),
-                generation_params=generation_params
+                generation_params=generation_params,
+                discussion_id=target_discussion_id,
             )
             db.add(new_image)
             db.commit()
             db.refresh(new_image)
+
+            # Mirror the asset into the discussion's own workspace so every
+            # generated image lives with the character project (file + artefact),
+            # not only in the global user-images pool.
+            _store_asset_in_discussion_workspace(
+                task, target_discussion, file_path, request_data.get('prompt')
+            )
 
             generated_images_data.append(json.loads(UserImagePublic.from_orm(new_image).model_dump_json()))
             
@@ -258,7 +361,15 @@ def _image_studio_edit_task(task: Task, username: str, request_data: dict):
             else:
                 raise Exception("No active TTI binding found to determine a default for editing.")
 
-        runtime_params = {k: v for k, v in request_data.items() if k not in ['model', 'image_ids', 'base_image_b64']}
+        # ``discussion_id`` (when supplied, e.g. by Character Studio) is a
+        # storage-routing hint, not an image-edit parameter, so keep it out of
+        # the params forwarded to the TTI binding.
+        edit_discussion_id = request_data.get('discussion_id')
+        edit_discussion = get_user_discussion(username, edit_discussion_id) if edit_discussion_id else None
+        runtime_params = {
+            k: v for k, v in request_data.items()
+            if k not in ['model', 'image_ids', 'base_image_b64', 'discussion_id']
+        }
 
         # Clean optional mask
         if 'mask' in runtime_params:
@@ -349,11 +460,19 @@ def _image_studio_edit_task(task: Task, username: str, request_data: dict):
             width=request_data.get("width"),
             height=request_data.get("height"),
             seed=request_data.get("seed"),
-            generation_params=runtime_params
+            generation_params=runtime_params,
+            discussion_id=edit_discussion_id,
         )
         db.add(new_image)
         db.commit()
         db.refresh(new_image)
+
+        # Mirror the edited asset into the discussion's own workspace (file +
+        # IMAGE artefact) so it lives with the project, not only in the global
+        # user-images pool.
+        _store_asset_in_discussion_workspace(
+            task, edit_discussion, file_path, request_data.get('prompt')
+        )
 
         task.log("Image editing completed and saved.")
         task.set_progress(100)

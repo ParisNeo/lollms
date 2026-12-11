@@ -12,18 +12,31 @@ from backend.discussion import get_user_discussion
 from backend.session import get_user_lollms_client
 from backend.task_manager import Task
 
-try:
-    from scrapemaster import ScrapeMaster
-except ImportError:
+# ScrapeMaster is imported lazily to avoid triggering its import-time
+# ``pipmaster.ensure_packages([...])`` call (which tries to pip-install into the
+# active virtualenv). On a service deployment where the venv is owned by the
+# installing user but the app runs as an unprivileged user, that write fails
+# with "Errno 13". A lazy, cached import keeps task startup clean and degrades
+# gracefully when scraping is unavailable.
+ScrapeMaster = None
+_scrapemaster_import_error = None
+
+
+def _get_scrapemaster():
+    """Lazily import and cache ScrapeMaster; returns None if unavailable."""
+    global ScrapeMaster, _scrapemaster_import_error
+    if ScrapeMaster is not None:
+        return ScrapeMaster
+    if _scrapemaster_import_error is not None:
+        return None
     try:
-        import pipmaster as pm
-        print("ScrapeMaster not installed. Installing it for you.")
-        pm.install("ScrapeMaster")
-        from scrapemaster import ScrapeMaster
-    except Exception as ex:
-        traceback.print_exc()
-        print("Couldn't install ScrapeMaster. Please install it manually (`pip install ScrapeMaster`)")
-        ScrapeMaster = None
+        from scrapemaster import ScrapeMaster as _ScrapeMaster
+        ScrapeMaster = _ScrapeMaster
+        return ScrapeMaster
+    except Exception as ex:  # ImportError or pipmaster install failure
+        _scrapemaster_import_error = ex
+        print(f"ScrapeMaster unavailable (web scraping disabled): {type(ex).__name__}: {ex}")
+        return None
 
 def _map_artefact_for_ui_local(art: dict, discussion_id: str = None) -> dict:
     """
@@ -234,10 +247,11 @@ def _import_artefact_from_url_task(task: Task, username: str, discussion_id: str
             scraped_content = ""
 
             # Strategy 1: ScrapeMaster
-            if ScrapeMaster:
+            _scraper_cls = _get_scrapemaster()
+            if _scraper_cls:
                 try:
                     task.log("Attempting ScrapeMaster extraction...")
-                    scraper = ScrapeMaster(clean_url, strategy=["beautifulsoup", "selenium"], headless=True)
+                    scraper = _scraper_cls(clean_url, strategy=["beautifulsoup", "selenium"], headless=True)
                     if hasattr(scraper, "scrape_markdown"):
                         scraped_content = scraper.scrape_markdown()
                     elif hasattr(scraper, "scrape_all"):

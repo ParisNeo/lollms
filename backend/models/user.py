@@ -100,10 +100,33 @@ class UserPasswordResetAdmin(BaseModel):
     new_password: str
 
 class AdminUserUpdate(BaseModel):
+    """Payload for the admin single-user editor.
+
+    The base model only declares the role/status fields, but the admin editor
+    also tweaks model pointers, the landing page and any capability flag. We
+    therefore declare the non-boolean core fields explicitly (for validation and
+    OpenAPI docs) and allow extra keys so capability flags flow through to the
+    endpoint's guarded ``setattr`` loop without a 422.
+    """
+    model_config = ConfigDict(extra="allow")
+
     is_admin: Optional[bool] = None
     is_moderator: Optional[bool] = None
     status: Optional[str] = None
     is_active: Optional[bool] = None
+
+    # Model pointers / core assignments.
+    lollms_model_name: Optional[str] = None
+    tti_binding_model_name: Optional[str] = None
+    tts_binding_model_name: Optional[str] = None
+    stt_binding_model_name: Optional[str] = None
+    ttv_binding_model_name: Optional[str] = None
+    safe_store_vectorizer: Optional[str] = None
+    llm_ctx_size: Optional[int] = None
+
+    # Landing behaviour.
+    first_page: Optional[str] = None
+    last_discussion_id: Optional[str] = None
 
 class BatchUsersSettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="allow")

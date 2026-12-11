@@ -91,13 +91,67 @@ try:
 except ImportError:
     google_build = None
 
-from scrapemaster import ScrapeMaster
+# ScrapeMaster is imported lazily (see ``_get_scrapemaster``) because its
+# ``scrapemaster.core`` module runs a pipmaster ``ensure_packages([...])``
+# call at *import time*. Importing it eagerly at module top-level means every
+# application startup attempts to pip-install 17 packages into the active
+# virtualenv. On a service-managed deployment (e.g. venv created by the
+# installing user but the app run by an unprivileged "lollms" user) that write
+# fails with "Errno 13: Permission denied", spamming the logs on every boot
+# and request. Lazy import keeps startup clean; the install attempt then only
+# happens if/when web scraping is actually used, and failures degrade
+# gracefully instead of aborting.
+ScrapeMaster = None
+_scrapemaster_import_error: Optional[Exception] = None
+
+
+def _get_scrapemaster():
+    """Lazily import and cache the ``ScrapeMaster`` class.
+
+    Returns ``None`` if the dependency is unavailable. The first failed import
+    is remembered so we do not retry (and re-trigger pipmaster) on every call.
+    """
+    global ScrapeMaster, _scrapemaster_import_error
+    if ScrapeMaster is not None:
+        return ScrapeMaster
+    if _scrapemaster_import_error is not None:
+        return None
+    try:
+        from scrapemaster import ScrapeMaster as _ScrapeMaster
+        ScrapeMaster = _ScrapeMaster
+        return ScrapeMaster
+    except Exception as ex:  # ImportError or pipmaster install failure
+        _scrapemaster_import_error = ex
+        ASCIIColors.warning(
+            f"ScrapeMaster unavailable (web scraping disabled): {type(ex).__name__}: {ex}"
+        )
+        return None
+
 
 # Create a thread pool for blocking operations
 executor = ThreadPoolExecutor(max_workers=50)
 
 
-import pipmaster as pm
+def _safe_ensure_packages(*packages: str) -> bool:
+    """Best-effort runtime dependency ensure via pipmaster.
+
+    Returns True when the packages are importable afterwards. Never raises:
+    a closed/locked venv (e.g. an unprivileged service user running a venv
+    created by the installing user) must not turn an optional search feature
+    into an exception. This mirrors the reality that pipmaster's own
+    ``ensure_packages`` prints a warning but cannot write to a read-only
+    site-packages directory.
+    """
+    try:
+        import pipmaster as _pm
+        _pm.ensure_packages(list(packages))
+        return True
+    except Exception as ex:
+        ASCIIColors.warning(
+            f"Optional dependency install skipped for {packages!r}: {type(ex).__name__}: {ex}. "
+            "Install them manually into the virtualenv if this feature is needed."
+        )
+        return False
 
 
 # Helper functions
@@ -846,7 +900,7 @@ def perform_google_search(query: str, api_key: str, cse_id: str) -> List[Dict[st
     except Exception: return []
 
 def perform_wikipedia_search(query: str) -> List[Dict[str, str]]:
-    pm.ensure_packages(["wikipedia-api", "wikipedia"])
+    _safe_ensure_packages("wikipedia-api", "wikipedia")
     import wikipediaapi
     import wikipedia
     wiki = wikipediaapi.Wikipedia('LollmsWebAgent/1.0', 'en')
@@ -884,7 +938,7 @@ def perform_search_single(query: str, provider: str, user: DBUser) -> List[Dict[
         return perform_google_search(actual_query, google_api_key, google_cse_id)
     
     if base_provider == "duckduckgo" or base_provider in site_map:
-        pm.ensure_packages("duckduckgo_search")
+        _safe_ensure_packages("duckduckgo_search")
         try:
             from duckduckgo_search import DDGS
             with DDGS() as ddgs:
@@ -1612,8 +1666,11 @@ def build_llm_generation_router(router: APIRouter):
                 results = perform_multi_search(query, active_providers, user_proxy)
                 if results:
                     scraped =[]
-                    scraper = ScrapeMaster()
+                    scraper_cls = _get_scrapemaster()
+                    scraper = scraper_cls() if scraper_cls else None
                     for res in results[:3]:
+                        if scraper is None:
+                            break
                         try:
                             c = scraper.scrape(res['link'])
                             if c and len(c.strip()) > 500:
@@ -1652,7 +1709,10 @@ def build_llm_generation_router(router: APIRouter):
                 from backend.security import validate_url
                 try:
                     validate_url(url)
-                    scraper = ScrapeMaster()
+                    scraper_cls = _get_scrapemaster()
+                    if scraper_cls is None:
+                        return {"success": False, "error": "Web scraping is unavailable on this server (ScrapeMaster dependency not installed)."}
+                    scraper = scraper_cls()
                     scraped_content = scraper.scrape(url)
                     if not scraped_content or len(scraped_content.strip()) < 50:
                         return {"success": False, "error": "No readable text could be extracted from the target URL."}

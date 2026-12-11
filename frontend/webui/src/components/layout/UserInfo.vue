@@ -53,6 +53,8 @@ const isArtefactsStudioActive = computed(() => route.path.startsWith('/artefacts
 const isNewsStudioActive = computed(() => route.path.startsWith('/news'));
 const isNotebooksActive = computed(() => route.path.startsWith('/notebooks') || route.path.startsWith('/notebook-studio'));
 const isImageStudioActive = computed(() => route.path.startsWith('/image-studio'));
+const isCharacterStudioActive = computed(() => route.path.startsWith('/character-studio'));
+const isComicStudioActive = computed(() => route.path.startsWith('/comic-studio'));
 const isVoicesStudioActive = computed(() => route.path.startsWith('/voices-studio'));
 const isPersonalityStudioActive = computed(() => route.path.startsWith('/personality-studio'));
 const isDataStoresActive = computed(() => route.path.startsWith('/datastores'));
@@ -292,6 +294,24 @@ const vOnClickOutside = {
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Image Studio</span>
                                     <span class="text-[10px] opacity-60">Visual Creation</span>
+                                </div>
+                            </router-link>
+
+                            <!-- Character Studio -->
+                            <router-link v-if="isTtiConfigured" to="/character-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isCharacterStudioActive}">
+                                <IconUserCircle class="h-5 w-5 text-purple-500 shrink-0" />
+                                <div class="flex flex-col text-left min-w-0">
+                                    <span class="font-bold truncate">Character Studio</span>
+                                    <span class="text-[10px] opacity-60">Consistent Character Design</span>
+                                </div>
+                            </router-link>
+
+                            <!-- Comic Book Studio -->
+                            <router-link v-if="isTtiConfigured" to="/comic-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isComicStudioActive}">
+                                <IconBookOpen class="h-5 w-5 text-indigo-500 shrink-0" />
+                                <div class="flex flex-col text-left min-w-0">
+                                    <span class="font-bold truncate">Comic Book Studio</span>
+                                    <span class="text-[10px] opacity-60">Storyboards & Comic Pages</span>
                                 </div>
                             </router-link>
 

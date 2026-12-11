@@ -55,10 +55,28 @@ try:
 except ImportError:
     feedparser = None
 
-try:
-    from scrapemaster import ScrapeMaster
-except ImportError:
-    ScrapeMaster = None
+# ScrapeMaster is imported lazily to avoid triggering its import-time
+# ``pipmaster.ensure_packages([...])`` call (which tries to pip-install into the
+# active virtualenv). A lazy, cached import keeps module load clean and degrades
+# gracefully when scraping is unavailable.
+ScrapeMaster = None
+_scrapemaster_import_error = None
+
+
+def _get_scrapemaster():
+    """Lazily import and cache ScrapeMaster; returns None if unavailable."""
+    global ScrapeMaster, _scrapemaster_import_error
+    if ScrapeMaster is not None:
+        return ScrapeMaster
+    if _scrapemaster_import_error is not None:
+        return None
+    try:
+        from scrapemaster import ScrapeMaster as _ScrapeMaster
+        ScrapeMaster = _ScrapeMaster
+        return ScrapeMaster
+    except Exception as ex:
+        _scrapemaster_import_error = ex
+        return None
 
 def _send_moderation_dm(db: Session, bot_user: DBUser, target_user_id: int, content_snippet: str, reason: str):
     try:
@@ -552,13 +570,12 @@ def _research_and_post_task(task: Task, topic: str, user_instructions: str, requ
 
         # --- Scraper ---
         if "Scraper" in enabled_tools:
-            if ScrapeMaster:
-                urls = re.findall(r'(https?://[^\s]+)', topic + " " + user_instructions)
-                if urls:
-                    task.log(f"Tool: Scraper - Found {len(urls)} URLs to scrape.")
-                    try:
-                        scraper = ScrapeMaster()
-                        for url in urls[:2]: # Limit scraping
+            _scraper_cls = _get_scrapemaster()
+            if _scraper_cls:
+                try:
+                    scraper = _scraper_cls()
+                    if urls:
+                        for url in urls[:2]:  # Limit scraping
                             task.log(f"Tool: Scraper - Scraping {url}...")
                             try:
                                 content = scraper.scrape(url)
@@ -569,13 +586,13 @@ def _research_and_post_task(task: Task, topic: str, user_instructions: str, requ
                                     task.log(f"Tool: Scraper - Empty content from {url}", "WARNING")
                             except Exception as scrape_err:
                                 task.log(f"Tool: Scraper - Failed to scrape {url}: {scrape_err}", "WARNING")
-                    except Exception as e:
-                        task.log(f"Tool: Scraper - Error: {e}", "ERROR")
-                else:
-                    task.log("Tool: Scraper - No URLs found in prompt to scrape.")
+                    else:
+                        task.log("Tool: Scraper - No URLs found in prompt to scrape.")
+                except Exception as e:
+                    task.log(f"Tool: Scraper - Error: {e}", "ERROR")
             else:
                 task.log("Tool: Scraper - Library not available.", "WARNING")
-            
+
             current_progress += progress_per_tool
             task.set_progress(int(current_progress))
 

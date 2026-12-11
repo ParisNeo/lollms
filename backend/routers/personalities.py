@@ -47,6 +47,7 @@ from backend.personalities import (
     write_handbag_skill, write_handbag_tool, copy_skill_from_library, export_skill_to_library,
     _data_root,
 )
+from backend import personality_assets
 from backend.db.models.personality_share import PersonalityShareLink, UserPersonalityPreference
 from backend.models.personality import (
     PersonalityShareCreate, PersonalityShareOut,
@@ -110,13 +111,32 @@ class HandbagUpdate(BaseModel):
 
 class SkillCreate(BaseModel):
     name: str
-    content: str
+    # ``content`` is optional so "New Skill" can create an empty skill folder
+    # bundle from just a name (the entry SKILL.md is seeded server-side).
+    content: Optional[str] = ""
 
 class SkillFromLibrary(BaseModel):
     name: str
 
 class ToolUpdate(BaseModel):
     content: str
+
+class BundleCreate(BaseModel):
+    # ``name`` becomes a folder slug; ``entry_content`` seeds SKILL.md/TOOLS.py.
+    name: str
+    entry_content: Optional[str] = None
+
+class BundleRename(BaseModel):
+    # New folder slug for an existing skill/toolset bundle.
+    new_name: str
+
+class AssetFileWrite(BaseModel):
+    path: str
+    content: str
+
+class AssetFileCreate(BaseModel):
+    path: str
+    content: Optional[str] = ""
 
 class GenerateSkillRequest(BaseModel):
     prompt: str
@@ -946,6 +966,29 @@ def get_handbag_tool(
     path = resolve_handbag_path(scope, handbag_name, db_user, db=db)
     if not path:
         raise HTTPException(status_code=404, detail="Handbag not found")
+    # Folder-based toolsets expose TOOLS.py (or the first .py) as their body.
+    try:
+        bundle = personality_assets.resolve_bundle_dir(path, "tools", filename)
+    except personality_assets.AssetError:
+        bundle = None
+    if bundle is not None:
+        try:
+            if bundle.is_dir():
+                entry = bundle / "TOOLS.py"
+                if not entry.is_file():
+                    py_files = sorted(p for p in bundle.glob("*.py")
+                                      if p.is_file() and p.stem != "__init__")
+                    if not py_files:
+                        raise HTTPException(status_code=404, detail="Tool not found")
+                    entry = py_files[0]
+                # Merge the full file-tree manifest so the studio editor gets
+                # ``tree`` (not just the entry body); legacy callers still get
+                # ``content``.
+                manifest = personality_assets.describe_bundle(path, "tools", filename)
+                return {**manifest, "content": entry.read_text(encoding="utf-8")}
+            return {"content": bundle.read_text(encoding="utf-8")}
+        except personality_assets.AssetError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
     tool_file = path / "tools" / filename
     if not tool_file.is_file() or not tool_file.name.endswith(".py"):
         raise HTTPException(status_code=404, detail="Tool not found")
@@ -959,6 +1002,7 @@ def update_handbag_tool(
     db: Session = Depends(get_db)
 ):
     path = _studio_write_path(scope, handbag_name, db_user, db)
+    _enforce_tools_admin("personality_tools_editable", db_user)
     _enforce_capability(
         "personality_tools_editable",
         "Editing personality tools is disabled by the administrator.",
@@ -976,12 +1020,57 @@ def get_handbag_skill(
     path = resolve_handbag_path(scope, handbag_name, db_user, db=db)
     if not path:
         raise HTTPException(status_code=404, detail="Handbag not found")
+    # Folder-based skills serve SKILL.md as their body; legacy flat files keep
+    # resolving through the ``{skill_name}.md`` fallback.
+    try:
+        bundle = personality_assets.resolve_bundle_dir(path, "skills", skill_name)
+    except personality_assets.AssetError:
+        bundle = None
+    if bundle is not None:
+        if bundle.is_dir():
+            entry = bundle / "SKILL.md"
+            if not entry.is_file():
+                raise HTTPException(status_code=404, detail="Skill entry SKILL.md not found")
+            # Include the full file-tree manifest so the studio editor receives
+            # ``tree`` (not just the entry body). Legacy callers still get
+            # ``content`` because the manifest is merged on top of it.
+            manifest = personality_assets.describe_bundle(path, "skills", skill_name)
+            return {**manifest, "content": entry.read_text(encoding="utf-8")}
+        return {"content": bundle.read_text(encoding="utf-8")}
     skill_file = path / "skills" / skill_name
     if not skill_file.exists():
         skill_file = path / "skills" / f"{skill_name}.md"
     if not skill_file.is_file():
         raise HTTPException(status_code=404, detail="Skill not found")
     return {"content": skill_file.read_text(encoding="utf-8")}
+
+
+@personalities_router.delete("/studio/handbags/{scope}/{handbag_name}/skills/{skill_name}")
+def delete_handbag_skill(
+    scope: str, handbag_name: str, skill_name: str,
+    db_user: DBUser = Depends(get_current_db_user_from_token),
+    db: Session = Depends(get_db)
+):
+    path = _asset_handbag_path(scope, handbag_name, db_user, db,
+                               "personality_skills_editable")
+    try:
+        return personality_assets.delete_bundle(path, "skills", skill_name)
+    except personality_assets.AssetError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@personalities_router.delete("/studio/handbags/{scope}/{handbag_name}/tools/{filename}")
+def delete_handbag_tool(
+    scope: str, handbag_name: str, filename: str,
+    db_user: DBUser = Depends(get_current_db_user_from_token),
+    db: Session = Depends(get_db)
+):
+    path = _asset_handbag_path(scope, handbag_name, db_user, db,
+                               "personality_tools_editable")
+    try:
+        return personality_assets.delete_bundle(path, "tools", filename)
+    except personality_assets.AssetError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 @personalities_router.post("/studio/handbags/{scope}/{handbag_name}/skills")
@@ -995,6 +1084,15 @@ def create_handbag_skill(
         "personality_skills_editable",
         "Editing personality skills is disabled by the administrator.",
     )
+    # A name-only create (no content) is the "New Skill" flow: produce a proper
+    # folder bundle with a seeded SKILL.md. Callers that supply content keep the
+    # legacy flat-file behaviour.
+    if not (payload.content or "").strip():
+        entry_content = _default_entry_content("skills", payload.name)
+        try:
+            return personality_assets.create_bundle(path, "skills", payload.name, entry_content)
+        except personality_assets.AssetError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     write_handbag_skill(path, payload.name, payload.content)
     return {"status": "ok", "name": payload.name}
 
@@ -1221,6 +1319,220 @@ def add_skill_to_library(
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     return {"status": "ok", "name": skill_name}
+
+
+# ---------------------------------------------------------------------------
+# Folder-tree asset CRUD for skills (skills/<slug>/SKILL.md + references,
+# scripts) and toolsets (tools/<slug>/TOOLS.py + any supporting file).
+#
+# ``kind`` is the URL segment ("skills" or "tools"); the personality asset
+# helper validates it, so an unknown kind yields a 400 rather than a 500.
+# ---------------------------------------------------------------------------
+
+def _enforce_tools_admin(capability: str, db_user: DBUser) -> None:
+    """Tools (toolsets) may only be created/modified by administrators.
+
+    Skills remain editable by regular users (subject to the capability policy),
+    but toolsets can execute arbitrary Python, so they are admin-only regardless
+    of any capability toggle.
+    """
+    if capability == "personality_tools_editable" and not getattr(db_user, "is_admin", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can create or modify tools.",
+        )
+
+
+def _asset_handbag_path(scope: str, handbag_name: str, db_user: DBUser,
+                        db: Session, capability: str) -> Path:
+    """Resolve a writable handbag for a skill/toolset mutation."""
+    path = _studio_write_path(scope, handbag_name, db_user, db)
+    _enforce_tools_admin(capability, db_user)
+    _enforce_capability(
+        capability,
+        "Editing personality skills/tools is disabled by the administrator.",
+    )
+    return path
+
+
+def _asset_capability(kind: str) -> str:
+    return ("personality_skills_editable" if kind == "skills"
+            else "personality_tools_editable")
+
+
+def _validate_asset_kind(kind: str) -> None:
+    if kind not in personality_assets.ASSET_KINDS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Asset kind must be 'skills' or 'tools'.")
+
+
+@personalities_router.get("/studio/handbags/{scope}/{handbag_name}/{kind}")
+def list_handbag_assets(
+    scope: str, handbag_name: str, kind: str,
+    db_user: DBUser = Depends(get_current_db_user_from_token),
+    db: Session = Depends(get_db),
+):
+    """List every skill/toolset bundle in a handbag with its file tree."""
+    _validate_asset_kind(kind)
+    path = resolve_handbag_path(scope, handbag_name, db_user, db=db)
+    if not path:
+        raise HTTPException(status_code=404, detail="Handbag not found")
+    bundles = []
+    for name in personality_assets.list_bundles(path, kind):
+        try:
+            bundles.append(personality_assets.describe_bundle(path, kind, name))
+        except personality_assets.AssetError:
+            continue
+    return {"kind": kind, "bundles": bundles}
+
+
+@personalities_router.get("/studio/handbags/{scope}/{handbag_name}/{kind}/{name}")
+def get_handbag_asset(
+    scope: str, handbag_name: str, kind: str, name: str,
+    db_user: DBUser = Depends(get_current_db_user_from_token),
+    db: Session = Depends(get_db),
+):
+    """Return one bundle's manifest + file tree."""
+    _validate_asset_kind(kind)
+    path = resolve_handbag_path(scope, handbag_name, db_user, db=db)
+    if not path:
+        raise HTTPException(status_code=404, detail="Handbag not found")
+    try:
+        return personality_assets.describe_bundle(path, kind, name)
+    except personality_assets.AssetError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@personalities_router.post("/studio/handbags/{scope}/{handbag_name}/{kind}",
+                           status_code=status.HTTP_201_CREATED)
+def create_handbag_asset(
+    scope: str, handbag_name: str, kind: str, payload: BundleCreate,
+    db_user: DBUser = Depends(get_current_db_user_from_token),
+    db: Session = Depends(get_db),
+):
+    """Create a folder-based skill/toolset with a seeded entry-point file."""
+    _validate_asset_kind(kind)
+    path = _asset_handbag_path(scope, handbag_name, db_user, db, _asset_capability(kind))
+    entry_content = payload.entry_content
+    if entry_content is None:
+        entry_content = _default_entry_content(kind, payload.name)
+    try:
+        return personality_assets.create_bundle(path, kind, payload.name, entry_content)
+    except personality_assets.AssetError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+def _default_entry_content(kind: str, name: str) -> str:
+    """Seed body for a freshly created skill/toolset entry file."""
+    title = (name or "bundle").replace("_", " ").replace("-", " ").strip().title()
+    # Avoid redundant suffixes like "Math Symbolic Toolset toolset".
+    for suffix in (" Toolset", " Tool", " Skill"):
+        if title.endswith(suffix):
+            title = title[: -len(suffix)].strip()
+            break
+    if kind == "skills":
+        return (
+            f"---\nname: {title}\nauthor: Personal\ndescription: \n---\n\n"
+            f"# {title}\n\nDescribe when to use this skill and the procedure to follow.\n"
+        )
+    return (
+        f"\"\"\"{title} toolset (LoLLMS LCP tools).\n\n"
+        "Each function decorated with @tool becomes callable by the LLM.\n"
+        "Keep docstrings descriptive: the model reads them to decide when and\n"
+        "how to call each tool. Type-hint every parameter.\n"
+        "\"\"\"\n\n"
+        "from lollms_client.tools.lcp import tool\n\n\n"
+        "@tool\n"
+        "def hello(name: str = \"world\") -> str:\n"
+        "    \"\"\"Greet someone by name.\n\n"
+        "    Args:\n"
+        "        name: The name of the person to greet.\n\n"
+        "    Returns:\n"
+        "        A friendly greeting string.\n"
+        "    \"\"\"\n"
+        "    return f\"Hello, {name}!\"\n"
+    )
+
+
+@personalities_router.delete("/studio/handbags/{scope}/{handbag_name}/{kind}/{name}",
+                             status_code=status.HTTP_200_OK)
+def delete_handbag_asset(
+    scope: str, handbag_name: str, kind: str, name: str,
+    db_user: DBUser = Depends(get_current_db_user_from_token),
+    db: Session = Depends(get_db),
+):
+    """Delete an entire skill/toolset bundle."""
+    _validate_asset_kind(kind)
+    path = _asset_handbag_path(scope, handbag_name, db_user, db, _asset_capability(kind))
+    try:
+        return personality_assets.delete_bundle(path, kind, name)
+    except personality_assets.AssetError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@personalities_router.post("/studio/handbags/{scope}/{handbag_name}/{kind}/{name}/rename")
+def rename_handbag_asset(
+    scope: str, handbag_name: str, kind: str, name: str, payload: BundleRename,
+    db_user: DBUser = Depends(get_current_db_user_from_token),
+    db: Session = Depends(get_db),
+):
+    """Rename an entire skill/toolset bundle (moves its folder)."""
+    _validate_asset_kind(kind)
+    new_name = (payload.new_name or "").strip()
+    if not new_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A new name is required.")
+    path = _asset_handbag_path(scope, handbag_name, db_user, db, _asset_capability(kind))
+    try:
+        return personality_assets.rename_bundle(path, kind, name, new_name)
+    except personality_assets.AssetError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@personalities_router.get("/studio/handbags/{scope}/{handbag_name}/{kind}/{name}/file")
+def read_handbag_asset_file(
+    scope: str, handbag_name: str, kind: str, name: str, path: str = Query(...),
+    db_user: DBUser = Depends(get_current_db_user_from_token),
+    db: Session = Depends(get_db),
+):
+    """Read a single text file inside a skill/toolset bundle."""
+    _validate_asset_kind(kind)
+    base = resolve_handbag_path(scope, handbag_name, db_user, db=db)
+    if not base:
+        raise HTTPException(status_code=404, detail="Handbag not found")
+    try:
+        return personality_assets.read_file(base, kind, name, path)
+    except personality_assets.AssetError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@personalities_router.put("/studio/handbags/{scope}/{handbag_name}/{kind}/{name}/file")
+def write_handbag_asset_file(
+    scope: str, handbag_name: str, kind: str, name: str, payload: AssetFileWrite,
+    db_user: DBUser = Depends(get_current_db_user_from_token),
+    db: Session = Depends(get_db),
+):
+    """Create or overwrite a text file inside a skill/toolset bundle."""
+    _validate_asset_kind(kind)
+    base = _asset_handbag_path(scope, handbag_name, db_user, db, _asset_capability(kind))
+    try:
+        return personality_assets.write_file(base, kind, name, payload.path, payload.content)
+    except personality_assets.AssetError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@personalities_router.delete("/studio/handbags/{scope}/{handbag_name}/{kind}/{name}/file")
+def delete_handbag_asset_file(
+    scope: str, handbag_name: str, kind: str, name: str, path: str = Query(...),
+    db_user: DBUser = Depends(get_current_db_user_from_token),
+    db: Session = Depends(get_db),
+):
+    """Delete a single file (never the entry point) inside a bundle."""
+    _validate_asset_kind(kind)
+    base = _asset_handbag_path(scope, handbag_name, db_user, db, _asset_capability(kind))
+    try:
+        return personality_assets.delete_file(base, kind, name, path)
+    except personality_assets.AssetError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
 @personalities_router.post("/studio/generate_skill")

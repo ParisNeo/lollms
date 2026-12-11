@@ -35,19 +35,16 @@ import IconCopy from '../../assets/icons/IconCopy.vue';
 import IconMenu from '../../assets/icons/IconMenu.vue';
 import IconFolder from '../../assets/icons/IconFolder.vue';
 import IconFileText from '../../assets/icons/IconFileText.vue';
-import IconMessage from '../../assets/icons/IconMessage.vue'; 
+
 import IconPencil from '../../assets/icons/IconPencil.vue';
-import IconBookOpen from '../../assets/icons/IconBookOpen.vue';
 import IconServer from '../../assets/icons/IconServer.vue'; 
 import IconDatabase from '../../assets/icons/IconDatabase.vue'; 
 import IconTrash from '../../assets/icons/IconTrash.vue'; 
 import IconPhoto from '../../assets/icons/IconPhoto.vue';
-import IconMusicalNote from '../../assets/icons/IconMusicalNote.vue';
-import IconVideoCamera from '../../assets/icons/IconVideoCamera.vue';
 import IconUser from '../../assets/icons/IconUser.vue';
+
 import IconShare from '../../assets/icons/IconShare.vue';
 import IconRefresh from '../../assets/icons/IconRefresh.vue';
-import IconSparkles from '../../assets/icons/IconSparkles.vue';
 import IconArrowsUpDown from '../../assets/icons/IconArrowsUpDown.vue';
 import IconCheckCircle from '../../assets/icons/IconCheckCircle.vue';
 import IconEye from '../../assets/icons/IconEye.vue';
@@ -276,40 +273,6 @@ onMounted(() => {
     fetchNewsArticlesList();
 });
 
-function handleTabClick(tab) {
-    activeTab.value = tab;
-    if (tab === 'feed') {
-        uiStore.setMainView('feed');
-        if (route.path !== '/') router.push('/');
-    } else if (tab === 'news') {
-        if (!route.path.startsWith('/news')) router.push('/news');
-    } else if (tab === 'notes') {
-        if (!route.path.startsWith('/notes')) router.push('/notes-studio');
-    } else if (tab === 'skills') {
-        if (!route.path.startsWith('/skills')) router.push('/skills-studio');
-    } else if (tab === 'artefacts') {
-        if (!route.path.startsWith('/artefacts')) router.push('/artefacts-studio');
-    } else if (tab === 'chat') {
-        if (route.path !== '/') router.push('/');
-        uiStore.setMainView('chat');
-    } else if (tab === 'personalities') {
-        if (!route.path.startsWith('/personality-studio')) router.push('/personality-studio');
-    } else if (tab === 'notebooks') {
-        if (!route.path.startsWith('/notebooks') && !route.path.startsWith('/notebook-studio')) router.push('/notebooks');
-    } else if (tab === 'data') {
-        if (!route.path.startsWith('/datastores')) router.push('/datastores');
-    } else if (tab === 'flows') {
-        if (!route.path.startsWith('/flow-studio')) router.push('/flow-studio');
-    } else if (tab === 'images') {
-        if (!route.path.startsWith('/image-studio')) router.push('/image-studio');
-        imageStore.fetchAlbums();
-        imageStore.fetchImages();
-    } else if (tab === 'music') {
-        if (!route.path.startsWith('/music-studio')) router.push('/music-studio');
-    } else if (tab === 'video') {
-        if (!route.path.startsWith('/video-studio')) router.push('/video-studio');
-    }
-}
 
 // Watch route changes to automatically select the correct tab
 watch(() => route.path, (path) => {
@@ -337,6 +300,12 @@ watch(() => route.path, (path) => {
         activeTab.value = 'music';
     } else if (path.startsWith('/video-studio')) {
         activeTab.value = 'video';
+    } else if (path.startsWith('/character-studio')) {
+        activeTab.value = 'characters';
+    } else if (path.startsWith('/comic-studio')) {
+        activeTab.value = 'comics';
+    } else if (path.startsWith('/voices-studio')) {
+        activeTab.value = 'voices';
     } else if (path === '/' || path.startsWith('/chat')) {
         activeTab.value = uiStore.mainView === 'feed' ? 'feed' : 'chat';
     }
@@ -769,131 +738,6 @@ function handleCopyDiscussionMarkdown() {
         <input type="file" ref="personalityImportInput" @change="handlePersonalityImport" accept=".zip,application/zip" class="hidden">
 
         <div class="p-2.5 border-b border-slate-200 dark:border-gray-700 shrink-0 space-y-2">
-            <!-- Studio Tab Switcher (Directly at top of sidebar - zero wasted space) -->
-            <div class="flex space-x-1 bg-slate-100 dark:bg-gray-800 p-1 rounded-lg overflow-x-auto custom-scrollbar pb-1">
-                <button 
-                    @click="handleTabClick('chat')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'chat' ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Chats"
-                >
-                    <IconMessage class="w-3.5 h-3.5 mb-0.5" />
-                    <span>CHAT</span>
-                </button>
-                <button 
-                    v-if="user && user.user_ui_level >= 2"
-                    @click="handleTabClick('feed')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'feed' ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Feed"
-                >
-                    <IconHome class="w-3.5 h-3.5 mb-0.5" />
-                    <span>FEED</span>
-                </button>
-                <button 
-                    @click="handleTabClick('news')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'news' ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Articles & News"
-                >
-                    <IconFileText class="w-3.5 h-3.5 mb-0.5" />
-                    <span>NEWS</span>
-                </button>
-                <button 
-                    @click="handleTabClick('notes')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'notes' ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Notes"
-                >
-                    <IconPencil class="w-3.5 h-3.5 mb-0.5" />
-                    <span>NOTE</span>
-                </button>
-                <button 
-                    @click="handleTabClick('skills')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'skills' ? 'bg-white dark:bg-gray-700 text-teal-600 dark:text-teal-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Skills"
-                >
-                    <IconSparkles class="w-3.5 h-3.5 mb-0.5" />
-                    <span>SKILL</span>
-                </button>
-                <button 
-                    @click="handleTabClick('artefacts')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'artefacts' ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Artefacts"
-                >
-                    <IconFileText class="w-3.5 h-3.5 mb-0.5" />
-                    <span>ART</span>
-                </button>
-                <button 
-                    @click="handleTabClick('personalities')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'personalities' ? 'bg-white dark:bg-gray-900/50 text-amber-600 dark:text-amber-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Personality Studio"
-                >
-                    <IconUser class="w-3.5 h-3.5 mb-0.5" />
-                    <span>PERS</span>
-                </button>
-                <button 
-                    v-if="isImageStudioAvailable"
-                    @click="handleTabClick('images')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'images' ? 'bg-white dark:bg-gray-900/50 text-pink-600 dark:text-pink-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Image Studio"
-                >
-                    <IconPhoto class="w-3.5 h-3.5 mb-0.5" />
-                    <span>IMG</span>
-                </button>
-                <button 
-                    v-if="isMusicStudioAvailable"
-                    @click="handleTabClick('music')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'music' ? 'bg-white dark:bg-gray-900/50 text-amber-600 dark:text-amber-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Music Studio"
-                >
-                    <IconMusicalNote class="w-3.5 h-3.5 mb-0.5" />
-                    <span>MUSIC</span>
-                </button>
-                <button 
-                    v-if="isVideoStudioAvailable"
-                    @click="handleTabClick('video')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'video' ? 'bg-white dark:bg-gray-900/50 text-red-600 dark:text-red-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Video Studio"
-                >
-                    <IconVideoCamera class="w-3.5 h-3.5 mb-0.5" />
-                    <span>VIDEO</span>
-                </button>
-                <button 
-                    @click="handleTabClick('notebooks')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'notebooks' ? 'bg-white dark:bg-gray-900/50 text-purple-600 dark:text-purple-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Notebooks"
-                >
-                    <IconServer class="w-3.5 h-3.5 mb-0.5" />
-                    <span>BOOK</span>
-                </button>
-                <button 
-                    v-if="hasActiveVectorizers"
-                    @click="handleTabClick('data')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'data' ? 'bg-white dark:bg-gray-900/50 text-green-600 dark:text-green-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Data Stores"
-                >
-                    <IconDatabase class="w-3.5 h-3.5 mb-0.5" />
-                    <span>DATA</span>
-                </button>
-                <button 
-                    @click="handleTabClick('flows')" 
-                    class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
-                    :class="activeTab === 'flows' ? 'bg-white dark:bg-gray-900/50 text-cyan-600 dark:text-cyan-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
-                    title="Workflows"
-                >
-                    <IconShare class="w-3.5 h-3.5 mb-0.5" />
-                    <span>FLOW</span>
-                </button>
-            </div>
 
             <div class="flex items-center justify-between">
                  <div class="flex items-center space-x-1">

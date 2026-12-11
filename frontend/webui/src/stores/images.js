@@ -134,16 +134,42 @@ export const useImageStore = defineStore('images', () => {
         }
     }
 
+
+    // Pending generators keyed by task id: resolve/reject when that task ends.
+    // This lets callers ``await`` the actual generated images instead of
+    // polling, which is both simpler and race-free.
+    const pendingGenerators = new Map();
+
+    /**
+     * Generate images and resolve with the produced image records once the
+     * task completes. Rejects if the task fails/cancels.
+     */
     async function generateImage(payload) {
         isGenerating.value = true;
         try {
             const response = await apiClient.post('/api/image-studio/generate', payload);
-            tasksStore.addTask(response.data);
+            const task = response.data;
+            tasksStore.addTask(task);
             uiStore.addNotification(`Image generation started for ${payload.n} image(s).`, 'info');
-            return response.data;
+            if (!task || !task.id) return [];
+            // If the task already completed synchronously (rare), resolve now.
+            if (['completed', 'failed', 'cancelled'].includes(task.status)) {
+                return task.status === 'completed' ? _normalizeTaskImages(task.result) : [];
+            }
+            return await new Promise((resolve) => {
+                pendingGenerators.set(task.id, resolve);
+            });
         } finally {
             isGenerating.value = false;
         }
+    }
+
+    function _normalizeTaskImages(result) {
+        if (typeof result === 'string') {
+            try { result = JSON.parse(result); } catch (e) { return []; }
+        }
+        const items = Array.isArray(result) ? result : (result ? [result] : []);
+        return items.filter(item => item && item.id);
     }
 
     async function editImage(payload) {
@@ -282,21 +308,30 @@ export const useImageStore = defineStore('images', () => {
             try { result = JSON.parse(result); } catch (e) {}
         }
 
+        // Resolve any awaiting generateImage() caller for this task id.
+        if (task && task.id && pendingGenerators.has(task.id)) {
+            const resolve = pendingGenerators.get(task.id);
+            pendingGenerators.delete(task.id);
+            resolve(task.status === 'completed' ? _normalizeTaskImages(result) : []);
+        }
+
         const isImageTask = task.name && task.name.startsWith('Generating') && task.name.includes('image(s)');
         const isEditTask = task.name && task.name.startsWith('Editing image:');
         
         if ((isImageTask || isEditTask) && task.status === 'completed' && result) {
-            const newItems = Array.isArray(result) ? result : [result];
-            if (newItems.length > 0 && newItems[0]) {
-                const existingIds = new Set(images.value.map(img => img.id));
-                const uniqueNewItems = newItems.filter(item => item && item.id && !existingIds.has(item.id));
+            const newItems = (Array.isArray(result) ? result : [result]).filter(item => item && item.id);
+            // Only non-discussion images belong in the global Image Studio
+            // gallery. Discussion-scoped images (Character Studio) live in their
+            // own workspace data zone.
+            const galleryItems = newItems.filter(item => !item.discussion_id);
+            const existingIds = new Set(images.value.map(img => img.id));
+            const uniqueGalleryItems = galleryItems.filter(item => !existingIds.has(item.id));
 
-                if (uniqueNewItems.length > 0) {
-                    const reversedNewItems = [...uniqueNewItems].reverse();
-                    images.value.unshift(...reversedNewItems);
-                    emit('image:generated', reversedNewItems[0]); 
-                    uiStore.addNotification(`${uniqueNewItems.length} new image(s) added.`, 'success');
-                }
+            if (uniqueGalleryItems.length > 0) {
+                const reversedNewItems = [...uniqueGalleryItems].reverse();
+                images.value.unshift(...reversedNewItems);
+                emit('image:generated', reversedNewItems[0]); 
+                uiStore.addNotification(`${uniqueGalleryItems.length} new image(s) added.`, 'success');
             }
         } else if ((isImageTask || isEditTask) && task.status === 'failed') {
             uiStore.addNotification('Image generation failed. Check task manager for details.', 'error');

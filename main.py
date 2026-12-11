@@ -127,6 +127,8 @@ from backend.routers.zoos.skills_zoo import skills_zoo_router
 from backend.routers.discussion_groups import discussion_groups_router
 from backend.routers.voices_studio import voices_studio_router
 from backend.routers.image_studio import image_studio_router
+from backend.routers.comic_studio import comic_studio_router
+from backend.routers.character_studio import character_studio_router
 from backend.routers.music_studio import music_studio_router
 from backend.routers.video_studio import video_studio_router
 from backend.routers.notes import notes_router
@@ -861,8 +863,8 @@ build_core_router(core_router)
 app.include_router(core_router, prefix="/api/discussions", tags=["Discussions"])
 
 for _router in (
-    discussion_groups_router, voices_studio_router, image_studio_router, music_studio_router,
-    video_studio_router,
+    discussion_groups_router, voices_studio_router, image_studio_router, comic_studio_router,
+    character_studio_router, music_studio_router, video_studio_router,
     notes_router, notebooks_router, public_router, lollms_v1_router, flow_studio_router,
     skills_router,
 ):

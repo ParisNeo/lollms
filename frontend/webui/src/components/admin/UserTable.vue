@@ -1,5 +1,6 @@
+
 <script setup>
-import { computed, ref, onMounted, watch } from 'vue';
+import { computed, ref, onMounted, watch, defineAsyncComponent } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useAdminStore } from '../../stores/admin';
 import { useUiStore } from '../../stores/ui';
@@ -16,12 +17,21 @@ import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconPlus from '../../assets/icons/IconPlus.vue';
 import IconMail from '../../assets/icons/IconMail.vue';
 
+const UserDefaultBehavior = defineAsyncComponent(() => import('./UserDefaultBehavior.vue'));
+
 const adminStore = useAdminStore();
 const uiStore = useUiStore();
 const socialStore = useSocialStore();
 const router = useRouter();
 
 const { allUsers, isLoadingUsers } = storeToRefs(adminStore);
+
+// ── Two-tab layout ──────────────────────────────────────────────────────────
+// "users"    → the existing user list + bulk actions.
+// "defaults" → configure what every NEW user inherits, and apply a partial
+//              configuration to the currently selected users.
+const activeTab = ref(localStorage.getItem('lollms-users-tab') || 'users');
+watch(activeTab, (v) => localStorage.setItem('lollms-users-tab', v));
 
 const searchQuery = ref('');
 const filterOnline = ref(null);
@@ -40,7 +50,7 @@ watch(density, (v) => localStorage.setItem('lollms-user-table-density', v));
 const extraStats = ref({ new_users_7d: 0, active_users_24h: 0, pending_approval: 0, pending_password_resets: 0 });
 async function fetchExtraStats() {
     try {
-        const r = await adminStore.fetchDashboardStats();
+        await adminStore.fetchDashboardStats();
         extraStats.value = adminStore.dashboardStats || extraStats.value;
     } catch { /* non-fatal */ }
 }
@@ -48,10 +58,7 @@ async function fetchExtraStats() {
 // multiple rows can be in flight without stepping on each other.
 const sendingEmail = ref({});
 
-// Aggregate counters derived from the currently loaded page of users. Kept
-// client-side because the admin endpoint already returns every field needed
-// (is_online, connection_count, status, total_tokens) — avoiding an extra
-// round-trip just to render four badges above the table.
+// Aggregate counters derived from the currently loaded page of users.
 const userStats = computed(() => {
     const list = allUsers.value || [];
     let online = 0;
@@ -68,15 +75,7 @@ const userStats = computed(() => {
         totalTokens += Number(u.total_tokens) || 0;
         totalConnections += Number(u.connection_count) || 0;
     }
-    return {
-        total: list.length,
-        online,
-        active,
-        pending,
-        admins,
-        totalTokens,
-        totalConnections,
-    };
+    return { total: list.length, online, active, pending, admins, totalTokens, totalConnections };
 });
 
 function formatBigCount(count) {
@@ -106,8 +105,6 @@ const filters = computed(() => ({
 
 const filteredUsers = computed(() => {
     let list = allUsers.value || [];
-    // Client-side role filter (server-side filter on role is not exposed by the
-    // endpoint). Applies after any server-side status/activity filtering.
     if (filterRole.value !== 'all') {
         list = list.filter((u) => {
             if (filterRole.value === 'admin') return !!u.is_admin;
@@ -140,7 +137,6 @@ const areAllSelected = computed({
     }
 });
 
-
 function openEmailModal() {
     const selectedUsers = allUsers.value.filter(u => selectedUserIds.value.includes(u.id));
     if (selectedUsers.length === 0) {
@@ -148,6 +144,19 @@ function openEmailModal() {
         return;
     }
     uiStore.openModal('emailAllUsers', { users: selectedUsers });
+}
+
+// Opens the bulk-config modal seeded from the first selected user's live config.
+function openBulkConfigModal() {
+    const selectedUsers = allUsers.value.filter(u => selectedUserIds.value.includes(u.id));
+    if (selectedUsers.length === 0) {
+        uiStore.addNotification('Please select at least one user.', 'warning');
+        return;
+    }
+    uiStore.openModal('bulkUserConfig', {
+        userIds: selectedUsers.map(u => u.id),
+        users: selectedUsers,
+    });
 }
 
 function openCreateModal() {
@@ -189,7 +198,6 @@ function applyFilters() {
 }
 
 // Inline role flip — a single click either grants admin or revokes it.
-// Moderator is implied by admin (the endpoint enforces this too).
 async function flipAdmin(user) {
     const grant = !user.is_admin;
     const label = grant ? 'Grant admin' : 'Revoke admin';
@@ -210,8 +218,7 @@ async function flipAdmin(user) {
     }
 }
 
-// Activity heat colour derived from last_activity_at: green <1h, amber <24h,
-// grey everything else. Rendered as a small dot next to "Last Seen".
+// Activity heat colour derived from last_activity_at.
 function activityColorClass(dateString) {
     if (!dateString) return 'bg-gray-400';
     const diffMs = Date.now() - new Date(dateString).getTime();
@@ -221,9 +228,7 @@ function activityColorClass(dateString) {
     return 'bg-gray-400';
 }
 
-// Client-side CSV export — no backend endpoint needed for a snapshot of the
-// currently filtered list. Uses the same columns shown in the UI so a CSV
-// round trip is possible when combined with Import Tools.
+// Client-side CSV export of the currently filtered list.
 function exportUsersCsv() {
     const rows = filteredUsers.value || [];
     if (rows.length === 0) {
@@ -291,18 +296,17 @@ function formatLastSeen(dateString) {
     const date = new Date(dateString);
     const now = new Date();
     const diffSeconds = Math.round((now - date) / 1000);
-    
+
     if (diffSeconds < 60) return `${diffSeconds}s ago`;
     const diffMinutes = Math.round(diffSeconds / 60);
     if (diffMinutes < 60) return `${diffMinutes}m ago`;
     const diffHours = Math.round(diffMinutes / 60);
     if (diffHours < 24) return `${diffHours}h ago`;
-    
+
     return date.toLocaleString();
 }
 
-// Compact count formatter (0 → "0", 1234 → "1.2K", 1234567 → "1.2M").
-// Keeps the admin table tight even when a user has burned millions of tokens.
+// Compact count formatter.
 function formatTokenCount(count) {
     const n = Number(count) || 0;
     if (n < 1000) return String(n);
@@ -311,7 +315,7 @@ function formatTokenCount(count) {
     return `${(n / 1_000_000_000).toFixed(2)}B`;
 }
 
-// WebUI vs API split — mirrors the source_breakdown shown in the stats modal.
+// WebUI vs API split.
 function formatTokenSplit(user) {
     const webui = user.webui_tokens || 0;
     const api = user.api_tokens || 0;
@@ -323,7 +327,7 @@ function formatTokenSplit(user) {
     return `${webuiPct}% WebUI`;
 }
 
-// Full breakdown surfaced on hover so admins get the exact numbers without a modal.
+// Full breakdown surfaced on hover.
 function tokenTooltip(user) {
     const total = user.total_tokens || 0;
     if (total === 0) return 'No tokens recorded yet';
@@ -341,7 +345,7 @@ function tokenTooltip(user) {
 }
 
 function openEditModal(user) {
-    uiStore.openModal('adminUserEdit', { 
+    uiStore.openModal('adminUserEdit', {
         user,
         onUserUpdated: () => adminStore.fetchAllUsers(filters.value)
     });
@@ -352,7 +356,6 @@ function openStatsModal(user) {
     uiStore.openModal('userStats', { userId: user.id, username: user.username });
 }
 
-
 async function handleMessageUser(user) {
     await router.push('/');
     socialStore.openConversation({
@@ -362,9 +365,7 @@ async function handleMessageUser(user) {
     });
 }
 
-// Open the per-row direct email composer. Shows why a send would be rejected
-// (no email / opted-out) up-front so the admin does not fill a subject line
-// for a message that cannot ship.
+// Open the per-row direct email composer.
 function openDirectEmail(user) {
     if (!user.email) {
         uiStore.addNotification(`User '${user.username}' has no email address on file.`, 'warning');
@@ -432,6 +433,29 @@ onMounted(() => {
 
 <template>
     <div class="bg-white dark:bg-gray-800 shadow-sm rounded-lg overflow-hidden flex flex-col min-h-0 h-full">
+        <!-- Tab switcher: Users list vs. Defaults & bulk configuration -->
+        <div class="shrink-0 flex items-center gap-1 px-4 pt-3 border-b" style="border-color: var(--border-main);">
+            <button
+                @click="activeTab = 'users'"
+                class="px-4 py-2 text-xs font-black uppercase tracking-wider rounded-t-lg transition-colors"
+                :class="activeTab === 'users' ? 'bg-indigo-600 text-white' : 'text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800'"
+            >
+                Users ({{ (allUsers || []).length }})
+            </button>
+            <button
+                @click="activeTab = 'defaults'"
+                class="px-4 py-2 text-xs font-black uppercase tracking-wider rounded-t-lg transition-colors"
+                :class="activeTab === 'defaults' ? 'bg-indigo-600 text-white' : 'text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800'"
+            >
+                Default Behavior
+            </button>
+        </div>
+
+        <div v-if="activeTab === 'defaults'" class="flex-1 min-h-0 overflow-y-auto custom-scrollbar">
+            <UserDefaultBehavior />
+        </div>
+
+        <template v-else>
         <div class="px-4 py-5 sm:p-6 space-y-4 shrink-0">
             <div class="flex flex-wrap items-center justify-between gap-4">
                 <h3 class="text-base font-semibold leading-6 text-gray-900 dark:text-white">All Users</h3>
@@ -451,7 +475,7 @@ onMounted(() => {
                 </div>
             </div>
 
-            <!-- Bulk action bar: appears when at least one user is selected. -->
+            <!-- Bulk action bar -->
             <div v-if="selectedUserIds.length > 0" class="flex items-center gap-2 flex-wrap px-3 py-2 rounded-xl border"
                  :style="{ borderColor: 'var(--brand-primary)', backgroundColor: 'var(--bg-card)' }">
                 <span class="text-[11px] font-black uppercase tracking-widest" :style="{ color: 'var(--text-main)' }">
@@ -462,11 +486,12 @@ onMounted(() => {
                 <button @click="bulkDisconnect" :disabled="isBulkBusy" class="btn btn-secondary btn-sm">Disconnect</button>
                 <button @click="bulkGrantAdmin" :disabled="isBulkBusy" class="btn btn-secondary btn-sm">Grant admin</button>
                 <button @click="bulkRevokeAdmin" :disabled="isBulkBusy" class="btn btn-secondary btn-sm">Revoke admin</button>
+                <button @click="openBulkConfigModal" class="btn btn-primary btn-sm">Apply config…</button>
                 <div class="grow"></div>
                 <button @click="selectedUserIds = []" class="text-[10px] font-bold uppercase" :style="{ color: 'var(--text-dim)' }">Clear</button>
             </div>
-            
-            <!-- Summary stats strip: at-a-glance counts above the search row. -->
+
+            <!-- Summary stats strip -->
             <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-8 gap-2">
                 <div class="rounded-xl border px-3 py-2" style="border-color: var(--border-main); background-color: var(--bg-app);">
                     <div class="text-[9px] font-black uppercase tracking-widest" style="color: var(--text-dim);">Total users</div>
@@ -505,9 +530,9 @@ onMounted(() => {
             </div>
 
             <div class="grid grid-cols-1 md:grid-cols-6 gap-3">
-                <input 
-                    type="text" 
-                    v-model="searchQuery" 
+                <input
+                    type="text"
+                    v-model="searchQuery"
                     placeholder="Search username/email..."
                     class="input-field md:col-span-2"
                 />
@@ -661,7 +686,7 @@ onMounted(() => {
                                     </button>
                                     <button @click="handleMessageUser(user)" title="Send DM" class="action-icon"><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"></path></svg></button>
                                     <button @click="openEditModal(user)" title="Edit User" class="action-icon"><svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="m16.862 4.487 1.687-1.688a1.875 1.875 0 1 1 2.652 2.652L10.582 16.07a4.5 4.5 0 0 1-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 0 1 1.13-1.897l8.932-8.931Zm0 0L19.5 7.125M18 14v4.75A2.25 2.25 0 0 1 15.75 21H5.25A2.25 2.25 0 0 1 3 18.75V8.25A2.25 2.25 0 0 1 5.25 6H10"></path></svg></button>
-                                    <button v-if="user.connection_count > 0" @click="handleDisconnectUser(user)" title="Force Disconnect" class="action-icon text-orange-500 hover:text-orange-700">
+                                    <button v-if="user.connection_count > 0" @click="adminStore.disconnectUser(user.id)" title="Force Disconnect" class="action-icon text-orange-500 hover:text-orange-700">
                                         <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10"/></svg>
                                     </button>
                                     <button @click="handleDeleteUser(user)" title="Delete User" class="action-icon text-red-500 hover:text-red-700">
@@ -674,9 +699,11 @@ onMounted(() => {
                 </table>
             </div>
         </div>
+        </template>
+
         <UserStatsModal v-if="selectedUserForStats" :userId="selectedUserForStats.id" :username="selectedUserForStats.username" :user="selectedUserForStats" />
 
-        <!-- Direct single-user email composer (independent of the bulk modal) -->
+        <!-- Direct single-user email composer -->
         <Teleport to="body">
             <div
                 v-if="directEmailOpen && directEmailTarget"
@@ -750,4 +777,6 @@ onMounted(() => {
 @reference "tailwindcss";
 .themed-btn-surface { background-color: var(--brand-bg-elevated); border-color: var(--brand-border-main); color: var(--brand-text-dim); }
 .themed-btn-surface:hover { background-color: var(--brand-bg-hover); color: var(--brand-text-main); }
+.custom-scrollbar::-webkit-scrollbar { width: 4px; }
+.custom-scrollbar::-webkit-scrollbar-thumb { @apply bg-gray-300 dark:bg-gray-700 rounded-full; }
 </style>

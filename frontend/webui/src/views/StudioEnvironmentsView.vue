@@ -19,7 +19,7 @@
                     <button
                         v-for="m in modes"
                         :key="m.id"
-                        @click="activeMode = m.id"
+                        @click="selectMode(m.id)"
                         class="flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-black uppercase tracking-wider rounded-xl transition-all whitespace-nowrap shrink-0"
                         :class="activeMode === m.id
                             ? 'bg-white dark:bg-gray-700 shadow-sm ring-1 ring-black/5 ' + modeColorClasses[m.color]
@@ -59,7 +59,6 @@
                 <KeepAlive>
                     <InfographicWorkspace v-if="activeMode === 'infographic'" @request-edit="openInEditor" />
                     <RestorationWorkspace v-else-if="activeMode === 'restoration'" @request-edit="openInEditor" />
-                    <CharacterWorkspace v-else-if="activeMode === 'character'" @request-edit="openInEditor" />
                 </KeepAlive>
             </template>
         </main>
@@ -74,7 +73,6 @@ import IconSparkles from '../assets/icons/IconSparkles.vue';
 import IconArrowLeft from '../assets/icons/IconArrowLeft.vue';
 import InfographicWorkspace from '../components/studio/InfographicWorkspace.vue';
 import RestorationWorkspace from '../components/studio/RestorationWorkspace.vue';
-import CharacterWorkspace from '../components/studio/CharacterWorkspace.vue';
 import ImageEditorView from './ImageEditorView.vue';
 
 const router = useRouter();
@@ -84,8 +82,25 @@ const modes = [
     { id: 'infographic', label: 'Infographic Studio', emoji: '📊', color: 'blue' },
     { id: 'restoration', label: 'Restoration Lab',    emoji: '🔧', color: 'emerald' },
     { id: 'character',   label: 'Character Forge',    emoji: '🎭', color: 'purple' },
+    { id: 'comic',       label: 'Comic Book Studio',  emoji: '📚', color: 'indigo' },
     { id: 'editor',      label: 'Layer Editor',       emoji: '✏️', color: 'amber' },
 ];
+
+// The Comic Book Studio and Character Studio are dedicated folder/project-based
+// workspaces (/comic-studio, /character-studio) that need the global sidebar
+// project lists, so selecting them navigates there instead of swapping an
+// inline workspace.
+function selectMode(modeId) {
+    if (modeId === 'comic') {
+        router.push('/comic-studio');
+        return;
+    }
+    if (modeId === 'character') {
+        router.push('/character-studio');
+        return;
+    }
+    activeMode.value = modeId;
+}
 
 // Static class map so Tailwind's JIT compiler can see these literals (dynamic
 // `text-${color}-600` strings get purged).
@@ -93,6 +108,7 @@ const modeColorClasses = {
     blue:    'text-blue-600 dark:text-blue-400',
     emerald: 'text-emerald-600 dark:text-emerald-400',
     purple:  'text-purple-600 dark:text-purple-400',
+    indigo:  'text-indigo-600 dark:text-indigo-400',
     amber:   'text-amber-600 dark:text-amber-400',
 };
 

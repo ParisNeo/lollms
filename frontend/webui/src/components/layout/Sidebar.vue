@@ -8,9 +8,12 @@ import { useAuthStore } from '../../stores/auth';
 import { useDataStore } from '../../stores/data';
 import { useImageStore } from '../../stores/images';
 import DiscussionList from './DiscussionList.vue';
+import StudioTabBar from './StudioTabBar.vue';
 import VideoProjectList from './VideoProjectList.vue';
 import PersonalityList from './PersonalityList.vue';
 import VoicesStudioList from './VoicesStudioList.vue';
+import ComicProjectList from './ComicProjectList.vue';
+import CharacterProjectList from './CharacterProjectList.vue';
 
 import logoDefault from '../../assets/logo.png';
 import IconPlus from '../../assets/icons/IconPlus.vue';
@@ -25,6 +28,7 @@ import IconShare from '../../assets/icons/IconShare.vue';
 
 import IconPhoto from '../../assets/icons/IconPhoto.vue';
 import IconUser from '../../assets/icons/IconUser.vue';
+import IconUserCircle from '../../assets/icons/IconUserCircle.vue';
 import IconChatBubbleLeftRight from '../../assets/icons/IconChatBubbleLeftRight.vue';
 import IconMusicalNote from '../../assets/icons/IconMusicalNote.vue';
 import IconVideoCamera from '../../assets/icons/IconVideoCamera.vue';
@@ -85,7 +89,7 @@ watch([isSidebarOpen, isSidebarPinned], ([isOpen, isPinned]) => {
 const STUDIO_ROUTES = [
     '/notes-studio', '/skills-studio', '/artefacts-studio', 
     '/personality-studio', '/flow-studio', '/voices-studio', 
-    '/music-studio', '/image-studio', '/video-studio',
+    '/music-studio', '/image-studio', '/comic-studio', '/character-studio', '/video-studio',
     '/notebooks', '/notebook-studio', '/datastores'
 ];
 
@@ -128,6 +132,8 @@ onUnmounted(() => {
 const currentContext = computed(() => {
     const path = route.path;
     if (path.startsWith('/voices-studio')) return 'voices';
+    if (path.startsWith('/comic-studio')) return 'comic';
+    if (path.startsWith('/character-studio')) return 'character';
     if (path.startsWith('/notebooks') || path.startsWith('/notebook-studio')) return 'notebooks';
     if (path.startsWith('/datastores')) return 'data';
     if (path.startsWith('/flow-studio')) return 'flows';
@@ -148,6 +154,7 @@ const plusButtonTitle = computed(() => {
         case 'music': return 'New Song';
         case 'video': return 'New Video Project';
         case 'personality': return 'New Personality';
+        case 'character': return 'New Character';
         default: return 'New Discussion';
     }
 });
@@ -188,6 +195,14 @@ async function handlePlusClick() {
         case 'personality':
             await router.push({ name: 'PersonalityStudio', query: { create: '1' } });
             break;
+        case 'character':
+            if (route.path !== '/character-studio') await router.push('/character-studio');
+            setTimeout(() => window.dispatchEvent(new CustomEvent('lollms:new-character')), 120);
+            break;
+        case 'comic':
+            if (route.path !== '/comic-studio') await router.push('/comic-studio');
+            setTimeout(() => window.dispatchEvent(new CustomEvent('lollms:new-comic')), 120);
+            break;
         case 'chat':
         default:
             discussionsStore.createNewDiscussion();
@@ -205,10 +220,19 @@ async function handlePlusClick() {
       <!-- Expanded Content: studio-context panels replace the discussion list
            so each studio owns the "list" surface inside the global sidebar. -->
       <template v-if="isSidebarOpen">
-        <VideoProjectList v-if="currentContext === 'video'" class="h-full" />
-        <PersonalityList v-else-if="currentContext === 'personality'" class="h-full" />
-        <VoicesStudioList v-else-if="currentContext === 'voices'" class="h-full" />
-        <DiscussionList v-else class="h-full" />
+        <div class="flex flex-col h-full">
+          <!-- Shared studio-selection header: always visible, highlights the
+               active studio regardless of which studio context is loaded. -->
+          <StudioTabBar class="shrink-0" />
+          <div class="flex-1 min-h-0">
+            <VideoProjectList v-if="currentContext === 'video'" class="h-full" />
+            <PersonalityList v-else-if="currentContext === 'personality'" class="h-full" />
+            <VoicesStudioList v-else-if="currentContext === 'voices'" class="h-full" />
+            <ComicProjectList v-else-if="currentContext === 'comic'" class="h-full" />
+            <CharacterProjectList v-else-if="currentContext === 'character'" class="h-full" />
+            <DiscussionList v-else class="h-full" />
+          </div>
+        </div>
       </template>
 
       <!-- Collapsed Content -->
@@ -315,6 +339,26 @@ async function handlePlusClick() {
               active-class="bg-pink-100/50 text-pink-600 dark:bg-pink-900/20"
             >
                 <IconPhoto class="w-5 h-5 text-pink-500" />
+            </router-link>
+
+            <router-link
+              v-if="isImageStudioAvailable"
+              to="/character-studio"
+              class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
+              title="Character Studio"
+              active-class="bg-purple-100/50 text-purple-600 dark:bg-purple-900/20"
+            >
+                <IconUserCircle class="w-5 h-5 text-purple-500" />
+            </router-link>
+
+            <router-link
+              v-if="isImageStudioAvailable"
+              to="/comic-studio"
+              class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
+              title="Comic Book Studio"
+              active-class="bg-indigo-100/50 text-indigo-600 dark:bg-indigo-900/20"
+            >
+                <IconBookOpen class="w-5 h-5 text-indigo-500" />
             </router-link>
 
             <router-link

@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-11 03:22]
+
+- feat: enhance admin user management, image editing, and studio interfaces
+
 ## [2026-12-09 02:12]
 
 - `fix: bump lollms-client to v1.23.1 and update related dependencies for stability`

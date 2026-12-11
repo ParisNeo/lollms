@@ -481,19 +481,18 @@ def read_handbag_detail(path: Path) -> Dict[str, Any]:
     icon_data = _read_handbag_icon(path)
     extra_kbs = _normalize_extra_kbs(manifest.get("extra_knowledge_bases"))
 
-    # Scan directories
-    skills = []
-    if (path / "skills").is_dir():
-        for s in sorted((path / "skills").iterdir()):
-            if s.name.startswith("."): continue
-            skills.append(s.name)
-            
-    tools = []
-    if (path / "tools").is_dir():
-        for t in sorted((path / "tools").glob("*.py")):
-            if t.is_file() and not t.name.startswith("."):
-                tools.append(t.name)
-                
+    # Scan directories. Skills and toolsets are folders (SKILL.md / TOOLS.py
+    # entry points) or legacy flat files; ``list_bundles`` surfaces both so the
+    # studio tree always matches what the runtime handbag loader will see.
+    try:
+        from backend.personality_assets import list_bundles
+        skills = list_bundles(path, "skills")
+        tools = list_bundles(path, "tools")
+    except Exception as exc:  # never let asset listing break the detail view
+        trace_exception(exc)
+        skills = []
+        tools = []
+
     databases = []
     if (path / "rag").is_dir():
         for r in sorted((path / "rag").iterdir()):

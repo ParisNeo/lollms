@@ -430,6 +430,10 @@ async def admin_add_new_user(user_data: UserCreateAdmin, db: Session = Depends(g
         raise HTTPException(status_code=400, detail="Email already in use.")
 
     user_dict = user_data.model_dump(exclude={'username', 'password'})
+    # Fields the create-user form actually submitted — used so operator-defined
+    # defaults only fill what the admin did NOT explicitly choose (schema
+    # defaults on UserCreateAdmin must not mask the new-user defaults).
+    explicit_fields = set(user_data.model_fields_set) - {'username', 'password'}
 
     defaults_map = {
         'lollms_model_name': 'default_lollms_model_name',
@@ -444,9 +448,19 @@ async def admin_add_new_user(user_data: UserCreateAdmin, db: Session = Depends(g
         'rag_graph_response_type': 'default_rag_graph_response_type',
     }
 
+    # Binding-level settings only apply to fields neither explicitly chosen nor
+    # governed by an operator default (the operator default is applied next and
+    # must be able to override these).
     for field, setting_key in defaults_map.items():
+        if field in explicit_fields:
+            continue
         if user_dict.get(field) is None:
             user_dict[field] = settings.get(setting_key)
+
+    # Operator-defined new-user defaults fill every field the create-user form
+    # left untouched, overriding schema/binding defaults for those fields.
+    from backend.routers.admin.user_defaults import apply_new_user_defaults
+    user_dict = apply_new_user_defaults(user_dict, db, explicit_fields=explicit_fields)
 
     user_dict.pop('google_client_secret_json', None)
 
@@ -1592,8 +1606,16 @@ async def admin_update_user(user_id: int, update_data: AdminUserUpdate, db: Sess
     if update_dict.get('is_admin') is True:
         update_dict['is_moderator'] = True
 
+    # Columns an admin editor must never overwrite through this generic path.
+    _protected = {
+        "id", "username", "hashed_password", "created_at",
+        "external_id", "password",
+    }
     for key, value in update_dict.items():
-        setattr(user, key, value)
+        if key in _protected:
+            continue
+        if hasattr(user, key):
+            setattr(user, key, value)
 
     db.commit()
     db.refresh(user)

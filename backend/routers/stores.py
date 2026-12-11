@@ -87,16 +87,27 @@ except ImportError:
     GraphStore = None
     np = None
 
-# ScrapeMaster Import
-try:
-    from scrapemaster import ScrapeMaster
-except ImportError:
+# ScrapeMaster is imported lazily: scrapemaster.core runs pipmaster.ensure_packages()
+# at import time, which fails (Errno 13) on a venv the service user cannot write
+# to. A lazy, cached import keeps module load clean and degrades gracefully.
+ScrapeMaster = None
+_scrapemaster_import_error = None
+
+
+def _get_scrapemaster():
+    """Lazily import and cache ScrapeMaster; returns None if unavailable."""
+    global ScrapeMaster, _scrapemaster_import_error
+    if ScrapeMaster is not None:
+        return ScrapeMaster
+    if _scrapemaster_import_error is not None:
+        return None
     try:
-        import pipmaster as pm
-        pm.install("ScrapeMaster")
-        from scrapemaster import ScrapeMaster
-    except Exception:
-        ScrapeMaster = None
+        from scrapemaster import ScrapeMaster as _ScrapeMaster
+        ScrapeMaster = _ScrapeMaster
+        return ScrapeMaster
+    except Exception as ex:  # ImportError or pipmaster install failure
+        _scrapemaster_import_error = ex
+        return None
 
 from backend.task_manager import task_manager, Task
 from backend.db.models.config import RAGBinding as DBRAGBinding, LLMBinding as DBLLMBinding
@@ -476,8 +487,9 @@ def _upload_rag_files_task(task: Task, username: str, datastore_id: str, file_pa
 def _scrape_url_task(task: Task, username: str, datastore_id: str, url: str, depth: int):
     from backend.security import validate_url
     validate_url(url)
-    
-    if not ScrapeMaster:
+
+    scraper_cls = _get_scrapemaster()
+    if not scraper_cls:
         raise ImportError("ScrapeMaster is not installed.")
 
     db = next(get_db())
@@ -491,7 +503,7 @@ def _scrape_url_task(task: Task, username: str, datastore_id: str, url: str, dep
         ss = get_safe_store_instance(username, datastore_id, db, permission_level="read_write")
         task.log(f"Initializing scraper for URL: {url} (Depth: {depth})")
         
-        scraper = ScrapeMaster(url, strategy=["selenium", "beautifulsoup"], headless=True)
+        scraper = scraper_cls(url, strategy=["selenium", "beautifulsoup"], headless=True)
         results = scraper.scrape_all(max_depth=depth, convert_to_markdown=True)
             
         markdown_content = results.get('markdown') or "\n\n".join(results.get('texts', []))
@@ -960,7 +972,7 @@ async def scrape_url_to_datastore(
     current_user: UserAuthDetails = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ) -> TaskInfo:
-    if not safe_store or not ScrapeMaster: raise HTTPException(status_code=501, detail="SafeStore / ScrapeMaster not available.")
+    if not safe_store or not _get_scrapemaster(): raise HTTPException(status_code=501, detail="SafeStore / ScrapeMaster not available.")
 
     get_safe_store_instance(current_user.username, datastore_id, db, permission_level="read_write")
     datastore_record = db.query(DBDataStore).filter(DBDataStore.id == datastore_id).first()

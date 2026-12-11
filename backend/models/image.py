@@ -76,6 +76,9 @@ class ImageEditRequest(BaseModel):
     cfg_scale: Optional[float] = None
     width: Optional[int] = None
     height: Optional[int] = None
+    # When set, the edited result is stored inside this discussion workspace
+    # (e.g. a Character Studio folder) instead of the global gallery.
+    discussion_id: Optional[str] = None
 
 class ImagePromptEnhancementRequest(BaseModel):
     prompt: str

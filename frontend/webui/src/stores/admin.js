@@ -858,6 +858,53 @@ export const useAdminStore = defineStore('admin', () => {
         });
     }
     async function batchUpdateUsers(payload) { await apiClient.post('/api/admin/users/batch-update-settings', payload); await fetchAllUsers(); }
+
+    // ── New-user defaults & bulk configuration ──────────────────────────────
+    // The defaults document defines what every freshly-created user inherits;
+    // the catalog (from user_setting_policies) drives the admin UI's grouped
+    // field matrix. Bulk apply pushes a partial config onto selected users.
+    const newUserDefaults = ref({});
+    const userDefaultsCatalog = ref({});
+    const isLoadingUserDefaults = ref(false);
+
+    async function fetchNewUserDefaults(force = false) {
+        if (!force && Object.keys(userDefaultsCatalog.value).length > 0) return;
+        isLoadingUserDefaults.value = true;
+        try {
+            const res = await apiClient.get('/api/admin/user-defaults');
+            newUserDefaults.value = res.data.defaults || {};
+            userDefaultsCatalog.value = res.data.catalog || {};
+        } finally {
+            isLoadingUserDefaults.value = false;
+        }
+    }
+
+    async function updateNewUserDefaults(defaults) {
+        const res = await apiClient.put('/api/admin/user-defaults', { defaults });
+        newUserDefaults.value = res.data.defaults || {};
+        uiStore.addNotification(res.data.message || 'New-user defaults saved.', 'success');
+        return res.data.defaults;
+    }
+
+    async function bulkApplyUserConfig(userIds, settings) {
+        const res = await apiClient.post('/api/admin/users/bulk-apply-config', {
+            user_ids: userIds,
+            settings,
+        });
+        uiStore.addNotification(res.data.message || 'Configuration applied.', 'success');
+        await fetchAllUsers();
+        return res.data;
+    }
+
+    /**
+     * Fetch a single user's configurable fields (model pointers, capability
+     * flags, landing destination, …) so the bulk-config editor can seed itself
+     * from an existing user before applying the config to a selection.
+     */
+    async function fetchUserConfig(userId) {
+        const res = await apiClient.get(`/api/admin/users/${userId}/config`);
+        return res.data;
+    }
     async function sendEmailToUsers(subject, body, user_ids, backgroundColor, sendAsText) { const r = await apiClient.post('/api/admin/email-users', { subject, body, user_ids, background_color: backgroundColor, send_as_text: sendAsText }); tasksStore.addTask(r.data); return true; }
     // Single-recipient convenience path — hits /users/{id}/email so callers do not
     // need to build a user_ids array. Preserves the same EmailProposal audit trail.
@@ -1144,6 +1191,8 @@ export const useAdminStore = defineStore('admin', () => {
         fetchConsumptionAnalytics, exportConsumptionAnalytics,
         fetchAllUsers, activateUser, disconnectUser, bulkActivateUsers, bulkDeactivateUsers, bulkDisconnectUsers, bulkSetRole,
         fetchUserStats, exportUserStats, fetchUserTokenQuota, updateUserTokenQuota, updateGlobalTokenQuota, batchUpdateUsers, fetchGlobalGenerationStats,
+        newUserDefaults, userDefaultsCatalog, isLoadingUserDefaults,
+        fetchNewUserDefaults, updateNewUserDefaults, bulkApplyUserConfig, fetchUserConfig,
         fetchGlobalSettings, updateGlobalSettings, fetchAiBotSettings, updateAiBotSettings, triggerBatchModeration, triggerFullRemoderation,
         uploadWelcomeLogo, removeWelcomeLogo, uploadSslFile, importOpenWebUIData, fetchAdminAvailableLollmsModels, generateIconForModel,
         

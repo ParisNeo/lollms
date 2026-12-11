@@ -130,6 +130,18 @@ const routes = [
     meta: { requiresAuth: true }
   },
   {
+    path: '/comic-studio',
+    name: 'ComicStudio',
+    component: () => import('../views/ComicStudioView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/character-studio',
+    name: 'CharacterStudio',
+    component: () => import('../views/CharacterStudioView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
     path: '/video-studio',
     name: 'VideoStudio',
     component: () => import('../views/VideoStudioView.vue'),
