@@ -129,20 +129,48 @@ async def get_fun_fact(db: Session = Depends(get_db)):
 # Static file serving
 STATIC_DIR = Path(__file__).parent.parent.parent / "frontend/dist"
 
+
+class NoCacheStaticFiles(StaticFiles):
+    """StaticFiles that forces revalidation on every request.
+
+    ``frontend/webui/vite.config.js`` emits STABLE, non-hashed chunk names
+    (``assets/[name].js``) so a redeploy overwrites the same filenames instead
+    of piling up ``*-<hash>.js`` files. The trade-off is that a cached chunk
+    can outlive the ``index.html`` that references it: without an explicit
+    ``Cache-Control`` the browser applies *heuristic* freshness (roughly 10% of
+    the file's age, i.e. days), so a freshly served ``UserTable.js`` gets
+    evaluated against a stale ``vendor.js`` that no longer exports the helpers
+    it imports. The symptom is a hard crash at component setup, e.g.
+    ``TypeError: me is not a function``.
+
+    ``no-cache`` means "store, but always revalidate": Starlette already emits
+    ``ETag``/``Last-Modified``, so unchanged assets still cost only a 304.
+    """
+
+    async def file_response(self, *args, **kwargs):
+        # StaticFiles.file_response is a coroutine: it MUST be awaited here,
+        # otherwise we would try to set a header on a coroutine object.
+        response = await super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
+
+
 def add_ui_routes(app):
     # 1. Mount Static Assets
     # Using StaticFiles is significantly faster and handles large files/concurrency better
     # than serving via a Python function. It also handles 404s correctly for missing assets.
     
-    # Mount /ui_assets (Vite's default output directory in this project)
+    # Mount /ui_assets (Vite's default output directory in this project).
+    # NoCacheStaticFiles is mandatory here: chunk names are not content-hashed,
+    # so a stale cached chunk would be mixed with a fresh index.html.
     ui_assets_path = STATIC_DIR / "ui_assets"
     if ui_assets_path.exists():
-        app.mount("/ui_assets", StaticFiles(directory=str(ui_assets_path)), name="ui_assets")
+        app.mount("/ui_assets", NoCacheStaticFiles(directory=str(ui_assets_path)), name="ui_assets")
 
     # Mount /assets (Legacy support or secondary assets)
     assets_path = STATIC_DIR / "assets"
     if assets_path.exists():
-        app.mount("/assets", StaticFiles(directory=str(assets_path)), name="assets")
+        app.mount("/assets", NoCacheStaticFiles(directory=str(assets_path)), name="assets")
 
     # 2. Dynamic User Assets
     @app.get("/user_assets/logo", include_in_schema=False)

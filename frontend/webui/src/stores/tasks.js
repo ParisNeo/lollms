@@ -15,6 +15,11 @@ export const useTasksStore = defineStore('tasks', () => {
     const isLoadingTasks = ref(false);
     const isClearingTasks = ref(false);
     let isFetching = false;
+    // Guards against duplicate event-bus registration. App.vue calls
+    // startPolling() on every WebSocket re-initialisation, and the bus keeps
+    // handlers forever, so without this flag each reconnect leaked a full set
+    // of listeners (and fired the fetch N times).
+    let isListening = false;
 
     // Interactive command input requests, keyed by task id.
     // Each entry: { request_id, spec } where spec = { title, message, fields: [...] }
@@ -185,6 +190,9 @@ export const useTasksStore = defineStore('tasks', () => {
     }
 
     function startListening() {
+        if (isListening) return;
+        isListening = true;
+
         const authStore = useAuthStore();
         const filter = authStore.isAdmin ? 'all' : 'me';
         
@@ -201,6 +209,7 @@ export const useTasksStore = defineStore('tasks', () => {
     }
 
     function stopListening() {
+        isListening = false;
         off('task_update', handleTaskUpdate);
         off('task_end', handleTaskEnd);
         off('tasks_cleared', handleTasksCleared);

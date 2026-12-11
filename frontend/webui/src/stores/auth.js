@@ -47,6 +47,19 @@ export const useAuthStore = defineStore('auth', () => {
     const hasConnectedOnce = ref(false);
     let heartbeatInterval = null;
     let reconnectTimeout = null;
+    let reconnectAttempts = 0;
+
+    // Exponential backoff with jitter: ~2s, 4s, 8s ... capped at 30s.
+    // A fixed short delay turns one dropped socket into a reconnect storm when
+    // the server or an intermediate proxy is momentarily unreachable.
+    function scheduleReconnect() {
+        if (reconnectTimeout) clearTimeout(reconnectTimeout);
+        const base = Math.min(2000 * Math.pow(2, reconnectAttempts), 30000);
+        const delay = Math.round(base * (0.75 + Math.random() * 0.5));
+        reconnectAttempts += 1;
+        console.log(`[WebSocket] Reconnecting in ${delay}ms (attempt ${reconnectAttempts}).`);
+        reconnectTimeout = setTimeout(connectWebSocket, delay);
+    }
 
     // --- Audio Objects ---
     const audioChime = new Audio('/audio/chime_aud.wav');
@@ -202,15 +215,26 @@ export const useAuthStore = defineStore('auth', () => {
         if (ws.value && (ws.value.readyState === WebSocket.OPEN || ws.value.readyState === WebSocket.CONNECTING)) {
             return;
         }
+        // Cancel any pending retry: opening a second socket would make the
+        // previous one "stale", and its close handler used to tear down shared
+        // state belonging to the new, healthy socket.
+        if (reconnectTimeout) {
+            clearTimeout(reconnectTimeout);
+            reconnectTimeout = null;
+        }
 
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const host = import.meta.env.DEV ? 'localhost:9642' : window.location.host;
         const wsUrl = `${protocol}//${host}/ws/dm/${token.value}`;
 
         console.log(`[WebSocket] Connecting to ${wsUrl}...`);
-        ws.value = new WebSocket(wsUrl);
+        // Always drive the lifecycle from this local reference, never from
+        // ``ws.value``: the latter may already point at a newer socket.
+        const socket = new WebSocket(wsUrl);
+        ws.value = socket;
 
-        ws.value.onopen = () => {
+        socket.onopen = () => {
+            if (socket !== ws.value) return;
             console.log('[WebSocket] Connected.');
             const uiStore = useUiStore();
             uiStore.setConnectionLost(false);
@@ -221,17 +245,18 @@ export const useAuthStore = defineStore('auth', () => {
 
             wsConnected.value = true;
             hasConnectedOnce.value = true;
+            reconnectAttempts = 0;
             clearTimeout(reconnectTimeout);
 
             if (heartbeatInterval) clearInterval(heartbeatInterval);
             heartbeatInterval = setInterval(() => {
-                if (ws.value && ws.value.readyState === WebSocket.OPEN) ws.value.send("ping");
+                if (socket.readyState === WebSocket.OPEN) socket.send("ping");
             }, 30000);
         };
 
-        ws.value.onmessage = (event) => {
+        socket.onmessage = (event) => {
             if (event.data === "pong") return;
-            if (!ws.value || ws.value.readyState !== WebSocket.OPEN) return;
+            if (socket !== ws.value || socket.readyState !== WebSocket.OPEN) return;
 
             let data;
             try { data = JSON.parse(event.data); } catch (e) { return; }
@@ -478,11 +503,17 @@ export const useAuthStore = defineStore('auth', () => {
             }
         };
 
-        ws.value.onclose = (event) => {
+        socket.onclose = (event) => {
+            // A close event from a socket that has already been replaced must be
+            // ignored entirely. Mutating wsConnected / ws here is what used to
+            // turn a single drop into an infinite connect -> close -> connect
+            // loop (each flap also re-ran App.vue's re-initialisation).
+            if (socket !== ws.value) return;
+
             const wasConnected = wsConnected.value;
             wsConnected.value = false;
             ws.value = null;
-            if (heartbeatInterval) clearInterval(heartbeatInterval);
+            if (heartbeatInterval) { clearInterval(heartbeatInterval); heartbeatInterval = null; }
 
             if (wasConnected) {
                 const now = Date.now();
@@ -501,17 +532,23 @@ export const useAuthStore = defineStore('auth', () => {
             }
 
             if (event.code !== 1000) {
-                const retryDelay = wasConnected ? 5000 : 15000;
-                reconnectTimeout = setTimeout(connectWebSocket, retryDelay);
+                scheduleReconnect();
             }
         };
     }
 
     function disconnectWebSocket() {
         wsConnected.value = false;
-        if (reconnectTimeout) clearTimeout(reconnectTimeout);
-        if (heartbeatInterval) clearInterval(heartbeatInterval);
-        if (ws.value) { ws.value.close(1000, "Logout"); ws.value = null; }
+        reconnectAttempts = 0;
+        if (reconnectTimeout) { clearTimeout(reconnectTimeout); reconnectTimeout = null; }
+        if (heartbeatInterval) { clearInterval(heartbeatInterval); heartbeatInterval = null; }
+        if (ws.value) {
+            const socket = ws.value;
+            // Detach first so the intentional close cannot schedule a retry.
+            ws.value = null;
+            socket.onclose = null;
+            socket.close(1000, "Logout");
+        }
     }
 
     async function fetchUserAndInitialData() {
