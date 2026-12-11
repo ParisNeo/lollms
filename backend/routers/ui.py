@@ -147,14 +147,15 @@ class NoCacheStaticFiles(StaticFiles):
     ``ETag``/``Last-Modified``, so unchanged assets still cost only a 304.
     """
 
-    async def file_response(self, *args, **kwargs):
-        # StaticFiles.file_response is a coroutine: it MUST be awaited here,
-        # otherwise we would try to set a header on a coroutine object.
-        response = await super().file_response(*args, **kwargs)
+    async def get_response(self, path, scope):
+        # Hook ``get_response`` rather than ``file_response``: the latter is a
+        # SYNC method returning a Response in modern Starlette, so overriding it
+        # as ``async def`` makes ``__call__`` receive a coroutine and die with
+        # "'coroutine' object is not callable". ``get_response`` is async in
+        # every Starlette release, making this override version-proof.
+        response = await super().get_response(path, scope)
         response.headers["Cache-Control"] = "no-cache, must-revalidate"
         return response
-
-
 def add_ui_routes(app):
     # 1. Mount Static Assets
     # Using StaticFiles is significantly faster and handles large files/concurrency better

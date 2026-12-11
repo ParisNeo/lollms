@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-11 12:00]
+
+- fix(backend): resolve NoCacheStaticFiles override error in modern Starlette
+
 ## [2026-12-11 03:50]
 
 - Fixing minor imports and enhancing bundle mapping for frontend assets
