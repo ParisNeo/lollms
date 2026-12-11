@@ -101,6 +101,8 @@ const CAPABILITY_GROUPS = [
             { key: 'word_enabled', label: 'Word' },
             { key: 'excel_enabled', label: 'Excel' },
             { key: 'enable_pdf', label: 'PDF Tools' },
+            { key: 'enable_powerbi', label: 'Power BI' },
+            { key: 'enable_outlook', label: 'Outlook' },
         ],
     },
     {

@@ -168,6 +168,8 @@ _GROUP_MEMBERSHIP: Dict[str, str] = {
     "excel_enabled": "office",
     "office_tools_enabled": "office",
     "enable_pdf": "office",
+    "enable_powerbi": "office",
+    "enable_outlook": "office",
     # media
     "enable_generate_video": "media",
     "enable_edit_video": "media",

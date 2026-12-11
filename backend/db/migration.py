@@ -1042,6 +1042,8 @@ def run_schema_migrations_and_bootstrap(connection, inspector):
             "enable_vlm_query": "BOOLEAN DEFAULT 0 NOT NULL",
             "enable_computer_use": "BOOLEAN DEFAULT 0 NOT NULL",
             "enable_pdf": "BOOLEAN DEFAULT 0 NOT NULL",
+            "enable_powerbi": "BOOLEAN DEFAULT 0 NOT NULL",
+            "enable_outlook": "BOOLEAN DEFAULT 0 NOT NULL",
             "enable_toolset_editing": "BOOLEAN DEFAULT 0 NOT NULL",
             "enable_skill_editing": "BOOLEAN DEFAULT 0 NOT NULL",
             "enable_toolsmith": "BOOLEAN DEFAULT 0 NOT NULL",

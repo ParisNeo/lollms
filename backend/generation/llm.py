@@ -2558,6 +2558,8 @@ def build_llm_generation_router(router: APIRouter):
                             enable_powerpoint=owner_db_user.powerpoint_enabled,
                             enable_word=owner_db_user.word_enabled,
                             enable_excel=owner_db_user.excel_enabled,
+                            enable_powerbi=owner_db_user.enable_powerbi,
+                            enable_outlook=owner_db_user.enable_outlook,
                             
                             enable_silent_artefact_explanation=True,
                             enable_artefacts=owner_db_user.artefacts_enabled,

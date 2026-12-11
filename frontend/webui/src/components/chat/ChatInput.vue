@@ -946,6 +946,8 @@ const capabilityFlags = [
     { key: 'word_enabled',               label: 'Word',                 emoji: '📄', group: 'office', description: 'Generate .docx Word documents when needed.' },
     { key: 'excel_enabled',              label: 'Excel',                emoji: '📈', group: 'office', description: 'Generate .xlsx Excel spreadsheets when needed.' },
     { key: 'enable_pdf',                 label: 'PDF Tools',            emoji: '📕', group: 'office', description: 'Read/inspect/annotate PDFs (auto-mounts if a PDF is present).' },
+    { key: 'enable_powerbi',             label: 'Power BI',             emoji: '📉', group: 'office', description: 'Build/edit/read Power BI semantic models (.bim/.tmdl/.pbip) with DAX measures (auto-mounts if such a file is present).' },
+    { key: 'enable_outlook',             label: 'Outlook',              emoji: '📧', group: 'office', description: 'Compose/read Outlook items — .eml emails, .ics invites, .vcf contacts (auto-mounts if such a file is present).' },
 
     // ── Media ──
     { key: 'enable_generate_video',      label: 'Video Generation',     emoji: '🎬', group: 'media', description: '<generate_video> via TTV binding.' },

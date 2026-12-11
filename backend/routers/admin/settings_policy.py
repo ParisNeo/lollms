@@ -119,6 +119,8 @@ _FIELD_LABELS = {
     "excel_enabled": "Excel",
     "office_tools_enabled": "Office Tools",
     "enable_pdf": "PDF Tools",
+    "enable_powerbi": "Power BI",
+    "enable_outlook": "Outlook",
     "enable_generate_video": "Video Generation",
     "enable_edit_video": "Video Editing",
     "enable_generate_music": "Music Generation",
@@ -195,7 +197,7 @@ def _infer_category(name: str) -> str:
         return "Chat Capabilities"
     if name.startswith(("herd_", "orchestrator", "dynamic_effort", "list_available_models")):
         return "Orchestration"
-    if name.startswith(("powerpoint_", "word_", "excel_", "office_tools")):
+    if name.startswith(("powerpoint_", "word_", "excel_", "office_tools", "enable_powerbi", "enable_outlook", "enable_pdf")):
         return "Office"
     if name.startswith(("message_", "ai_response", "force_ai_response", "reasoning_")):
         return "Generation"

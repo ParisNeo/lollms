@@ -302,6 +302,8 @@ class UserAuthDetails(BaseModel):
     powerpoint_enabled: bool = False
     word_enabled: bool = False
     excel_enabled: bool = False
+    enable_powerbi: bool = False
+    enable_outlook: bool = False
     note_generation_enabled: bool = False
     activate_generated_images: bool = False
     memory_enabled: bool = False
@@ -408,6 +410,8 @@ class UserUpdate(BaseModel):
     powerpoint_enabled: Optional[bool] = None
     word_enabled: Optional[bool] = None
     excel_enabled: Optional[bool] = None
+    enable_powerbi: Optional[bool] = None
+    enable_outlook: Optional[bool] = None
     activate_generated_images: Optional[bool] = None
     note_generation_enabled: Optional[bool] = None
     memory_enabled: Optional[bool] = None

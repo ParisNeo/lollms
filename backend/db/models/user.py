@@ -130,6 +130,8 @@ class User(Base):
     enable_vlm_query = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_computer_use = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_pdf = Column(Boolean, default=False, nullable=False, server_default='0')
+    enable_powerbi = Column(Boolean, default=False, nullable=False, server_default='0')
+    enable_outlook = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_toolset_editing = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_skill_editing = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_toolsmith = Column(Boolean, default=False, nullable=False, server_default='0')
