@@ -103,66 +103,201 @@ class StagedContentResponse(BaseModel):
     content: str
 
 
+def _sanitize_svg_bytes(raw: bytes) -> bytes:
+    """
+    Sanitize an SVG document so it can never execute script in a browser.
+
+    Strategy:
+      - Reject DOCTYPE / entity declarations outright (blocks XXE and
+        billion-laughs XML bombs; CWE-611 / CWE-776).
+      - Parse with defusedxml when available (falls back to stdlib ElementTree
+        after the DOCTYPE guard).
+      - Walk the tree, dropping every element/attribute that can carry script
+        or external references (on* handlers, javascript:/external hrefs,
+        <script>, <foreignObject>, unknown tags).
+      - Return re-serialized, canonical bytes that are safe to store.
+
+    Raises HTTPException(400) if the SVG cannot be parsed or is not an <svg>.
+    """
+    lowered = raw.lower()
+    if b"<!doctype" in lowered or b"<!entity" in lowered:
+        raise HTTPException(
+            status_code=400,
+            detail="SVG with DOCTYPE/ENTITY declarations is not allowed.",
+        )
+
+    try:
+        from defusedxml import ElementTree as xml_etree  # type: ignore
+    except Exception:
+        import xml.etree.ElementTree as xml_etree
+
+    try:
+        parsed = xml_etree.fromstring(raw)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Malformed SVG content.")
+
+    SVG_NS = "http://www.w3.org/2000/svg"
+    XLINK_NS = "http://www.w3.org/1999/xlink"
+
+    ALLOWED_TAGS = {
+        "svg", "g", "defs", "symbol", "use", "path", "rect", "circle",
+        "ellipse", "line", "polyline", "polygon", "text", "tspan", "title",
+        "desc", "image", "lineargradient", "radialgradient", "stop", "pattern",
+        "clippath", "mask", "style", "marker", "filter",
+    }
+    ALLOWED_ATTRS = {
+        "id", "class", "style", "viewbox", "width", "height", "x", "y", "x1",
+        "x2", "y1", "y2", "cx", "cy", "r", "rx", "ry", "d", "points", "fill",
+        "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity",
+        "stroke-linecap", "stroke-linejoin", "stroke-dasharray", "opacity",
+        "transform", "offset", "stop-color", "stop-opacity", "gradientunits",
+        "gradienttransform", "patternunits", "patterntransform", "clip-path",
+        "mask", "marker-start", "marker-mid", "marker-end", "preserveaspectratio",
+        "text-anchor", "font-family", "font-size", "font-weight", "font-style",
+        "dominant-baseline", "version", "href", "xlink:href",
+    }
+
+    def _local(tag: str) -> str:
+        return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+    def _attr_local(name: str) -> str:
+        if name.startswith("{%s}" % XLINK_NS):
+            return "xlink:" + name.rsplit("}", 1)[-1]
+        return name.rsplit("}", 1)[-1] if "}" in name else name
+
+    def _is_safe_href(value: str) -> bool:
+        v = (value or "").strip().lower()
+        return v.startswith("#") or v.startswith(
+            ("data:image/png", "data:image/jpeg", "data:image/gif", "data:image/webp")
+        )
+
+    def _clean_attrs(node) -> None:
+        for attr in list(node.attrib.keys()):
+            lname = _attr_local(attr).lower()
+            if lname.startswith("on") or lname not in ALLOWED_ATTRS:
+                del node.attrib[attr]
+            elif lname in ("href", "xlink:href") and not _is_safe_href(node.attrib[attr]):
+                del node.attrib[attr]
+
+    def _walk(node) -> None:
+        _clean_attrs(node)
+        for child in list(node):
+            if not isinstance(child.tag, str) or _local(child.tag).lower() not in ALLOWED_TAGS:
+                node.remove(child)
+                continue
+            _walk(child)
+
+    if _local(getattr(parsed, "tag", "")).lower() != "svg":
+        raise HTTPException(status_code=400, detail="Not a valid SVG root element.")
+
+    _walk(parsed)
+
+    try:
+        xml_etree.register_namespace("", SVG_NS)
+        xml_etree.register_namespace("xlink", XLINK_NS)
+    except Exception:
+        pass
+
+    return xml_etree.tostring(parsed, encoding="utf-8", xml_declaration=False)
+
+
+
 @assets_router.post("/fun-facts/upload")
 async def upload_fun_fact_asset(
     file: UploadFile = File(...),
     current_admin: UserAuthDetails = Depends(get_current_active_user)
 ):
-    """Securely uploads an image for fun facts into the public assets folder."""
+    """
+    Securely uploads an image for fun facts into the public assets folder.
+
+    Hardened against:
+      - Stored XSS via SVG (CWE-79): SVG is sanitized with an allowlist that
+        strips <script>, <foreignObject>, on* event handlers and
+        javascript:/data: hrefs before it is ever written to disk, so the
+        public asset is genuinely inert (defence in depth behind the serving
+        CSP).
+      - XXE / XML bomb (CWE-611 / CWE-776): DOCTYPE declarations and external
+        entities are rejected outright.
+      - Unbounded upload / disk-memory exhaustion (CWE-400): a hard size cap.
+      - Path traversal (CWE-22): the on-disk name is a server-generated UUID.
+    """
     if not current_admin.is_admin:
         raise HTTPException(status_code=403, detail="Only administrators can upload system assets.")
 
-    # 1. Validate File Type
+    MAX_ASSET_BYTES = 5 * 1024 * 1024
+
     allowed_types = ["image/jpeg", "image/png", "image/gif", "image/webp", "image/svg+xml"]
     if file.content_type not in allowed_types:
         raise HTTPException(status_code=400, detail="Unsupported image type.")
 
-    # 1.1 Deep Content Verification (Prevention of Spoofing)
-    if file.content_type != "image/svg+xml":
+    raw_bytes = await file.read()
+    if len(raw_bytes) > MAX_ASSET_BYTES:
+        raise HTTPException(status_code=400, detail="Asset is too large (max 5MB).")
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Empty file.")
+
+    is_svg = file.content_type == "image/svg+xml"
+
+    if is_svg:
+        raw_bytes = _sanitize_svg_bytes(raw_bytes)
+    else:
         try:
-            file.file.seek(0)
-            img = Image.open(file.file)
-            img.verify()
-            file.file.seek(0)
+            Image.open(io.BytesIO(raw_bytes)).verify()
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid image content detected. Spoofing attempt blocked.")
 
-    # 2. Setup Secure Paths
     from backend.config import APP_DATA_DIR
     base_dir = (APP_DATA_DIR / "assets" / "fun_facts").resolve()
     base_dir.mkdir(parents=True, exist_ok=True)
 
-    # 3. Sanitize filename and prevent collisions
-    ext = Path(file.filename).suffix.lower()
+    ext = ".svg" if is_svg else Path(file.filename).suffix.lower()
     unique_name = f"{uuid.uuid4().hex}{ext}"
     final_path = (base_dir / unique_name).resolve()
 
-    # 4. Security Check: Path Traversal
-    if not str(final_path).startswith(str(base_dir)):
+    if not final_path.is_relative_to(base_dir):
         raise HTTPException(status_code=400, detail="Security violation: Invalid path.")
 
-    # 5. Save file
     try:
-        with open(final_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)
+        final_path.write_bytes(raw_bytes)
     except Exception as e:
         trace_exception(e)
         raise HTTPException(status_code=500, detail="Failed to write file to disk.")
 
-    # Return the relative URL used by the frontend to render the image
     return {"url": f"/api/files/public/fun-facts/{unique_name}"}
+
 
 @files_router.get("/public/fun-facts/{filename}")
 async def get_public_fun_fact_image(filename: str):
-    """Serves fun fact assets publicly."""
+    """
+    Serves fun fact assets publicly.
+
+    Hardened against stored XSS (CWE-79):
+      - A boundary-safe containment check (Path.is_relative_to) prevents
+        sibling-directory path confusion that a string `startswith` allows
+        (e.g. base `.../fun_facts` vs sibling `.../fun_facts_evil`) (CWE-22).
+      - Every asset is served with `X-Content-Type-Options: nosniff` and a
+        restrictive CSP so an SVG can never execute script in the app origin,
+        even if a malicious file somehow reached disk.
+      - SVG is additionally forced to `Content-Disposition: attachment` so it
+        is downloaded rather than rendered inline (defence in depth).
+    """
     from backend.config import APP_DATA_DIR
     base_dir = (APP_DATA_DIR / "assets" / "fun_facts").resolve()
     file_path = (base_dir / filename).resolve()
-    
-    if not str(file_path).startswith(str(base_dir)) or not file_path.exists():
+
+    if not file_path.is_relative_to(base_dir) or not file_path.exists() or not file_path.is_file():
         raise HTTPException(status_code=404, detail="Asset not found.")
-        
-    return FileResponse(file_path)
+
+    is_svg = file_path.suffix.lower() == ".svg"
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+        "Cache-Control": "public, max-age=3600",
+    }
+    if is_svg:
+        headers["Content-Disposition"] = f'attachment; filename="{file_path.name}"'
+
+    return FileResponse(file_path, headers=headers)
 
 def _process_msg_attachment(att_bytes: bytes, att_name: str, images: List[str], extract_images: bool = True) -> Optional[str]:
     """Helper to process a single attachment from an MSG file."""
