@@ -284,6 +284,3 @@ watch(() => [props.scope, props.handbagName, props.bundleName, props.kind], () =
     </section>
   </div>
 </template>
-</｜DSML｜ parameter>
-</｜DSML｜ invoke>
-</｜DSML｜ calls>

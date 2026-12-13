@@ -1336,6 +1336,28 @@ def build_llm_generation_router(router: APIRouter):
                 resolved_effort = clean_effort
                 explicit_thinking = True
 
+        # --- APPS STUDIO: COMPANION EFFORT ---
+        # Placed BEFORE the "strictly enforce" block below, which unconditionally
+        # resolves `explicit_thinking` to True or False. Any `is None` test after
+        # that block would never fire, so companion effort would silently do
+        # nothing. The brief/skills half of the config is applied later, in the
+        # preamble; the effort level must be settled here because the LLM client
+        # and `runtime_llm_params` are built from these values.
+        if (discussion_obj.metadata or {}).get('app_project_kind') == 'app':
+            try:
+                from backend.routers.apps_studio_templates import read_companion
+
+                _companion_effort = read_companion(discussion_obj).get("effort")
+                if _companion_effort in ("low", "medium", "high", "max"):
+                    if explicit_thinking is None:
+                        explicit_thinking = True
+                        resolved_effort = _companion_effort
+                elif _companion_effort == "none" and explicit_thinking is None:
+                    explicit_thinking = False
+                    resolved_effort = None
+            except Exception as _effort_err:
+                trace_exception(_effort_err)
+
         # Strictly enforce thinking deactivation
         if explicit_thinking is False:
             resolved_effort = None
@@ -1362,6 +1384,7 @@ def build_llm_generation_router(router: APIRouter):
                 except Exception:
                     explicit_thinking = False
                     resolved_effort = None
+
 
         is_think_on = bool(explicit_thinking and resolved_effort and str(resolved_effort).lower() not in ("none", "off", "disabled", "false"))
 
@@ -1443,6 +1466,190 @@ def build_llm_generation_router(router: APIRouter):
 
         agentic_tools = {}
         rag_datastore_ids = (discussion_obj.metadata or {}).get('rag_datastore_ids', [])
+
+        # Apps Studio projects get a runtime console reader. The assistant writes
+        # the app, so when the preview misbehaves it can now read the actual
+        # browser errors instead of inferring them from the source.
+        if (discussion_obj.metadata or {}).get('app_project_kind') == 'app':
+            from backend.routers.apps_studio_console import describe_for_agent
+
+            def tool_read_app_console(level: str = "error", limit: int = 40, clear: bool = False):
+                """Read the running app preview's captured console output."""
+                try:
+                    return describe_for_agent(
+                        discussion_id,
+                        current_user.username,
+                        level=level or "error",
+                        limit=limit or 40,
+                        clear=bool(clear),
+                    )
+                except Exception as ex:
+                    return {"success": False, "error": f"Could not read the app console: {ex}"}
+
+            agentic_tools["read_app_console"] = {
+                "name": "read_app_console",
+                "description": (
+                    "Read the browser console of the RUNNING app preview: JavaScript errors, "
+                    "uncaught exceptions, unhandled promise rejections, failed network requests, "
+                    "and console.error/console.warn output captured from the iframe. "
+                    "Call this FIRST whenever the user says the app is broken, blank, stuck or "
+                    "misbehaving, instead of guessing the cause from the source code."
+                ),
+                "parameters": [
+                    {"name": "level", "type": "str", "optional": True, "description": "Minimum severity to return: 'error' (default) or 'warn'."},
+                    {"name": "limit", "type": "int", "optional": True, "description": "Maximum number of entries to return (default 40)."},
+                    {"name": "clear", "type": "bool", "optional": True, "description": "Clear the buffer after reading, so the next verification starts clean."},
+                ],
+                "output": [
+                    {"name": "success", "type": "bool"},
+                    {"name": "report", "type": "str"},
+                    {"name": "entries", "type": "list"},
+                ],
+                "callable": tool_read_app_console,
+            }
+
+            # Asset tools: a game (or any media app) is built against binary
+            # files the model cannot read, so it must be able to produce a
+            # texture and then VERIFY what actually landed instead of assuming.
+            from backend.routers.apps_studio_3d_assets import (
+                describe_for_agent as _describe_assets,
+                generate_texture_for_app as _generate_texture,
+                TEXTURE_KINDS as _TEXTURE_KINDS,
+                TEXTURE_SIZES as _TEXTURE_SIZES,
+            )
+
+            def _app_asset_context():
+                """Resolve the project root + settings for the asset helpers."""
+                from backend.routers.apps_studio import (
+                    _materialize_files,
+                    _owner_of,
+                    _read_settings,
+                )
+
+                app_discussion = get_user_discussion(
+                    current_user.username, discussion_id, create_if_missing=False
+                )
+                if not app_discussion:
+                    raise RuntimeError("This app project is no longer available.")
+                owner = _owner_of(app_discussion)
+                root = _materialize_files(owner, app_discussion, discussion_id)
+                return app_discussion, owner, root, _read_settings(app_discussion)
+
+            def tool_list_app_assets(path: str = ""):
+                """List the app's binary assets (textures, models, audio) with shape."""
+                try:
+                    app_discussion, _owner, root, settings = _app_asset_context()
+                    return _describe_assets(
+                        app_discussion, root, settings, only_path=path or None
+                    )
+                except Exception as ex:
+                    return {"success": False, "error": f"Could not inspect the assets: {ex}"}
+
+            def tool_inspect_asset(path: str):
+                """Inspect ONE asset: dimensions, power-of-two, glTF meshes/animations."""
+                if not str(path or "").strip():
+                    return {"success": False, "error": "A path is required."}
+                return tool_list_app_assets(path)
+
+            async def tool_generate_app_texture(
+                prompt: str,
+                path: str,
+                kind: str = "tileable",
+                width: int = 512,
+                height: int = 512,
+                overwrite: bool = True,
+            ):
+                """Generate a texture with the image binding and write it into the app."""
+                try:
+                    app_discussion, owner, _root, _settings = _app_asset_context()
+                    return await _generate_texture(
+                        app_discussion,
+                        owner,
+                        discussion_id,
+                        current_user,
+                        prompt=prompt,
+                        target_path=path,
+                        kind=kind,
+                        width=width,
+                        height=height,
+                        overwrite=bool(overwrite),
+                    )
+                except Exception as ex:
+                    return {"success": False, "error": f"Texture generation failed: {ex}"}
+
+            agentic_tools["list_app_assets"] = {
+                "name": "list_app_assets",
+                "description": (
+                    "List every binary asset of this app (textures, glTF/GLB models, audio, "
+                    "fonts) with the facts that matter for rendering: image dimensions, "
+                    "power-of-two verdict, glTF mesh/material/texture/animation counts, and "
+                    "whether each asset is actually referenced by the app's code. Call this "
+                    "whenever you need to know what art exists, before loading a file, or "
+                    "after generating/uploading something. Missing and unreferenced assets "
+                    "are reported explicitly. Pass `path` to inspect a single asset."
+                ),
+                "parameters": [
+                    {"name": "path", "type": "str", "optional": True, "description": "Optional relative asset path to inspect on its own."},
+                ],
+                "output": [
+                    {"name": "success", "type": "bool"},
+                    {"name": "report", "type": "str"},
+                    {"name": "entries", "type": "list"},
+                ],
+                "callable": tool_list_app_assets,
+            }
+
+            agentic_tools["inspect_asset"] = {
+                "name": "inspect_asset",
+                "description": (
+                    "Inspect ONE asset in depth. For images: width, height, aspect, "
+                    "power-of-two and squareness (non-power-of-two textures break repeat "
+                    "wrapping and lose mipmaps). For .glb/.gltf/.obj: node, mesh, primitive, "
+                    "material, texture and animation counts, animation names, whether it is "
+                    "skinned or has morph targets, and which images it references externally. "
+                    "Use it to confirm a model has the animation you want to play before you "
+                    "write code that plays it."
+                ),
+                "parameters": [
+                    {"name": "path", "type": "str", "description": "Relative path of the asset to inspect, e.g. 'models/hero.glb'."},
+                ],
+                "output": [
+                    {"name": "success", "type": "bool"},
+                    {"name": "report", "type": "str"},
+                    {"name": "entries", "type": "list"},
+                ],
+                "callable": tool_inspect_asset,
+            }
+
+            agentic_tools["generate_app_texture"] = {
+                "name": "generate_app_texture",
+                "description": (
+                    "Generate a texture with the platform's text-to-image binding and write "
+                    "it directly into this app, then report its real dimensions. The prompt "
+                    "is automatically wrapped in material constraints (seamless, flat "
+                    "lighting, no text, no frame) according to `kind`. Referenced like any "
+                    "other file: `<img src=\"textures/x.png\">` or "
+                    "`new THREE.TextureLoader().load('textures/x.png')`. "
+                    f"kinds: {', '.join(_TEXTURE_KINDS)}. "
+                    f"sizes snap to {', '.join(str(s) for s in _TEXTURE_SIZES)}."
+                ),
+                "parameters": [
+                    {"name": "prompt", "type": "str", "description": "What the texture depicts, e.g. 'weathered grey cobblestone'."},
+                    {"name": "path", "type": "str", "description": "Destination path inside the app, ending in .png/.jpg/.webp, e.g. 'textures/cobble.png'."},
+                    {"name": "kind", "type": "str", "optional": True, "description": f"One of {', '.join(_TEXTURE_KINDS)} (default 'tileable')."},
+                    {"name": "width", "type": "int", "optional": True, "description": "Requested width; snapped to the nearest supported power of two (default 512)."},
+                    {"name": "height", "type": "int", "optional": True, "description": "Requested height; snapped to the nearest supported power of two (default 512)."},
+                    {"name": "overwrite", "type": "bool", "optional": True, "description": "Replace an existing file at that path (default true). Set false to keep existing art."},
+                ],
+                "output": [
+                    {"name": "success", "type": "bool"},
+                    {"name": "path", "type": "str"},
+                    {"name": "width", "type": "int"},
+                    {"name": "height", "type": "int"},
+                    {"name": "asset", "type": "dict"},
+                ],
+                "callable": tool_generate_app_texture,
+            }
 
         # Get personality from DB if active
         db_pers = db.query(DBPersonality).filter(DBPersonality.id == owner_db_user.active_personality_id).first() if owner_db_user.active_personality_id else None
@@ -2004,6 +2211,134 @@ def build_llm_generation_router(router: APIRouter):
                 trace_exception(e)
             finally:
                 db_skills.close()
+
+        # --- APPS STUDIO: ACTIVE DESIGN TEMPLATE + COMPANION CONFIGURATION ---
+        # The template (theme / blueprint / device) and the companion's own
+        # capabilities are binding, not decorative: they are injected every turn
+        # so a generated app keeps reusing the design tokens it was given instead
+        # of drifting back to ad-hoc styling.
+        if (discussion_obj.metadata or {}).get('app_project_kind') == 'app':
+            try:
+                from backend.routers.apps_studio_design_system import (
+                    build_capability_brief,
+                    build_design_brief,
+                )
+                from backend.routers.apps_studio_templates import (
+                    read_companion,
+                    read_design,
+                )
+
+                _design = read_design(discussion_obj)
+                preamble_parts.append(
+                    build_design_brief(
+                        _design["blueprint"],
+                        _design["theme"],
+                        _design["device"],
+                        has_template_files=_design["applied"],
+                        # The multi-select build contract chosen at creation
+                        # time. It is re-injected every turn so a feature cannot
+                        # quietly disappear from the app as the chat moves on.
+                        feature_ids=_design.get("features"),
+                    )
+                )
+
+                _companion = read_companion(discussion_obj)
+                _capability_brief = build_capability_brief(_companion["capabilities"])
+                if _capability_brief:
+                    preamble_parts.append(_capability_brief)
+
+                # Enabled powers are a design contract too: naming the exact call
+                # is what makes the model build an agent-driven app instead of a
+                # static mock.
+                from backend.routers.apps_studio_powers import (
+                    build_powers_brief,
+                    read_powers,
+                )
+
+                _powers_brief = build_powers_brief(read_powers(discussion_obj))
+                if _powers_brief:
+                    preamble_parts.append(_powers_brief)
+
+                # NOTE: the companion's effort level is applied earlier, before the
+                # LLM client is built (see "COMPANION EFFORT" above).
+
+                # Attached skills are injected verbatim: a skill is a document
+                # the user curated, so it outranks the model's own instinct.
+                _skill_names = _companion.get("skills") or []
+                if _skill_names:
+                    _db_skills = next(get_db())
+                    try:
+                        from backend.db.models.skill import Skill as DBSkillForApp
+
+                        for _skill_name in _skill_names:
+                            _row = (
+                                _db_skills.query(DBSkillForApp)
+                                .filter(
+                                    DBSkillForApp.owner_user_id == owner_db_user.id,
+                                    DBSkillForApp.name == _skill_name,
+                                )
+                                .first()
+                            )
+                            if _row and _row.content:
+                                preamble_parts.append(
+                                    f"## ATTACHED SKILL: {_row.name}\\n{_row.content}"
+                                )
+                    finally:
+                        _db_skills.close()
+            except Exception as _design_err:
+                # Never block generation because the design brief failed: the
+                # doctrine below still keeps the app presentable.
+                trace_exception(_design_err)
+
+        # --- APPS STUDIO: SHIPPED-QUALITY UI DOCTRINE ---
+        # An app project is not a scratch demo: it is a product the user ships to
+        # their menu and shows to other people. The doctrine below is injected for
+        # every app turn so typography, spacing and dialogs are always intentional.
+        if (discussion_obj.metadata or {}).get('app_project_kind') == 'app':
+            preamble_parts.append(
+                "## APPS STUDIO - SHIPPED-QUALITY UI DOCTRINE (MANDATORY)\n"
+                "You are building a REAL product, not a demo. Every app IS beautiful by default. "
+                "An ugly, unstyled or browser-native looking result is a FAILED task.\n\n"
+                "### 1. NEVER use browser-native dialogs (hard rule)\n"
+                "FORBIDDEN: alert(), confirm(), prompt(), window.alert, window.confirm, window.prompt.\n"
+                "They render as an unstyleable OS popup that breaks the app's visual identity and looks broken.\n"
+                "INSTEAD, always render your own in-app modal built from DOM elements:\n"
+                "- A full-screen backdrop: position:fixed; inset:0; background:rgba(2,6,23,.66);\n"
+                "  backdrop-filter:blur(4px); display:flex; align-items:center; justify-content:center; z-index:1000.\n"
+                "- A card: background of your app surface color, border-radius:14px, padding:22px 24px,\n"
+                "  max-width:min(420px,calc(100vw-2rem)), border:1px solid rgba(148,163,184,.22),\n"
+                "  box-shadow:0 24px 60px -18px rgba(0,0,0,.65).\n"
+                "- A title (16px, 650 weight), a body line (13-14px, muted color, line-height 1.55),\n"
+                "  and a right-aligned action row with Cancel (ghost/secondary button) + Confirm\n"
+                "  (filled accent button). Destructive confirms use a red accent.\n"
+                "- Behavior: Escape key closes, backdrop click closes, focus moves to the card on open,\n"
+                "  and the promise resolves true/false. Animate in with opacity+scale (150ms ease-out).\n"
+                "Wrap this once as a reusable helper (e.g. `uiConfirm(message, opts)` returning a Promise)\n"
+                "and call it everywhere you would have used confirm(). Same for `uiPrompt(...)` when you\n"
+                "need text input: render a styled <input> inside the same modal shell.\n"
+                "Use a styled inline banner/toast for errors instead of alert(msg).\n\n"
+                "### 2. Visual quality bar (apply to everything you build)\n"
+                "- Establish a design token set at :root: background, surface, surface-2, border,\n"
+                "  text, text-muted, and ONE accent (+ accent-soft). Use those tokens, do not scatter hex codes.\n"
+                "- Typography: system-ui stack, base 14px, body line-height 1.5-1.6, headings 600-700 weight\n"
+                "  with tight letter-spacing. Never leave default browser font sizes on UI chrome.\n"
+                "- Spacing on a 4/8px rhythm. Generous padding (16-24px) inside cards and panels.\n"
+                "- Surfaces: 10-16px radii, 1px hairline borders (rgba), soft layered shadows. No harsh 1px black lines.\n"
+                "- Layout: CSS grid/flex with explicit gaps. Constrain content with max-width; never let text run edge to edge.\n"
+                "- States are mandatory: hover, focus-visible (visible accent ring), active, disabled (reduced opacity,\n"
+                "  cursor not-allowed) on every interactive element. Add 120-180ms transitions.\n"
+                "- Empty states are designed: a centered muted icon plus one helpful sentence and a primary action.\n"
+                "- Loading states use skeleton shimmer or a spinner, never a frozen blank region.\n"
+                "- Tables: sticky header, zebra or hairline dividers, right-aligned numerics, no cramped cells.\n"
+                "- Respect prefers-color-scheme OR commit fully to one deliberate dark theme. Test contrast (4.5:1 body text).\n"
+                "- Accessibility: real <button> elements, aria-labels on icon buttons, focus trap inside modals,\n"
+                "  and semantic landmarks. Keyboard-operable at minimum.\n\n"
+                "### 3. Self-review before you finish\n"
+                "Re-read your HTML/CSS and ask: would this look at home in a polished commercial product?\n"
+                "If any part is unstyled, cramped, misaligned, uses native dialogs, or has no hover/focus states,\n"
+                "fix it before declaring the task done. Never ship placeholder styling (no bare <button>,\n"
+                "no default <input> borders, no unstyled lists, no default blue links)."
+            )
 
         dynamic_preamble = "## Dynamic Context\n" + "\n".join(preamble_parts) + "\n\n" if preamble_parts else ""
         

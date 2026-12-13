@@ -1,8 +1,9 @@
 ﻿
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { ref, computed } from 'vue';
 import apiClient from '../services/api';
 import { useUiStore } from './ui';
+import { useDataStore } from './data';
 
 /**
  * Apps Studio state.
@@ -47,7 +48,25 @@ export const useAppsStore = defineStore('apps', () => {
      * Each segment is encoded on its own so the `/` separators survive (the
      * route is declared `{file_path:path}`), while spaces and `#` stay safe.
      */
-    function _encodePath(path) {
+    /**
+ * Refresh the DBApp registry lists that the user menu reads.
+ *
+ * `fetchApps()` in THIS store reloads studio PROJECTS, which is a different
+ * list: the user menu is fed by `dataStore.userApps` / `dataStore.systemApps`,
+ * filled from `/api/apps`. Publishing writes a registry row, so without this
+ * call the app exists in the database but stays invisible under "Running Apps"
+ * until a full page reload.
+ */
+function _refreshRegistryApps() {
+    try {
+        useDataStore().fetchApps();
+    } catch (e) {
+        // The menu is a convenience surface: a failed refresh must never turn a
+        // successful publish into an error.
+    }
+}
+
+function _encodePath(path) {
         return String(path || '')
             .split('/')
             .map(segment => encodeURIComponent(segment))
@@ -96,10 +115,26 @@ export const useAppsStore = defineStore('apps', () => {
         }
     }
 
-    async function createApp(title, description = '') {
+    async function createApp(title, description = '', template = null) {
         const formData = new FormData();
         formData.append('title', (title || 'New App').trim() || 'New App');
         formData.append('description', description);
+        // Optional template chosen in the new-app wizard. Sent only when the
+        // user actually picked something, so a plain creation keeps producing
+        // the single-file starter.
+        //
+        // `template_features` is always sent (possibly empty) whenever a template
+        // object is present: an empty list means "the user unticked everything",
+        // which the backend must honour instead of re-inheriting the preset's
+        // default features.
+        if (template && typeof template === 'object') {
+            formData.append('template_blueprint', template.blueprint || '');
+            formData.append('template_theme', template.theme || '');
+            formData.append('template_device', template.device || '');
+            formData.append('template_preset', template.preset || '');
+            const features = Array.isArray(template.features) ? template.features : [];
+            formData.append('template_features', features.join(','));
+        }
         try {
             const { data } = await apiClient.post('/api/apps-studio/apps', formData, {
                 headers: { 'Content-Type': 'multipart/form-data' },
@@ -425,6 +460,351 @@ export const useAppsStore = defineStore('apps', () => {
     }
 
     /**
+     * Re-read the project from the server.
+     *
+     * The companion's assistant writes through the artefact system, so after a
+     * generation the local `files`/`fileList` state is stale by construction.
+     * Everything that mutates app files outside this store must funnel through
+     * here to keep the editor and the served tree in sync.
+     */
+    async function refreshFiles(appId = null) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        return loadApp(target);
+    }
+
+    // ── Pre-flight checks ───────────────────────────────────────────────────
+    // ── Runtime console ─────────────────────────────────────────────────────
+    /**
+     * Read the live preview's captured console output.
+     *
+     * Served app documents report errors back to the platform
+     * (`backend/routers/apps_studio_console.py`), where the Studio assistant
+     * reads them through its `read_app_console` tool. This exposes the same
+     * buffer to the UI so a human can inspect it too.
+     */
+    async function fetchConsole(appId = null, { level = 'warn', limit = 100 } = {}) {
+        const app = appId ? apps.value.find(a => a.id === appId) : activeApp.value;
+        if (!app) return null;
+        try {
+            const { data } = await apiClient.get(
+                `/api/apps-studio/console/${app.owner}/${app.slug}`,
+                { params: { level, limit } }
+            );
+            return data;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    /** Erase the captured console buffer for this app. */
+    async function clearConsole(appId = null) {
+        const app = appId ? apps.value.find(a => a.id === appId) : activeApp.value;
+        if (!app) return null;
+        try {
+            const { data } = await apiClient.delete(
+                `/api/apps-studio/console/${app.owner}/${app.slug}`
+            );
+            _notify(`Cleared ${data.removed ?? 0} console entrie(s).`, 'info');
+            return data;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Could not clear the console.', 'error');
+            return null;
+        }
+    }
+
+    // ── Full-page asset audit ───────────────────────────────────────────────
+    const assetReport = ref(null);
+    const isAuditingAssets = ref(false);
+
+    /**
+     * Verify every asset the app would request when opened full-page.
+     *
+     * `testApp()` checks bundle structure; this answers a different question:
+     * will the CSS, JS, images, fonts and audio actually load with a usable
+     * content type? It also walks stylesheets, resolving `url(...)` relative to
+     * the stylesheet that declares it -- the usual cause of missing fonts.
+     */
+    // ── Design templates & companion configuration ─────────────────────────
+    const designCatalog = ref(null);
+    const designChoice = ref(null);
+    const companionConfig = ref(null);
+    const isLoadingDesign = ref(false);
+    const isApplyingTemplate = ref(false);
+
+    /** Curated preset combinations offered by the new-app wizard gallery. */
+    const templatePresets = computed(() => designCatalog.value?.presets || []);
+
+    /** Multi-select build features offered by the new-app wizard. */
+    const templateFeatures = computed(() => designCatalog.value?.features || []);
+
+    /** Themes, blueprints and device strategies (cached for the session). */
+    async function fetchDesignCatalog(force = false) {
+        if (designCatalog.value && !force) return designCatalog.value;
+        try {
+            const { data } = await apiClient.get('/api/apps-studio/design/catalog');
+            designCatalog.value = data;
+            return data;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Could not load the design catalog.', 'error');
+            return null;
+        }
+    }
+
+    /** The app's stored design choice plus its companion configuration. */
+    async function fetchAppConfig(appId = null) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        isLoadingDesign.value = true;
+        try {
+            const { data } = await apiClient.get(`/api/apps-studio/apps/${target}/config`);
+            designChoice.value = data?.design || null;
+            companionConfig.value = data?.companion || null;
+            return data;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Could not load the app configuration.', 'error');
+            return null;
+        } finally {
+            isLoadingDesign.value = false;
+        }
+    }
+
+    /** Record a design choice without writing any file. */
+    async function saveDesignChoice(choice, appId = null) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        try {
+            const { data } = await apiClient.put(
+                `/api/apps-studio/apps/${target}/design`,
+                choice || {}
+            );
+            designChoice.value = data?.design || designChoice.value;
+            return data?.design;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Could not save the design choice.', 'error');
+            throw e;
+        }
+    }
+
+    /**
+     * Materialise the chosen template into the project.
+     *
+     * This writes index.html + the CSS/JS files through the artefact pipeline,
+     * so the previous content stays revertible from the Versions tab.
+     */
+    async function applyTemplate(choice, { overwrite = true } = {}, appId = null) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        isApplyingTemplate.value = true;
+        try {
+            const { data } = await apiClient.post(
+                `/api/apps-studio/apps/${target}/apply-template`,
+                { ...(choice || {}), overwrite }
+            );
+            designChoice.value = data?.design || designChoice.value;
+            if (data?.bundle) _applyBundle(data.bundle);
+            const created = (data?.created || []).length;
+            const replaced = (data?.overwritten || []).length;
+            _notify(
+                `Template applied — ${created} file(s) created, ${replaced} rewritten.`,
+                'success'
+            );
+            return data;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Could not apply the template.', 'error');
+            throw e;
+        } finally {
+            isApplyingTemplate.value = false;
+        }
+    }
+
+    /** Update the companion's capabilities, effort level or attached skills. */
+    /**
+     * Restyle the EXISTING app through the companion, not by overwriting files.
+     *
+     * Once the app holds real code, applying a template would destroy it. The
+     * honest way to change its look is to ask the model to do it with the
+     * design tokens it already has, so this persists the chosen style as the
+     * project's design choice (so the per-turn brief agrees with the intent)
+     * and returns the prompt the caller should send to the companion.
+     */
+    async function restyleApp(choice, appId = null) {
+        const target = appId || activeAppId.value;
+        const blueprint = (choice && choice.blueprint) || '';
+        const theme = (choice && choice.theme) || '';
+        const device = (choice && choice.device) || '';
+        const features = Array.isArray(choice?.features)
+            ? choice.features.filter(Boolean)
+            : null;
+        if (!target) return null;
+
+        // Only the aspects the user actually changed are restated, so the model
+        // does not rewrite structure when the intent was "just change colours".
+        const parts = [];
+        if (theme) parts.push(`switch the whole app to the "${theme}" theme (its palette, accent and surfaces)`);
+        if (blueprint) parts.push(`reorganise the layout into the "${blueprint}" structure`);
+        if (device) parts.push(`make the responsive strategy "${device}"`);
+        if (features && features.length) {
+            parts.push(`also implement these build features: ${features.join(', ')}`);
+        }
+        if (parts.length === 0) return null;
+
+        const payload = { blueprint, theme, device };
+        if (features !== null) payload.features = features;
+        await saveDesignChoice(payload, target);
+
+        return (
+            `Restyle this app without changing what it does: ${parts.join('; ')}. `
+            + 'Reuse the design tokens already defined at the top of the stylesheet '
+            + '(background, surface, border, text, accent) instead of introducing new '
+            + 'hex colours, keep every existing feature and element id working, and '
+            + 'preserve the current file structure. Edit the files in place.'
+        );
+    }
+
+    async function saveCompanionConfig(partial, appId = null) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        try {
+            const { data } = await apiClient.put(
+                `/api/apps-studio/apps/${target}/companion`,
+                partial || {}
+            );
+            companionConfig.value = data?.companion || companionConfig.value;
+            return data?.companion;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Could not save the companion settings.', 'error');
+            throw e;
+        }
+    }
+
+    async function testAssets(appId = null) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        isAuditingAssets.value = true;
+        try {
+            const { data } = await apiClient.post(
+                `/api/apps-studio/apps/${target}/test-assets`
+            );
+            assetReport.value = data;
+            const missing = data?.counts?.missing || 0;
+            const wrongType = data?.counts?.wrong_type || 0;
+            if (missing || wrongType) {
+                _notify(
+                    `${missing + wrongType} asset(s) would fail full-page — see the report.`,
+                    'warning'
+                );
+            } else {
+                _notify('All assets load and are served correctly.', 'success');
+            }
+            return data;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Could not audit the assets.', 'error');
+            throw e;
+        } finally {
+            isAuditingAssets.value = false;
+        }
+    }
+
+    // ── Pre-flight checks ───────────────────────────────────────────────────
+    const testReport = ref(null);
+    const isTesting = ref(false);
+
+    /** Run the server's static validation pass over the app bundle. */
+    async function testApp(appId = null) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        isTesting.value = true;
+        try {
+            const { data } = await apiClient.post(`/api/apps-studio/apps/${target}/test`);
+            testReport.value = data;
+            const failures = (data?.checks || []).filter(c => c.status === 'fail').length;
+            if (failures) {
+                _notify(`${failures} blocking issue(s) found — see the report.`, 'warning');
+            } else {
+                _notify('All checks passed.', 'success');
+            }
+            return data;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Could not run the checks.', 'error');
+            throw e;
+        } finally {
+            isTesting.value = false;
+        }
+    }
+
+    // ── Publishing ──────────────────────────────────────────────────────────
+    const publishState = ref({ published: false, public: false, can_publish: false, db_app_id: null });
+    const isPublishing = ref(false);
+
+    async function fetchPublishState(appId = null) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        try {
+            const { data } = await apiClient.get(`/api/apps-studio/apps/${target}/publish`);
+            publishState.value = data;
+            return data;
+        } catch (e) {
+            publishState.value = { published: false, public: false, can_publish: false, db_app_id: null };
+            return null;
+        }
+    }
+
+    /**
+     * Publish (or re-publish) the app into the platform registry.
+     *
+     * `public` is an administrator-only escalation: a public app appears in every
+     * user's Running Apps menu, a private one only in its owner's.
+     */
+    async function publishApp(appId = null, { public: isPublic = false } = {}) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        isPublishing.value = true;
+        try {
+            const { data } = await apiClient.post(
+                `/api/apps-studio/apps/${target}/publish`,
+                { public: !!isPublic }
+            );
+            publishState.value = { ...data, can_publish: true };
+            // A published app becomes a DBApp registry row, which is what the
+            // user menu renders. `fetchApps()` here only reloads studio
+            // PROJECTS, so without this refresh the app would exist in the
+            // database but never appear in "Running Apps" until a full reload.
+            _refreshRegistryApps();
+            _notify(
+                data.public
+                    ? 'Published for every user.'
+                    : 'Published to your Running Apps menu.',
+                'success'
+            );
+            return data;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Publishing failed.', 'error');
+            throw e;
+        } finally {
+            isPublishing.value = false;
+        }
+    }
+
+    async function unpublishApp(appId = null) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        isPublishing.value = true;
+        try {
+            const { data } = await apiClient.delete(`/api/apps-studio/apps/${target}/publish`);
+            publishState.value = { ...data, can_publish: true };
+            _refreshRegistryApps();
+            _notify('App unpublished.', 'info');
+            return data;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Could not unpublish the app.', 'error');
+            throw e;
+        } finally {
+            isPublishing.value = false;
+        }
+    }
+
+    /**
      * Download the app as a self-contained FastAPI project.
      * The server streams a ZIP; save it through an object URL so the download
      * works even though the request carries an Authorization header.
@@ -459,10 +839,17 @@ export const useAppsStore = defineStore('apps', () => {
         activeApp, files, fileList, canEdit, isLoadingApp, dirtyPaths, isSaving,
         serveUrl, entryUrl,
         fetchApps, createApp, deleteApp, renameApp, duplicateApp,
-        loadApp, updateFileContent, isDirty,
+        loadApp, refreshFiles, updateFileContent, isDirty,
         saveFile, saveAllDirty, createFile, deleteFile, uploadAsset,
         updateSettings, syncFromZoo,
         fetchShares, saveShares, revokeShare, exportApp,
         fetchFileHistory, fetchFileVersion, revertFile,
+        testApp, testReport, isTesting,
+        testAssets, assetReport, isAuditingAssets,
+        designCatalog, designChoice, companionConfig, isLoadingDesign, isApplyingTemplate,
+        templatePresets, templateFeatures,
+        fetchDesignCatalog, fetchAppConfig, saveDesignChoice, applyTemplate, restyleApp, saveCompanionConfig,
+        fetchConsole, clearConsole,
+        fetchPublishState, publishApp, unpublishApp, publishState, isPublishing,
     };
 });

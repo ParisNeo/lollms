@@ -67,8 +67,24 @@ from backend.routers.apps_studio_data import (  # noqa: E402  (circular-safe lat
 apps_studio_router.include_router(apps_studio_data_router)
 
 from backend.routers.apps_studio_sharing import build_app_sharing_router  # noqa: E402
+from backend.routers.apps_studio_publish import build_app_publish_router  # noqa: E402
+from backend.routers.apps_studio_test import build_app_test_router  # noqa: E402
+from backend.routers.apps_studio_console import build_app_console_router  # noqa: E402
+from backend.routers.apps_studio_assets import build_app_assets_router  # noqa: E402
+from backend.routers.apps_studio_templates import build_app_templates_router  # noqa: E402
+from backend.routers.apps_studio_powers import (  # noqa: E402
+    build_app_powers_router,
+    build_remote_powers_router,
+)
 
 build_app_sharing_router(apps_studio_router)
+build_app_publish_router(apps_studio_router)
+build_app_test_router(apps_studio_router)
+build_app_console_router(apps_studio_router)
+build_app_assets_router(apps_studio_router)
+build_app_templates_router(apps_studio_router)
+build_app_powers_router(apps_studio_router)
+build_remote_powers_router(apps_studio_router)
 
 from backend.routers.apps_studio_export import build_app_export_router  # noqa: E402
 
@@ -161,6 +177,12 @@ def _read_settings(discussion) -> Dict[str, Any]:
 
 def _write_settings(discussion, settings: Dict[str, Any]) -> None:
     discussion.set_metadata_item(PROJECT_SETTINGS_KEY, settings)
+    # Title/slug/entry live here, so the slug->project cache must not outlive a
+    # settings change. Owned by the caller's user; a miss is harmless.
+    try:
+        _invalidate_project_cache(_owner_of(discussion))
+    except Exception:
+        _invalidate_project_cache()
 
 
 def _bump_files_rev(settings: Dict[str, Any]) -> Dict[str, Any]:
@@ -301,7 +323,13 @@ def _write_text_file(
 
 # Files the app-builder chat must always see: the entry document it edits and
 # the backend declaration it must respect.
-CONTEXT_FILES = {DEFAULT_ENTRY, "app.backend.json", "BACKEND.md", "README.md"}
+CONTEXT_FILES = {
+    DEFAULT_ENTRY,
+    "app.backend.json",
+    "BACKEND.md",
+    "ASSETS.md",
+    "README.md",
+}
 
 
 def _is_context_file(path: str) -> bool:
@@ -331,27 +359,45 @@ def _soft_delete_file(discussion, path: str) -> bool:
     return True
 
 
+def _files_fingerprint(settings: Dict[str, Any], artefacts: Dict[str, Dict[str, Any]]) -> str:
+    """
+    Identity of the file set currently backing an app.
+
+    Derived from artefact **versions** (not from a manually bumped revision):
+    the project companion writes through the artefact system directly, so only
+    the version chain is guaranteed to move whenever the agent edits a file. A
+    revision-only marker would keep serving the pre-generation tree.
+    """
+    parts = [f"rev={settings.get('files_rev') or ''}"]
+    for path in sorted(artefacts):
+        art = artefacts.get(path) or {}
+        parts.append(f"{path}@{art.get('version')}")
+    for asset in sorted(settings.get("assets") or []):
+        parts.append(f"asset:{asset}")
+    return "\n".join(parts)
+
+
 def _materialize_files(username: str, discussion, project_id: str, force: bool = False) -> Path:
     """
     Mirror the project's text artefacts onto disk so the static server (and any
     relative ``src``/``href`` in the app) can read them.
 
-    A ``.files_rev`` marker stores the revision that produced the current tree;
-    matching revisions skip the copy entirely, so serving stays cheap.
+    A ``.files_rev`` marker stores the fingerprint of the tree it produced;
+    a matching fingerprint skips the copy entirely, so serving stays cheap.
     """
     settings = _read_settings(discussion)
     root = _ensure_project_workspace(username, discussion, project_id)
     marker = root / ".files_rev"
 
-    revision = settings["files_rev"] or ""
-    if not force and revision:
+    artefacts = _list_file_artefacts(discussion)
+    fingerprint = _files_fingerprint(settings, artefacts)
+    if not force:
         try:
-            if marker.read_text(encoding="utf-8").strip() == revision:
+            if marker.read_text(encoding="utf-8").strip() == fingerprint:
                 return root
         except OSError:
             pass
 
-    artefacts = _list_file_artefacts(discussion)
     keep: Set[Path] = set()
     for path, art in artefacts.items():
         try:
@@ -381,7 +427,7 @@ def _materialize_files(username: str, discussion, project_id: str, force: bool =
     _prune_stale_files(root, keep)
 
     try:
-        marker.write_text(revision or "0", encoding="utf-8")
+        marker.write_text(fingerprint, encoding="utf-8")
     except OSError:
         pass
     return root
@@ -405,7 +451,7 @@ def _prune_stale_files(root: Path, keep: Set[Path]) -> None:
             continue
         try:
             candidate.unlink()
-        except OSError:
+        except OSError as exc:
             trace_exception(exc)
 
     # Drop directories that became empty, deepest first, but never the root.
@@ -471,8 +517,51 @@ def _list_user_projects(username: str) -> List[Dict[str, Any]]:
     return projects
 
 
+# Slug resolution used to re-scan every discussion of the user on *every* data
+# request (6 requests paid it 6 times, and each pass re-reads and JSON-decodes
+# the metadata of the whole list). Entries are short-lived, a miss always
+# refreshes before giving up, and settings writes drop the entry outright, so a
+# stale hit can never hide an app the user just created or renamed.
+import threading as _threading  # local alias: this module may not import it
+import time as _time
+
+_PROJECT_CACHE_TTL_SECONDS = 20.0
+_PROJECT_CACHE: Dict[str, "tuple[float, List[Dict[str, Any]]]"] = {}
+_PROJECT_CACHE_GUARD = _threading.Lock()
+
+
+def _invalidate_project_cache(username: Optional[str] = None) -> None:
+    """Forget cached project lists (all users when ``username`` is None)."""
+    with _PROJECT_CACHE_GUARD:
+        if username is None:
+            _PROJECT_CACHE.clear()
+        else:
+            _PROJECT_CACHE.pop(username, None)
+
+
+def _cached_user_projects(username: str) -> List[Dict[str, Any]]:
+    """``_list_user_projects`` with a short TTL, so hot paths stop re-scanning."""
+    now = _time.monotonic()
+    with _PROJECT_CACHE_GUARD:
+        entry = _PROJECT_CACHE.get(username)
+        if entry is not None and now - entry[0] < _PROJECT_CACHE_TTL_SECONDS:
+            return entry[1]
+
+    projects = _list_user_projects(username)
+    with _PROJECT_CACHE_GUARD:
+        _PROJECT_CACHE[username] = (now, projects)
+    return projects
+
+
 def _find_project_id_by_slug(username: str, slug: str) -> Optional[str]:
-    for project in _list_user_projects(username):
+    for project in _cached_user_projects(username):
+        if project["settings"]["slug"] == slug:
+            return project["id"]
+
+    # A miss can simply mean the cache predates a create or a slug change, so
+    # refresh exactly once before reporting the app as absent.
+    _invalidate_project_cache(username)
+    for project in _cached_user_projects(username):
         if project["settings"]["slug"] == slug:
             return project["id"]
     return None
@@ -830,6 +919,23 @@ async def list_apps(
 async def create_app(
     title: str = Form(default="New App"),
     description: str = Form(default=""),
+    # Optional template picked in the new-app wizard. Chosen at CREATION time,
+    # never applied over an existing app: once the companion has written real
+    # code, restyling is a prompt-driven edit, not a file overwrite.
+    #
+    # `template_preset` is a named combination of the three axes. It only fills
+    # the axes the caller left empty, so an explicit id always wins and a stale
+    # preset can never override a deliberate choice.
+    #
+    # `template_features` is comma-separated because this endpoint consumes
+    # multipart form data, and it is `Optional` so that "the field was not sent"
+    # (None: inherit the preset's features) stays distinguishable from "the user
+    # unticked every feature" ("" : a real, empty selection).
+    template_blueprint: str = Form(default=""),
+    template_theme: str = Form(default=""),
+    template_device: str = Form(default=""),
+    template_preset: str = Form(default=""),
+    template_features: Optional[str] = Form(default=None),
     current_user: UserAuthDetails = Depends(get_current_active_user),
 ):
     created = create_app_project(
@@ -838,12 +944,76 @@ async def create_app(
         description=description,
     )
     discussion = _load_project(current_user.username, created["id"])
-    _write_text_file(
-        discussion,
-        DEFAULT_ENTRY,
-        _starter_html(created["title"]),
-        current_user.username,
+
+    from backend.routers.apps_studio_template_presets import (
+        normalize_feature_ids,
+        preset_seed,
     )
+
+    requested_preset = (template_preset or "").strip()
+    preset = preset_seed(requested_preset) if requested_preset else {}
+    if requested_preset and not preset:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown template preset: '{requested_preset}'.",
+        )
+
+    blueprint = (template_blueprint or "").strip() or preset.get("blueprint", "")
+    theme = (template_theme or "").strip() or preset.get("theme", "")
+    device = (template_device or "").strip() or preset.get("device", "")
+    # The wizard sends the preset's own features pre-filled, but a user may have
+    # deselected some of them, so an explicit (even empty) list always wins and
+    # only an absent field inherits the preset set.
+    if template_features is None:
+        features = normalize_feature_ids(preset.get("features"))
+    else:
+        features = normalize_feature_ids(template_features)
+
+    # An empty template selection keeps the classic single-file starter, so the
+    # wizard is genuinely optional and a plain "New App" behaves as before.
+    use_template = bool(blueprint or theme or device or features)
+
+    if use_template:
+        from backend.routers.apps_studio_design_system import build_template_files
+        from backend.routers.apps_studio_templates import write_design
+
+        design_seed = {
+            "blueprint": blueprint,
+            "theme": theme,
+            "device": device,
+            "preset": preset.get("preset", ""),
+            "features": features,
+            # The template IS being written right now, so the project must be
+            # recorded as "applied": that is what tells the build prompt these
+            # files already exist and must be read and reused rather than
+            # replaced. `write_design` normalises the empty ids onto defaults.
+            "applied": True,
+        }
+        design = write_design(discussion, design_seed)
+        files = build_template_files(
+            design["blueprint"],
+            design["theme"],
+            design["device"],
+            created["title"],
+            preset_id=design["preset"] or None,
+            feature_ids=design["features"],
+        )
+        for path, content in files.items():
+            _write_text_file(
+                discussion,
+                path,
+                content,
+                current_user.username,
+                active=_is_context_file(path),
+            )
+    else:
+        _write_text_file(
+            discussion,
+            DEFAULT_ENTRY,
+            _starter_html(created["title"]),
+            current_user.username,
+        )
+
     settings = _bump_files_rev(_read_settings(discussion))
     _write_settings(discussion, settings)
     discussion.commit()
@@ -1314,10 +1484,15 @@ def _lookup_owner_in_db(project_id: str) -> Optional[str]:
 
     db = SessionLocal()
     try:
-        rows = db.query(DBApp).filter(DBApp.is_installed.is_(True)).all()
+        rows = db.query(DBApp).all()
         for row in rows:
             metadata = row.app_metadata or {}
-            if metadata.get("studio_discussion_id") == project_id:
+            if metadata.get("studio_discussion_id") != project_id:
+                continue
+            # A zoo install is public by construction; a studio project only
+            # becomes reachable by other accounts once an administrator has
+            # published it publicly (see apps_studio_publish).
+            if bool(row.is_installed) or bool(metadata.get("studio_public")):
                 return metadata.get("studio_owner")
     except Exception as exc:
         trace_exception(exc)
@@ -1424,19 +1599,74 @@ def _inject_base(html: str, base_href: str) -> str:
     return base_tag + html
 
 
+def _inject_head_scripts(html: str, scripts: List[str]) -> str:
+    """
+    Insert ``scripts`` as early as possible in the document.
+
+    Platform scripts MUST be installed *before* the app's own ``<script>`` tags.
+    An app typically references ``window.appDB`` at the top level of its inline
+    script or inside a DOMContentLoaded handler; if the SDK is appended before
+    ``</body>`` it arrives after that code has already run, the guard sees
+    ``undefined`` and the app bails out with a "this app must run inside the
+    platform" banner even though it is served by the platform.
+
+    ``<head>`` is the earliest safe insertion point (before ``<body>`` scripts,
+    but with ``document`` already available).
+    """
+    payload = "".join(script for script in scripts if script)
+    if not payload:
+        return html
+
+    head_match = re.search(r"<head[^>]*>", html, re.IGNORECASE)
+    if head_match:
+        return html[: head_match.end()] + payload + html[head_match.end():]
+
+    html_match = re.search(r"<html[^>]*>", html, re.IGNORECASE)
+    if html_match:
+        return (
+            html[: html_match.end()]
+            + "<head>"
+            + payload
+            + "</head>"
+            + html[html_match.end():]
+        )
+
+    return payload + html
+
+
 def _inject_backend_sdk(html: str, owner: str, slug: str) -> str:
     """
-    Add the data-service client to an app document.
+    Add the platform clients to an app document.
 
-    Apps get their backend (``window.appDB``) for free: the platform injects the
-    SDK so an app never has to know its own mount path or credentials.
+    Apps get their backend (``window.appDB``) and their access to the platform's
+    model powers (``window.lollmsPowers``) for free: the platform injects both
+    SDKs so an app never has to know its own mount path, credentials, or model
+    names -- and never has to embed an API key of its own.
     """
     from backend.routers.apps_studio_data import sdk_script
+    from backend.routers.apps_studio_powers import powers_sdk_script
 
-    tag = f"<script>{sdk_script(owner, slug)}</script>"
-    if re.search(r"</body>", html, re.IGNORECASE):
-        return re.sub(r"</body>", lambda _m: tag + "</body>", html, count=1, flags=re.IGNORECASE)
-    return html + tag
+    return _inject_head_scripts(
+        html,
+        [
+            f"<script>{sdk_script(owner, slug)}</script>",
+            f"<script>{powers_sdk_script(owner, slug)}</script>",
+        ],
+    )
+
+
+def _inject_console_bridge(html: str, owner: str, slug: str) -> str:
+    """
+    Add the runtime console capture bridge to an app document.
+
+    The bridge reports JavaScript errors, uncaught exceptions, promise
+    rejections and failed requests back to the platform, where the Studio
+    assistant reads them through its ``read_app_console`` tool. It is injected
+    in ``<head>`` so failures during the app's own bootstrap are captured too.
+    """
+    from backend.routers.apps_studio_console import console_bridge_script
+
+    return _inject_head_scripts(html, [f"<script>{console_bridge_script(owner, slug)}</script>"])
 
 
 def _resolve_served_app(owner: str, slug: str) -> str:
@@ -1515,8 +1745,10 @@ async def serve_app(
             raw = candidate.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             raise HTTPException(status_code=500, detail=f"Could not read the app entry document: {exc}")
-        document = _inject_backend_sdk(
-            _inject_base(raw, base_href), owner_username, slug
+        document = _inject_console_bridge(
+            _inject_backend_sdk(_inject_base(raw, base_href), owner_username, slug),
+            owner_username,
+            slug,
         )
         response = HTMLResponse(content=document, headers=headers)
         _attach_app_cookie(response, request)
@@ -1691,8 +1923,16 @@ form.addEventListener('submit', async (event) => {
 
 
 def _starter_html(title: str) -> str:
-    """The initial, working single-file app."""
-    return _STARTER_INDEX.replace("__TITLE__", title)
+    """
+    The initial, working single-file app.
+
+    The template lives in ``backend.routers.apps_studio_starter`` so the reference
+    implementation of the UI standards (design tokens, in-app modal replacing
+    ``confirm()``/``prompt()``, real empty/loading/error states) stays readable.
+    """
+    from backend.routers.apps_studio_starter import build_starter_html
+
+    return build_starter_html(title)
 
 
 
@@ -1710,6 +1950,101 @@ _STARTER_SCHEMA = """{
   }
 }
 """
+
+_STARTER_ASSETS_DOC = """# Assets
+
+Apps can ship real binary art: textures, 3D models, audio and fonts. The
+platform serves them from the app's own sub-path and includes them in the
+export bundle, so a relative path is all your code needs.
+
+## Where assets live
+
+```
+/index.html
+/app.backend.json
+/textures/ground.png      <- generated or uploaded
+/models/hero.glb          <- uploaded
+/audio/theme.mp3
+```
+
+Reference them **relatively** from `index.html`:
+
+```html
+<img src="textures/ground.png" alt="">
+```
+
+```js
+const loader = new THREE.TextureLoader();
+const ground = loader.load('textures/ground.png');
+ground.colorSpace = THREE.SRGBColorSpace;     // colour maps only
+ground.wrapS = ground.wrapT = THREE.RepeatWrapping;
+ground.repeat.set(8, 8);
+ground.anisotropy = renderer.capabilities.getMaxAnisotropy();
+```
+
+## Generating textures
+
+Ask the Apps Studio companion to generate one; it has a `generate_app_texture`
+tool that runs the configured text-to-image binding and writes the result
+straight into this app:
+
+| kind | use it for |
+| --- | --- |
+| `tileable` | ground, walls, floors (seamless, flat lighting) |
+| `sprite` | billboards, characters, icons |
+| `skybox` | a 360 degree equirectangular panorama |
+| `ui` | panel and surface textures |
+| `concept` | art reference, not applied directly |
+
+Sizes snap to **256 / 512 / 1024** because GPU sampling is defined for
+power-of-two dimensions. A non-power-of-two texture cannot use repeat wrapping
+and will lose its mipmaps.
+
+## Inspecting assets
+
+The companion has `list_app_assets` and `inspect_asset`. They report, for every
+file: byte size, image dimensions, power-of-two and squareness, glTF mesh /
+material / texture / animation counts and animation names, whether the file is
+actually referenced by your code, and any concrete problem (empty file, model
+with no meshes, image with unreadable dimensions).
+
+Use them instead of assuming: a 0-byte write and a model with no animations both
+look fine in source review and both ship as a bug.
+
+## GLB models
+
+```js
+import { GLTFLoader } from 'https://esm.sh/three@0.160.0/examples/jsm/loaders/GLTFLoader.js';
+
+const gltf = await new GLTFLoader().loadAsync('models/hero.glb');
+const hero = gltf.scene;
+
+// Centre and scale from real bounds, never by guesswork.
+const box = new THREE.Box3().setFromObject(hero);
+const size = box.getSize(new THREE.Vector3());
+hero.position.y -= box.min.y;
+hero.scale.setScalar(1.8 / Math.max(size.x, size.y, size.z));
+
+hero.traverse((node) => {
+  if (node.isMesh) { node.castShadow = true; node.receiveShadow = true; }
+});
+
+// Animations exist only if the file has them - check first.
+if (gltf.animations.length) {
+  const mixer = new THREE.AnimationMixer(hero);
+  const clip = gltf.animations.find(a => /idle/i.test(a.name)) || gltf.animations[0];
+  mixer.clipAction(clip).play();
+  // advance mixer by the SAME clamped delta as your render loop
+}
+```
+
+## Rules
+
+* Never reference an asset you have not confirmed exists.
+* Never ship a placeholder gradient where a generated texture would do.
+* A black canvas with no message is a failure state: say what went wrong.
+"""
+
 
 _STARTER_BACKEND_DOC = """# Backend
 
@@ -1864,6 +2199,9 @@ def bootstrap_project_files(username: str, project_id: str, author: str) -> None
         ("LICENSE.md", _STARTER_LICENSE.replace("__YEAR__", year).replace("__OWNER__", author)),
         (BACKEND_SCHEMA_FILENAME, _STARTER_SCHEMA),
         ("BACKEND.md", _STARTER_BACKEND_DOC),
+        # The asset contract is a context file: the companion must know how to
+        # generate, reference and verify art before it writes a game.
+        ("ASSETS.md", _STARTER_ASSETS_DOC),
     ):
         # Contract files are loaded into the chat context: the builder must see
         # the backend declaration it has to respect.

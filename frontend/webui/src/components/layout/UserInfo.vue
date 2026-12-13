@@ -50,6 +50,7 @@ const isDiscussionActive = computed(() => route.path === '/' && uiStore.mainView
 const isNotesStudioActive = computed(() => route.path.startsWith('/notes'));
 const isSkillsStudioActive = computed(() => route.path.startsWith('/skills'));
 const isArtefactsStudioActive = computed(() => route.path.startsWith('/artefacts'));
+const isAppsStudioActive = computed(() => route.path.startsWith('/apps-studio'));
 const isNewsStudioActive = computed(() => route.path.startsWith('/news'));
 const isNotebooksActive = computed(() => route.path.startsWith('/notebooks') || route.path.startsWith('/notebook-studio'));
 const isImageStudioActive = computed(() => route.path.startsWith('/image-studio'));
@@ -86,6 +87,23 @@ function openDiscussionStudio() {
     router.push('/');
     uiStore.setMainView('chat');
     closeMenu();
+}
+
+/**
+ * Build a launchable URL for an app.
+ *
+ * A plain `<a href>` cannot send an `Authorization` header, and the app-serving
+ * endpoint authenticates the *first* document request with a `?token=` query
+ * parameter (it then mints the path-scoped cookie that carries every
+ * sub-resource). Without the token the launch lands on a 401, which looks like
+ * the app simply does not exist.
+ */
+function appLaunchUrl(app) {
+    if (!app?.url) return '#';
+    const token = localStorage.getItem('lollms-token');
+    if (!token) return app.url;
+    const separator = app.url.includes('?') ? '&' : '?';
+    return `${app.url}${separator}token=${encodeURIComponent(token)}`;
 }
 
 const vOnClickOutside = {
@@ -192,7 +210,7 @@ const vOnClickOutside = {
                                 <span>About</span>
                             </router-link>
 
-                            <button v-if="runningApps.length > 0" @click="activeSubMenu = 'apps'" class="menu-item flex items-center justify-between group">
+                            <button @click="activeSubMenu = 'apps'" class="menu-item flex items-center justify-between group">
                                 <div class="flex items-center gap-3">
                                     <IconTicket class="h-5 w-5 text-green-500" />
                                     <span>Running Apps</span>
@@ -258,6 +276,15 @@ const vOnClickOutside = {
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Artefacts Studio</span>
                                     <span class="text-[10px] opacity-60">Live Apps, SVG & Code</span>
+                                </div>
+                            </router-link>
+
+                            <!-- Apps Studio -->
+                            <router-link to="/apps-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isAppsStudioActive}">
+                                <IconSquares2x2 class="h-5 w-5 text-emerald-500 shrink-0" />
+                                <div class="flex flex-col text-left min-w-0">
+                                    <span class="font-bold truncate">Apps Studio</span>
+                                    <span class="text-[10px] opacity-60">Build & Publish Apps</span>
                                 </div>
                             </router-link>
 
@@ -360,10 +387,17 @@ const vOnClickOutside = {
                             </button>
                             <div class="px-4 py-2 text-[10px] font-black uppercase text-gray-400 tracking-widest border-b dark:border-gray-700 mb-1">Active Services</div>
                             <div class="overflow-y-auto max-h-[300px]">
-                                <a v-for="app in runningApps" :key="app.id" :href="app.url" target="_blank" rel="noopener noreferrer" class="menu-item flex items-center gap-3">
+                                <a v-for="app in runningApps" :key="app.id" :href="appLaunchUrl(app)" target="_blank" rel="noopener noreferrer" class="menu-item flex items-center gap-3">
                                     <UserAvatar :icon="app.icon" :username="app.name" size-class="h-5 w-5" />
                                     <span class="truncate">{{ app.name }}</span>
                                 </a>
+                                <!-- An empty list must not be a dead end: point the user
+                                     at the place where apps are created and published. -->
+                                <div v-if="runningApps.length === 0" class="px-4 py-3 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">
+                                    No running apps yet.
+                                    <router-link to="/apps-studio" @click="closeMenu" class="font-semibold text-blue-500 hover:underline">Open Apps Studio</router-link>
+                                    to build and publish one.
+                                </div>
                             </div>
                         </div>
                     </transition>

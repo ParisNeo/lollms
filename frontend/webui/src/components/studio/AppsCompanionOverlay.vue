@@ -14,10 +14,11 @@
  * The launcher is an animated SVG mascot that reacts to what is happening
  * (idle / thinking / browsing versions) instead of a plain text button.
  */
-import { ref, computed, watch, nextTick, onMounted } from 'vue';
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useAppsStore } from '../../stores/apps';
 import { useDiscussionsStore } from '../../stores/discussions';
+import { useSkillsStore } from '../../stores/skills';
 import { useUiStore } from '../../stores/ui';
 
 import IconChatBubbleLeftRight from '../../assets/icons/IconChatBubbleLeftRight.vue';
@@ -27,6 +28,20 @@ import IconArrowPath from '../../assets/icons/IconArrowPath.vue';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 import IconCode from '../../assets/icons/IconCode.vue';
 import IconMinus from '../../assets/icons/IconMinus.vue';
+import IconThinking from '../../assets/icons/IconThinking.vue';
+import IconChevronRight from '../../assets/icons/IconChevronRight.vue';
+import IconCopy from '../../assets/icons/IconCopy.vue';
+import IconTrash from '../../assets/icons/IconTrash.vue';
+import CompanionAttachMenu from './CompanionAttachMenu.vue';
+
+// Assistant content arrives interleaved with Lollms protocol tags. The parser
+// turns them into collapsible, rounded parts so the panel never prints raw
+// <processing> logs, tool payloads or round markers.
+import { parseCompanionContent } from '../../services/companionContentParser';
+// The project-standard sanitised markdown pipeline: escapes raw HTML, strips
+// script/style/link blocks, inline styles, event handlers and dangerous URL
+// schemes. Markdown is rendered, never trusted.
+import { parsedMarkdown } from '../../services/markdownParser';
 
 const props = defineProps({
     open: { type: Boolean, default: false },
@@ -39,10 +54,16 @@ const emit = defineEmits(['update:open', 'refresh']);
 
 const appsStore = useAppsStore();
 const discussionsStore = useDiscussionsStore();
+const skillsStore = useSkillsStore();
 const uiStore = useUiStore();
 
 const { activeAppId, activeApp, files, fileList, canEdit } = storeToRefs(appsStore);
 const { messages, generationInProgress } = storeToRefs(discussionsStore);
+const {
+    designCatalog, designChoice, companionConfig,
+    isLoadingDesign, isApplyingTemplate,
+} = storeToRefs(appsStore);
+const { skills: availableSkills } = storeToRefs(skillsStore);
 
 const isOpen = computed({
     get: () => props.open,
@@ -66,6 +87,45 @@ const canSend = computed(
 );
 
 /**
+ * Parsed protocol parts per message, memoised on the raw content string so a
+ * re-render (or a streaming chunk that changes nothing else) never re-scans.
+ */
+const partsCache = new Map();
+
+function partsFor(message) {
+    const key = message?.id || '';
+    const content = message?.content || '';
+    const cached = partsCache.get(key);
+    if (cached && cached.content === content) return cached.parts;
+    // Only the prose parts are markdown: protocol-tag bodies stay verbatim in
+    // their collapsed <pre>, because a tool payload is data, not a document.
+    const parts = parseCompanionContent(content).map(part =>
+        part.kind === 'text' ? { ...part, html: parsedMarkdown(part.text) } : part
+    );
+    partsCache.set(key, { content, parts });
+    return parts;
+}
+
+/** Short, single-line reasoning preview for the collapsed thinking header. */
+function thoughtPreview(text) {
+    const line = String(text || '')
+        .split('\n')
+        .map(entry => entry.trim())
+        .find(Boolean) || '';
+    return line.length > 70 ? `${line.slice(0, 70)}…` : line;
+}
+
+// ── Attachments ─────────────────────────────────────────────────────────────
+// Attaching files, images, datastores, skills, notes and MCP tools is delegated
+// to `CompanionAttachMenu`, which mirrors the main composer's ingest popover
+// against the app's own discussion. The composer therefore ships no per-message
+// effort control: the companion effort saved in the Design tab is applied
+// server-side on every app turn, so a second control here could only fight it.
+function handleAttached() {
+    emit('refresh');
+}
+
+/**
  * What the mascot is doing right now, which drives its animation:
  * `thinking` while the model works, `reading` on the versions tab, else `idle`.
  */
@@ -82,6 +142,122 @@ const MASCOT_HINTS = {
 };
 
 const mascotHint = computed(() => MASCOT_HINTS[mascotMood.value]);
+
+// ── Clipboard ───────────────────────────────────────────────────────────────
+/** Message id that was most recently copied, so its button can confirm. */
+const copiedMessageId = ref(null);
+const isCopyingDiscussion = ref(false);
+const isClearingDiscussion = ref(false);
+let copiedTimer = null;
+
+/**
+ * Copy text, preferring the async Clipboard API.
+ *
+ * `navigator.clipboard` is unavailable on insecure origins, so the selection
+ * fallback is what keeps this working over plain http (a real deployment case).
+ */
+async function copyToClipboard(text) {
+    const value = String(text ?? '');
+    if (!value) return false;
+    try {
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(value);
+            return true;
+        }
+    } catch (e) {
+        // Fall through to the legacy path (denied permission, insecure origin).
+    }
+    try {
+        const area = document.createElement('textarea');
+        area.value = value;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(area);
+        return ok;
+    } catch (e) {
+        return false;
+    }
+}
+
+/** Copy one turn exactly as the model produced it (markers included). */
+async function copyMessage(message) {
+    const ok = await copyToClipboard(message?.content);
+    if (!ok) {
+        uiStore.addNotification('Could not copy this message.', 'error');
+        return;
+    }
+    copiedMessageId.value = message?.id || null;
+    uiStore.addNotification('Message copied.', 'success');
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => { copiedMessageId.value = null; }, 1600);
+}
+
+/**
+ * Copy the whole conversation.
+ *
+ * The server exports the real active branch; falling back to the loaded
+ * messages only matters while the discussion has never been persisted.
+ */
+async function copyDiscussion() {
+    if (isCopyingDiscussion.value) return;
+    isCopyingDiscussion.value = true;
+    try {
+        let markdown = '';
+        try {
+            markdown = await discussionsStore.fetchDiscussionMarkdown(activeAppId.value);
+        } catch (e) {
+            markdown = '';
+        }
+        if (!markdown.trim()) {
+            markdown = (messages.value || [])
+                .map(msg => `${msg.sender_type === 'user' ? '**User**' : '**Assistant**'}\n\n${msg.content || ''}`)
+                .join('\n\n---\n\n');
+        }
+        if (!markdown.trim()) {
+            uiStore.addNotification('There is nothing to copy yet.', 'info');
+            return;
+        }
+        const ok = await copyToClipboard(markdown);
+        uiStore.addNotification(
+            ok ? 'Conversation copied as Markdown.' : 'Could not copy the conversation.',
+            ok ? 'success' : 'error'
+        );
+    } finally {
+        isCopyingDiscussion.value = false;
+    }
+}
+
+/** Wipe the conversation but keep the app files and the discussion itself. */
+async function clearConversation() {
+    if (isClearingDiscussion.value || isGenerating.value) return;
+    const result = await uiStore.showConfirmation({
+        title: 'Clear this conversation?',
+        message: 'Every message will be removed. Your app files, versions and published app are kept.',
+        confirmText: 'Clear',
+    });
+    const confirmed = typeof result === 'boolean' ? result : Boolean(result?.confirmed);
+    if (!confirmed) return;
+
+    isClearingDiscussion.value = true;
+    try {
+        await discussionsStore.clearDiscussion(activeAppId.value);
+        partsCache.clear();
+        changedPaths.value = [];
+        uiStore.addNotification('Conversation cleared.', 'success');
+    } catch (e) {
+        uiStore.addNotification(
+            e?.response?.data?.detail || 'Could not clear the conversation.',
+            'error'
+        );
+    } finally {
+        isClearingDiscussion.value = false;
+        await scrollChatToBottom();
+    }
+}
 
 async function scrollChatToBottom() {
     await nextTick();
@@ -115,22 +291,49 @@ async function sendPrompt() {
     changedPaths.value = [];
     await scrollChatToBottom();
 
-    const before = _versionSnapshot();
+    generationSnapshot.value = _versionSnapshot();
     try {
-        await discussionsStore.sendMessage({ prompt: text });
-        // The assistant writes through the artefact system, so re-reading the
-        // bundle is what makes its edits appear in the editor and the preview.
-        await appsStore.loadApp(appId);
-        changedPaths.value = [..._versionSnapshot().entries()]
-            .filter(([path, version]) => before.get(path) !== version)
-            .map(([path]) => path);
-        emit('refresh');
+        // No thinking override is sent: `sendMessage()` then falls back to the
+        // user's global thinking settings, and the companion effort level saved
+        // in the Design tab is applied by the backend on every app turn.
+        const payload = { prompt: text };
+        await discussionsStore.sendMessage(payload);
+        // `sendMessage()` resolves when the request has been accepted, not when
+        // the assistant finished writing: generation usually continues as a
+        // background task. Every completion therefore goes through the
+        // `isGenerating` falling-edge watcher below — this call only covers the
+        // case where the request produced no background task at all.
+        if (!generationInProgress?.value) await syncAfterGeneration(appId);
     } catch (e) {
+        generationSnapshot.value = null;
         uiStore.addNotification('The assistant could not answer. Check the task manager.', 'error');
     } finally {
         isSending.value = false;
         await scrollChatToBottom();
     }
+}
+
+/** File versions captured when the prompt was sent, to diff the outcome. */
+const generationSnapshot = ref(null);
+
+/**
+ * Re-read the project once the assistant has written to it.
+ *
+ * The assistant edits through the artefact system, so the store's snapshot is
+ * stale until the bundle is fetched again — that single reload is what makes
+ * the editor, the file list and the preview reflect the new code.
+ */
+async function syncAfterGeneration(appId = activeAppId.value) {
+    if (!appId) return;
+    await appsStore.refreshFiles(appId);
+    const snapshot = generationSnapshot.value;
+    if (snapshot) {
+        changedPaths.value = [..._versionSnapshot().entries()]
+            .filter(([path, version]) => snapshot.get(path) !== version)
+            .map(([path]) => path);
+        generationSnapshot.value = null;
+    }
+    emit('refresh');
 }
 
 async function stopGeneration() {
@@ -241,6 +444,8 @@ async function restoreVersion(entry) {
         await appsStore.revertFile(appId, versionPath.value, entry.version);
         await loadVersions();
         emit('refresh');
+        generationSnapshot.value = null;
+        changedPaths.value = [versionPath.value];
     } catch (e) {
         // The store already surfaced the failure.
     } finally {
@@ -267,6 +472,143 @@ function _formatVersionDate(value) {
     });
 }
 
+// ── Design template + companion configuration ───────────────────────────────
+const CAPABILITY_LABELS = {
+    backend: { label: 'Backend', hint: 'Give the app a real SQLite database.' },
+    multi_file: { label: 'Multi-file', hint: 'Split code into logical files.' },
+    a11y: { label: 'Accessible', hint: 'Enforce keyboard + contrast baseline.' },
+    self_verify: { label: 'Self-check', hint: 'Re-read and fix its own output.' },
+    console: { label: 'Console', hint: 'Read runtime errors when debugging.' },
+};
+
+const EFFORT_LEVELS = [
+    { value: null, label: 'Default', hint: 'Inherit the app-wide setting.' },
+    { value: 'none', label: 'None', hint: 'Fast, no reasoning pass.' },
+    { value: 'low', label: 'Low', hint: 'Quick check before answering.' },
+    { value: 'medium', label: 'Medium', hint: 'Balanced multi-step work.' },
+    { value: 'high', label: 'High', hint: 'Deep, deliberate reasoning.' },
+    { value: 'max', label: 'Max', hint: 'Maximum effort, slowest.' },
+];
+
+/** Local draft of the picker, so the UI is responsive before it is saved. */
+const draftDesign = ref({ blueprint: '', theme: '', device: '' });
+const isSkillPickerOpen = ref(false);
+
+const themeOptions = computed(() => designCatalog.value?.themes || []);
+const blueprintOptions = computed(() => designCatalog.value?.blueprints || []);
+const deviceOptions = computed(() => designCatalog.value?.devices || []);
+const isDesignReady = computed(() => Boolean(designCatalog.value));
+
+const selectedBlueprint = computed(
+    () => blueprintOptions.value.find(row => row.id === draftDesign.value.blueprint) || null
+);
+const selectedTheme = computed(
+    () => themeOptions.value.find(row => row.id === draftDesign.value.theme) || null
+);
+
+const capabilities = computed(() => companionConfig.value?.capabilities || {});
+const companionEffort = computed(() => companionConfig.value?.effort ?? null);
+const attachedSkillNames = computed(() => companionConfig.value?.skills || []);
+
+const attachedSkills = computed(() =>
+    attachedSkillNames.value.map(
+        name => availableSkills.value.find(skill => skill.name === name) || { name, is_system: false }
+    )
+);
+
+/** Keep the local draft in sync whenever the stored choice changes. */
+watch(
+    designChoice,
+    (choice) => {
+        if (!choice) return;
+        draftDesign.value = {
+            blueprint: choice.blueprint || '',
+            theme: choice.theme || '',
+            device: choice.device || '',
+        };
+    },
+    { immediate: true }
+);
+
+async function loadDesignPanel() {
+    if (!activeAppId.value) return;
+    await appsStore.fetchDesignCatalog();
+    await appsStore.fetchAppConfig(activeAppId.value);
+    if (availableSkills.value.length === 0) {
+        await skillsStore.fetchSkills();
+    }
+}
+
+/** Persist the picker without touching any file. */
+async function saveDesign() {
+    try {
+        await appsStore.saveDesignChoice({ ...draftDesign.value });
+        uiStore.addNotification('Design saved — it applies from the next message.', 'success');
+    } catch (e) {
+        // The store already surfaced the failure.
+    }
+}
+
+/** Persist the picker AND write the template files into the project. */
+/**
+ * Restyle the app by ASKING the companion, never by overwriting its files.
+ *
+ * A template only makes sense before any code exists, which is exactly what the
+ * new-app wizard handles. Once the app holds real work, writing template files
+ * over it would destroy that work, so the chosen style becomes a concrete
+ * instruction and is sent as an ordinary companion turn: the model edits the
+ * existing files, and every change still lands in the Versions tab where it can
+ * be reverted.
+ */
+async function applyDesignTemplate() {
+    if (isApplyingTemplate.value || isGenerating.value) return;
+    if (!activeAppId.value) {
+        uiStore.addNotification('Open an app before restyling it.', 'warning');
+        return;
+    }
+
+    const instruction = await appsStore.restyleApp({ ...draftDesign.value }, activeAppId.value);
+    if (!instruction) {
+        uiStore.addNotification('Pick a structure, theme or device first.', 'info');
+        return;
+    }
+
+    // Sent through the normal send pipeline so a restyle is an ordinary,
+    // revertible conversation turn rather than a file-level side effect.
+    activeTab.value = 'chat';
+    prompt.value = instruction;
+    await sendPrompt();
+}
+
+async function toggleCapability(key) {
+    const next = { ...capabilities.value, [key]: !capabilities.value[key] };
+    try {
+        await appsStore.saveCompanionConfig({ capabilities: next });
+    } catch (e) {
+        // The store already surfaced the failure.
+    }
+}
+
+async function selectCompanionEffort(value) {
+    try {
+        await appsStore.saveCompanionConfig({ effort: value });
+    } catch (e) {
+        // The store already surfaced the failure.
+    }
+}
+
+async function toggleSkill(skillName) {
+    const current = attachedSkillNames.value;
+    const next = current.includes(skillName)
+        ? current.filter(name => name !== skillName)
+        : [...current, skillName];
+    try {
+        await appsStore.saveCompanionConfig({ skills: next });
+    } catch (e) {
+        // The store already surfaced the failure.
+    }
+}
+
 // ── Lifecycle ───────────────────────────────────────────────────────────────
 watch(
     () => props.open,
@@ -276,11 +618,21 @@ watch(
         if (props.initialTab) activeTab.value = props.initialTab;
         versionPath.value = props.initialFile || versionPath.value || _defaultVersionPath();
         await loadVersions();
+        await loadDesignPanel();
         await scrollChatToBottom();
     }
 );
 
+// Falling edge of generation = the assistant finished writing. Without this the
+// workspace would keep showing the pre-generation tree for background tasks.
+watch(isGenerating, async (generating, wasGenerating) => {
+    if (!wasGenerating || generating) return;
+    await syncAfterGeneration();
+    await scrollChatToBottom();
+});
+
 watch(activeAppId, async (id) => {
+    partsCache.clear();
     changedPaths.value = [];
     versions.value = [];
     selectedVersion.value = null;
@@ -288,6 +640,7 @@ watch(activeAppId, async (id) => {
     if (props.open && id) {
         await ensureDiscussion();
         await loadVersions();
+        await loadDesignPanel();
     }
 });
 
@@ -306,6 +659,12 @@ onMounted(async () => {
     await ensureDiscussion();
     versionPath.value = _defaultVersionPath();
     await loadVersions();
+    await loadDesignPanel();
+});
+
+onUnmounted(() => {
+    partsCache.clear();
+    if (copiedTimer) clearTimeout(copiedTimer);
 });
 
 function openVersionsFor(path) {
@@ -424,15 +783,43 @@ function openVersionsFor(path) {
                         Versions
                         <span v-if="versions.length" class="ml-0.5 px-1 rounded bg-black/20 text-[9px]">{{ versions.length }}</span>
                     </button>
+                    <button
+                        @click="activeTab = 'design'"
+                        class="px-2 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 transition-all"
+                        :class="activeTab === 'design'
+                            ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/40'
+                            : 'text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800'"
+                    >
+                        <IconCode class="w-3.5 h-3.5" />
+                        Design
+                    </button>
                 </div>
             </div>
-            <button
-                @click="isOpen = false"
-                class="p-1 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800"
-                title="Close"
-            >
-                <IconXMark class="w-4 h-4" />
-            </button>
+            <div class="flex items-center gap-0.5 shrink-0">
+                <button
+                    @click="copyDiscussion"
+                    :disabled="isCopyingDiscussion || messages.length === 0"
+                    class="p-1 rounded-lg text-gray-400 hover:text-blue-600 dark:hover:text-blue-300 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-30 disabled:hover:bg-transparent"
+                    title="Copy the whole conversation as Markdown"
+                >
+                    <IconCopy class="w-4 h-4" />
+                </button>
+                <button
+                    @click="clearConversation"
+                    :disabled="isClearingDiscussion || isGenerating || messages.length === 0"
+                    class="p-1 rounded-lg text-gray-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-30 disabled:hover:bg-transparent"
+                    title="Clear the conversation (keeps your app files)"
+                >
+                    <IconTrash class="w-4 h-4" />
+                </button>
+                <button
+                    @click="isOpen = false"
+                    class="p-1 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800"
+                    title="Close"
+                >
+                    <IconXMark class="w-4 h-4" />
+                </button>
+            </div>
         </div>
 
         <!-- Chat tab -->
@@ -454,18 +841,80 @@ function openVersionsFor(path) {
                 <div
                     v-for="msg in messages"
                     :key="msg.id"
-                    class="flex"
-                    :class="msg.sender_type === 'user' ? 'justify-end' : 'justify-start'"
+                    class="group/msg flex flex-col"
+                    :class="msg.sender_type === 'user' ? 'items-end' : 'items-start'"
                 >
                     <div
-                        class="max-w-[88%] rounded-xl px-3 py-2 text-[11px] leading-relaxed whitespace-pre-wrap break-words"
+                        class="max-w-[92%] min-w-0 rounded-xl px-3 py-2 text-[11px] leading-relaxed break-words"
                         :class="msg.sender_type === 'user'
                             ? 'bg-blue-600 text-white rounded-br-sm'
                             : 'bg-gray-100 dark:bg-gray-800 text-gray-800 dark:text-gray-200 rounded-bl-sm'"
                     >
-                        <div v-if="msg.thoughts" class="text-[10px] opacity-70 mb-1">{{ msg.thoughts }}</div>
-                        {{ msg.content }}
+                        <!-- User turn: verbatim text, never parsed -->
+                        <p v-if="msg.sender_type === 'user'" class="whitespace-pre-wrap">{{ msg.content }}</p>
+
+                        <!-- Assistant turn: reasoning + protocol tags collapsed, rounds as dividers -->
+                        <template v-else>
+                            <details v-if="msg.thoughts" class="tag-card tag-thinking">
+                                <summary>
+                                    <IconThinking class="w-3 h-3 shrink-0" />
+                                    <span class="tag-label">Thinking</span>
+                                    <span class="tag-preview">{{ thoughtPreview(msg.thoughts) }}</span>
+                                    <IconChevronRight class="w-2.5 h-2.5 tag-arrow ml-auto shrink-0" />
+                                </summary>
+                                <pre class="tag-body">{{ msg.thoughts }}</pre>
+                            </details>
+
+                            <template v-for="(part, index) in partsFor(msg)" :key="`${msg.id}-${index}`">
+                                <div v-if="part.kind === 'text'" class="md-body" v-html="part.html"></div>
+
+                                <div v-else-if="part.kind === 'round'" class="round-divider">
+                                    <span class="round-pill">
+                                        <span>{{ part.label }}</span>
+                                        <span v-if="part.preview" class="round-note">{{ part.preview }}</span>
+                                    </span>
+                                </div>
+
+                                <details
+                                    v-else-if="part.body"
+                                    class="tag-card"
+                                    :class="`tag-${part.tone}`"
+                                >
+                                    <summary>
+                                        <IconAnimateSpin v-if="part.closed === false" class="w-3 h-3 shrink-0 animate-spin" />
+                                        <span v-else class="tag-dot" aria-hidden="true"></span>
+                                        <span class="tag-label">{{ part.label }}</span>
+                                        <span v-if="part.meta" class="tag-meta">{{ part.meta }}</span>
+                                        <span
+                                            v-if="part.status"
+                                            class="tag-status"
+                                            :class="`status-${part.status}`"
+                                        >{{ part.status }}</span>
+                                        <span v-if="part.lines" class="tag-count">{{ part.lines }} line{{ part.lines === 1 ? '' : 's' }}</span>
+                                        <IconChevronRight class="w-2.5 h-2.5 tag-arrow ml-auto shrink-0" />
+                                    </summary>
+                                    <pre class="tag-body">{{ part.body }}</pre>
+                                </details>
+
+                                <div v-else class="tag-card tag-chip" :class="`tag-${part.tone}`">
+                                    <span class="tag-dot" aria-hidden="true"></span>
+                                    <span class="tag-label">{{ part.label }}</span>
+                                    <span v-if="part.meta" class="tag-meta">{{ part.meta }}</span>
+                                </div>
+                            </template>
+                        </template>
                     </div>
+
+                    <!-- Copy this turn. Kept outside the bubble so it never lands
+                         in the copied text and stays reachable on user turns too. -->
+                    <button
+                        @click="copyMessage(msg)"
+                        class="mt-0.5 px-1 py-0.5 rounded text-[8px] font-black uppercase tracking-wider text-gray-400 hover:text-blue-600 dark:hover:text-blue-300 transition-colors inline-flex items-center gap-1"
+                        :title="copiedMessageId === msg.id ? 'Copied' : 'Copy this message'"
+                    >
+                        <IconCopy class="w-2.5 h-2.5" />
+                        <span>{{ copiedMessageId === msg.id ? 'Copied' : 'Copy' }}</span>
+                    </button>
                 </div>
 
                 <div v-if="isGenerating" class="flex items-center gap-1.5 text-[10px] text-gray-500 font-bold uppercase tracking-wider">
@@ -505,6 +954,16 @@ function openVersionsFor(path) {
                     placeholder="Describe the change you want… (Enter to send, Shift+Enter for a new line)"
                     @keydown.enter.exact.prevent="sendPrompt"
                 ></textarea>
+
+                <!-- Attach: uploads, internet import, RAG, skills, notes, tools.
+                     Opens upward from this bottom-anchored composer. -->
+                <CompanionAttachMenu
+                    :discussion-id="activeAppId"
+                    :disabled="isGenerating"
+                    @attached="handleAttached"
+                    class="shrink-0"
+                />
+
                 <button
                     v-if="isGenerating"
                     @click="stopGeneration"
@@ -521,7 +980,7 @@ function openVersionsFor(path) {
         </div>
 
         <!-- Versions tab -->
-        <div v-else class="grow flex flex-col min-h-0">
+        <div v-else-if="activeTab === 'versions'" class="grow flex flex-col min-h-0">
             <div class="shrink-0 p-2 border-b border-border-main">
                 <select v-model="versionPath" class="input-field !text-[11px] w-full font-mono">
                     <option value="">Select a file…</option>
@@ -622,6 +1081,172 @@ function openVersionsFor(path) {
                 <IconCode class="w-3 h-3" />
                 {{ versions.length }} version{{ versions.length === 1 ? '' : 's' }} kept by the artefact history
             </div>
+        </div>
+
+        <!-- Design + companion tab -->
+        <div v-else class="grow overflow-y-auto custom-scrollbar p-2.5 space-y-3">
+            <div v-if="!isDesignReady" class="flex items-center justify-center py-10">
+                <IconAnimateSpin class="w-4 h-4 animate-spin text-blue-500" />
+            </div>
+
+            <template v-else>
+                <!-- Blueprint -->
+                <section>
+                    <h4 class="design-section-title">Structure</h4>
+                    <div class="grid grid-cols-2 gap-1.5">
+                        <button
+                            v-for="bp in blueprintOptions"
+                            :key="bp.id"
+                            @click="draftDesign.blueprint = bp.id"
+                            class="design-option"
+                            :class="draftDesign.blueprint === bp.id ? 'is-selected' : ''"
+                            :title="bp.description"
+                        >
+                            <span class="design-option__name">{{ bp.name }}</span>
+                            <span class="design-option__kind">{{ bp.kind === 'app' ? 'App' : 'Web' }}</span>
+                        </button>
+                    </div>
+                    <p v-if="selectedBlueprint" class="design-note">{{ selectedBlueprint.target }}</p>
+                </section>
+
+                <!-- Theme -->
+                <section>
+                    <h4 class="design-section-title">Theme</h4>
+                    <div class="grid grid-cols-2 gap-1.5">
+                        <button
+                            v-for="theme in themeOptions"
+                            :key="theme.id"
+                            @click="draftDesign.theme = theme.id"
+                            class="design-option"
+                            :class="draftDesign.theme === theme.id ? 'is-selected' : ''"
+                            :title="theme.description"
+                        >
+                            <span class="design-option__swatch" :style="{ background: theme.accent }"></span>
+                            <span class="design-option__name">{{ theme.name }}</span>
+                        </button>
+                    </div>
+                    <p v-if="selectedTheme" class="design-note">{{ selectedTheme.mood }}</p>
+                </section>
+
+                <!-- Device strategy -->
+                <section>
+                    <h4 class="design-section-title">Devices</h4>
+                    <div class="flex flex-col gap-1">
+                        <button
+                            v-for="device in deviceOptions"
+                            :key="device.id"
+                            @click="draftDesign.device = device.id"
+                            class="design-option design-option--wide"
+                            :class="draftDesign.device === device.id ? 'is-selected' : ''"
+                        >
+                            <span class="design-option__name">{{ device.name }}</span>
+                            <span class="design-option__desc">{{ device.description }}</span>
+                        </button>
+                    </div>
+                </section>
+
+                <div class="flex gap-1.5">
+                    <button
+                        @click="saveDesign"
+                        :disabled="!canEdit"
+                        class="btn btn-secondary flex-1 !text-[10px] !py-1.5"
+                        title="Remember this style for the next message, without editing your files"
+                    >Save choice</button>
+                    <button
+                        @click="applyDesignTemplate"
+                        :disabled="!canEdit || isGenerating || isApplyingTemplate"
+                        class="btn btn-primary flex-1 !text-[10px] !py-1.5 flex items-center justify-center gap-1"
+                        title="Ask the companion to restyle the app this way"
+                    >
+                        <IconAnimateSpin v-if="isApplyingTemplate" class="w-3 h-3 animate-spin" />
+                        Restyle with AI
+                    </button>
+                </div>
+
+                <!-- Capabilities -->
+                <section>
+                    <h4 class="design-section-title">Companion capabilities</h4>
+                    <div class="flex flex-wrap gap-1">
+                        <button
+                            v-for="(meta, key) in CAPABILITY_LABELS"
+                            :key="key"
+                            @click="toggleCapability(key)"
+                            :disabled="!canEdit"
+                            class="cap-chip"
+                            :class="capabilities[key] ? 'is-on' : ''"
+                            :title="meta.hint"
+                        >{{ meta.label }}</button>
+                    </div>
+                </section>
+
+                <!-- Effort -->
+                <section>
+                    <h4 class="design-section-title">Companion effort</h4>
+                    <div class="flex flex-wrap gap-1">
+                        <button
+                            v-for="level in EFFORT_LEVELS"
+                            :key="level.label"
+                            @click="selectCompanionEffort(level.value)"
+                            :disabled="!canEdit"
+                            class="cap-chip"
+                            :class="companionEffort === level.value ? 'is-on' : ''"
+                            :title="level.hint"
+                        >{{ level.label }}</button>
+                    </div>
+                </section>
+
+                <!-- Skills -->
+                <section>
+                    <div class="flex items-center justify-between gap-2">
+                        <h4 class="design-section-title !mb-0">Skills</h4>
+                        <button
+                            @click="isSkillPickerOpen = !isSkillPickerOpen"
+                            :disabled="!canEdit"
+                            class="text-[9px] font-black uppercase tracking-wider text-blue-600 dark:text-blue-400 hover:underline"
+                        >{{ isSkillPickerOpen ? 'Done' : 'Attach' }}</button>
+                    </div>
+
+                    <div v-if="attachedSkills.length" class="flex flex-wrap gap-1 mt-1">
+                        <span v-for="skill in attachedSkills" :key="skill.name" class="skill-chip">
+                            {{ skill.name }}
+                            <button
+                                v-if="canEdit"
+                                @click="toggleSkill(skill.name)"
+                                class="skill-chip__remove"
+                                :aria-label="`Detach ${skill.name}`"
+                            >×</button>
+                        </span>
+                    </div>
+                    <p v-else-if="!isSkillPickerOpen" class="design-note">
+                        No skill attached. Attach one to give the companion a specific technique.
+                    </p>
+
+                    <div v-if="isSkillPickerOpen" class="mt-1 max-h-40 overflow-y-auto custom-scrollbar rounded-lg border border-border-main divide-y divide-border-main">
+                        <p v-if="availableSkills.length === 0" class="px-2 py-2 text-[10px] text-gray-400 italic">
+                            Your skills library is empty.
+                        </p>
+                        <button
+                            v-for="skill in availableSkills"
+                            :key="skill.id || skill.name"
+                            @click="toggleSkill(skill.name)"
+                            class="w-full text-left px-2 py-1.5 flex items-center gap-1.5 hover:bg-gray-50 dark:hover:bg-gray-800"
+                            :class="attachedSkillNames.includes(skill.name) ? 'bg-blue-50 dark:bg-blue-950/40' : ''"
+                        >
+                            <span class="tag-dot" :style="{ '--tag-accent': skill.is_system ? '#0ea5e9' : '#10b981' }"></span>
+                            <span class="text-[10px] font-semibold truncate flex-1">{{ skill.name }}</span>
+                            <span class="text-[8px] uppercase tracking-wider text-gray-400">
+                                {{ skill.is_system ? 'system' : 'mine' }}
+                            </span>
+                        </button>
+                    </div>
+                </section>
+
+                <p class="text-[9px] leading-snug text-gray-400 italic pt-1 border-t border-border-main">
+                    These choices guide every message the companion writes, and the effort level
+                    drives its reasoning. Restyling an app that already has code always goes
+                    through the companion, so your files are edited rather than replaced.
+                </p>
+            </template>
         </div>
     </div>
 </template>
@@ -769,6 +1394,379 @@ function openVersionsFor(path) {
 @keyframes companion-in {
     from { opacity: 0; transform: translateY(10px) scale(0.97); }
     to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* ── Collapsed protocol tags (processing / tool / artifact / note / skill …) ── */
+.tag-card {
+    --tag-accent: #64748b;
+    margin: 4px 0;
+    border-radius: 10px;
+    border: 1px solid rgb(148 163 184 / 0.35);
+    border-left: 3px solid var(--tag-accent);
+    background: rgb(255 255 255 / 0.65);
+    overflow: hidden;
+}
+.dark .tag-card {
+    background: rgb(15 23 42 / 0.55);
+    border-color: rgb(71 85 105 / 0.65);
+    border-left-color: var(--tag-accent);
+}
+
+.tag-processing { --tag-accent: #6366f1; }
+.tag-thinking   { --tag-accent: #3b82f6; }
+.tag-tool       { --tag-accent: #8b5cf6; }
+.tag-artifact   { --tag-accent: #0ea5e9; }
+.tag-note       { --tag-accent: #f59e0b; }
+.tag-skill      { --tag-accent: #14b8a6; }
+.tag-widget     { --tag-accent: #06b6d4; }
+.tag-form       { --tag-accent: #a855f7; }
+.tag-image      { --tag-accent: #ec4899; }
+.tag-memory     { --tag-accent: #818cf8; }
+.tag-plan       { --tag-accent: #10b981; }
+
+.tag-card > summary {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 7px;
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1.3;
+}
+.tag-card > summary::-webkit-details-marker { display: none; }
+.tag-card[open] > summary .tag-arrow { transform: rotate(90deg); }
+.tag-arrow { transition: transform 0.15s ease; opacity: 0.55; }
+
+.tag-chip {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 7px;
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1.3;
+}
+
+.tag-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 9999px;
+    flex-shrink: 0;
+    background: var(--tag-accent);
+}
+.tag-label {
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 55%;
+}
+.tag-meta,
+.tag-count {
+    font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+    font-size: 9px;
+    opacity: 0.62;
+    white-space: nowrap;
+}
+.tag-preview {
+    font-style: italic;
+    opacity: 0.6;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    max-width: 42%;
+}
+.tag-status {
+    font-size: 8px;
+    font-weight: 900;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 0 5px;
+    border-radius: 9999px;
+}
+.tag-status.status-success,
+.tag-status.status-finished { background: #10b981; color: #fff; }
+.tag-status.status-failure,
+.tag-status.status-failed,
+.tag-status.status-error { background: #ef4444; color: #fff; }
+
+.tag-body {
+    margin: 0;
+    padding: 6px 8px;
+    max-height: 220px;
+    overflow: auto;
+    border-top: 1px solid rgb(148 163 184 / 0.3);
+    font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+    font-size: 9.5px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+/* ── Markdown body (assistant prose) ── */
+.md-body {
+    font-size: 11px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+.md-body > :first-child { margin-top: 0; }
+.md-body > :last-child { margin-bottom: 0; }
+
+.md-body :deep(p) { margin: 0 0 6px; }
+.md-body :deep(strong) { font-weight: 800; }
+.md-body :deep(em) { font-style: italic; }
+
+.md-body :deep(h1),
+.md-body :deep(h2),
+.md-body :deep(h3),
+.md-body :deep(h4) {
+    font-weight: 800;
+    line-height: 1.3;
+    margin: 10px 0 4px;
+    letter-spacing: -0.01em;
+}
+.md-body :deep(h1) { font-size: 14px; }
+.md-body :deep(h2) { font-size: 13px; }
+.md-body :deep(h3) { font-size: 12px; }
+.md-body :deep(h4) {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    opacity: 0.75;
+}
+
+.md-body :deep(ul),
+.md-body :deep(ol) { margin: 0 0 6px; padding-left: 16px; }
+.md-body :deep(ul) { list-style: disc; }
+.md-body :deep(ol) { list-style: decimal; }
+.md-body :deep(li) { margin: 1px 0; }
+.md-body :deep(li > p) { margin: 0; }
+
+.md-body :deep(a) { color: #2563eb; text-decoration: underline; }
+.dark .md-body :deep(a) { color: #93c5fd; }
+
+.md-body :deep(code) {
+    font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+    font-size: 9.5px;
+    padding: 1px 4px;
+    border-radius: 5px;
+    background: rgb(148 163 184 / 0.22);
+}
+.dark .md-body :deep(code) { background: rgb(51 65 85 / 0.7); }
+
+.md-body :deep(pre) {
+    margin: 0;
+    font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+    font-size: 9.5px;
+    line-height: 1.45;
+    white-space: pre;
+}
+/* Fenced blocks arrive wrapped by markdownParser as .code-block-skeleton */
+.md-body :deep(.code-block-skeleton) {
+    margin: 6px 0;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid rgb(148 163 184 / 0.3);
+    background: rgb(148 163 184 / 0.14);
+    overflow-x: auto;
+}
+.dark .md-body :deep(.code-block-skeleton) {
+    border-color: rgb(71 85 105 / 0.6);
+    background: rgb(15 23 42 / 0.6);
+}
+.md-body :deep(.code-block-skeleton pre) { background: transparent; }
+
+.md-body :deep(blockquote) {
+    margin: 6px 0;
+    padding: 2px 0 2px 8px;
+    border-left: 3px solid rgb(148 163 184 / 0.6);
+    opacity: 0.85;
+}
+
+.md-body :deep(hr) {
+    margin: 8px 0;
+    border: 0;
+    border-top: 1px solid rgb(148 163 184 / 0.4);
+}
+
+.md-body :deep(table) {
+    display: block;
+    width: 100%;
+    margin: 6px 0;
+    border-collapse: collapse;
+    font-size: 10px;
+    overflow-x: auto;
+}
+.md-body :deep(th),
+.md-body :deep(td) {
+    border: 1px solid rgb(148 163 184 / 0.4);
+    padding: 3px 5px;
+    text-align: left;
+    vertical-align: top;
+}
+.md-body :deep(th) {
+    background: rgb(148 163 184 / 0.16);
+    font-weight: 800;
+    white-space: nowrap;
+}
+
+.md-body :deep(img) { max-width: 100%; height: auto; border-radius: 8px; }
+
+.md-body :deep(kbd) {
+    font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+    font-size: 9px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    border: 1px solid rgb(148 163 184 / 0.5);
+    background: rgb(148 163 184 / 0.16);
+}
+
+/* ── Design tab ── */
+.design-section-title {
+    margin: 0 0 5px;
+    font-size: 9px;
+    font-weight: 900;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: rgb(148 163 184);
+}
+
+.design-option {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 8px;
+    border-radius: 9px;
+    border: 1px solid var(--border-main, rgb(148 163 184 / 0.35));
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 10px;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.design-option:hover { background: rgb(148 163 184 / 0.12); }
+.design-option.is-selected {
+    border-color: #10b981;
+    background: rgb(16 185 129 / 0.12);
+}
+.design-option:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.design-option--wide { flex-direction: column; align-items: flex-start; gap: 1px; }
+
+.design-option__name { font-weight: 700; }
+.design-option__kind {
+    margin-left: auto;
+    font-size: 8px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    opacity: 0.55;
+}
+.design-option__desc { font-size: 9px; line-height: 1.35; opacity: 0.6; }
+.design-option__swatch {
+    width: 9px;
+    height: 9px;
+    border-radius: 9999px;
+    flex-shrink: 0;
+    box-shadow: 0 0 0 1px rgb(148 163 184 / 0.45);
+}
+
+.design-note {
+    margin: 4px 0 0;
+    font-size: 9px;
+    line-height: 1.4;
+    color: rgb(148 163 184);
+    font-style: italic;
+}
+
+.cap-chip {
+    padding: 3px 9px;
+    border-radius: 9999px;
+    border: 1px solid rgb(148 163 184 / 0.4);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 9.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.cap-chip:hover { background: rgb(148 163 184 / 0.14); }
+.cap-chip.is-on {
+    border-color: #10b981;
+    background: rgb(16 185 129 / 0.16);
+    color: #047857;
+}
+.dark .cap-chip.is-on { color: #6ee7b7; }
+.cap-chip:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.skill-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px 2px 8px;
+    border-radius: 9999px;
+    border: 1px solid rgb(16 185 129 / 0.45);
+    background: rgb(16 185 129 / 0.1);
+    font-size: 9.5px;
+    font-weight: 700;
+}
+.skill-chip__remove {
+    border: 0;
+    background: none;
+    color: inherit;
+    opacity: 0.6;
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0 1px;
+}
+.skill-chip__remove:hover { opacity: 1; color: #dc2626; }
+
+/* ── Round dividers (<round id="…"/> markers) ── */
+.round-divider {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 6px 0;
+}
+.round-divider::before,
+.round-divider::after {
+    content: '';
+    height: 1px;
+    flex: 1 1 auto;
+    background: currentColor;
+    opacity: 0.18;
+}
+.round-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border-radius: 9999px;
+    border: 1px solid currentColor;
+    font-size: 8.5px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    opacity: 0.75;
+    white-space: nowrap;
+    max-width: 80%;
+}
+.round-note {
+    font-weight: 600;
+    text-transform: none;
+    letter-spacing: 0;
+    font-style: italic;
+    opacity: 0.75;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 @media (prefers-reduced-motion: reduce) {

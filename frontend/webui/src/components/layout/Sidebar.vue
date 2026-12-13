@@ -88,6 +88,46 @@ watch([isSidebarOpen, isSidebarPinned], ([isOpen, isPinned]) => {
     }
 });
 
+/**
+ * True when `path` designates the studio the user is currently in.
+ * `/` is handled separately because it would prefix-match every route.
+ */
+function isSameStudioPath(path) {
+    if (path === '/') return route.path === '/';
+    return route.path === path || route.path.startsWith(`${path}/`);
+}
+
+/**
+ * Clicking the icon of the studio you are ALREADY on must reveal that studio's
+ * list. A `router-link` pointing at the current route aborts navigation, so
+ * without this the click is a silent no-op and the rail stays collapsed.
+ * Links to a *different* studio are left alone: the route watcher below opens
+ * the sidebar once navigation actually happens.
+ */
+function handleDockClick(event) {
+    if (event.defaultPrevented || event.button !== 0) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+
+    const link = event.target.closest('a[href]');
+    if (!link || link.target === '_blank') return;
+
+    const href = link.getAttribute('href');
+    if (!href) return;
+
+    let resolvedPath;
+    try {
+        resolvedPath = router.resolve(href).path;
+    } catch {
+        return;
+    }
+
+    if (!isSameStudioPath(resolvedPath)) return;
+
+    event.preventDefault();
+    uiStore.openSidebar();
+    resetActivityTimer();
+}
+
 const STUDIO_ROUTES = [
     '/notes-studio', '/skills-studio', '/artefacts-studio', 
     '/personality-studio', '/flow-studio', '/voices-studio', 
@@ -271,8 +311,13 @@ async function handlePlusClick() {
           <IconFileText class="w-5 h-5 text-blue-500" />
         </button>
 
-        <!-- Sovereign Studio Dock (Collapsed) -->
-        <div class="w-full flex flex-col items-center py-2 gap-1.5 border-t border-b border-gray-150 dark:border-gray-800 overflow-y-auto custom-scrollbar">
+        <!-- Sovereign Studio Dock (Collapsed). `capture` runs before
+             router-link's own handler, so re-clicking the active studio opens
+             the panel instead of being swallowed as a duplicate navigation. -->
+        <div
+          class="w-full flex flex-col items-center py-2 gap-1.5 border-t border-b border-gray-150 dark:border-gray-800 overflow-y-auto custom-scrollbar"
+          @click.capture="handleDockClick"
+        >
             <span class="text-[8px] font-black tracking-widest text-gray-400 select-none uppercase mb-1">Studios</span>
 
             <router-link

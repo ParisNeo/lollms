@@ -724,6 +724,11 @@ export const useDataStore = defineStore('data', () => {
                 systemApps.value = response.data.filter(app => app.type === 'system');
             }
         } catch (error) {
+            // Never let a failed fetch masquerade as "you have no apps" without
+            // leaving a trace: the user menu hides the whole entry when this
+            // list is empty, so a silent failure looks like publishing did
+            // nothing at all.
+            console.warn('[apps] Could not load /api/apps', error?.response?.status, error?.message);
             userApps.value = [];
             systemApps.value = [];
         }

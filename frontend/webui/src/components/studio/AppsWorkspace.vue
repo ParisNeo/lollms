@@ -80,11 +80,49 @@
                         <span class="hidden md:inline text-[10px] font-bold">Export</span>
                     </button>
                     <button
-                        @click="refreshPreview"
+                        @click="refreshAll"
                         class="btn btn-secondary btn-xs h-7 flex items-center gap-1"
-                        title="Reload the preview"
+                        :disabled="isRefreshing"
+                        title="Re-read the file list from the server and reload the preview"
                     >
-                        <IconArrowPath class="w-3 h-3" />
+                        <IconArrowPath class="w-3 h-3" :class="{ 'animate-spin': isRefreshing }" />
+                        <span class="hidden md:inline text-[10px] font-bold">Refresh</span>
+                    </button>
+                    <button
+                        @click="runChecks"
+                        class="btn btn-secondary btn-xs h-7 flex items-center gap-1"
+                        :disabled="isTesting"
+                        title="Statically validate the app before publishing"
+                    >
+                        <IconAnimateSpin v-if="isTesting" class="w-3 h-3 animate-spin" />
+                        <IconCheckCircle v-else class="w-3 h-3" />
+                        <span class="hidden md:inline text-[10px] font-bold">Test</span>
+                    </button>
+                    <button
+                        @click="runAssetAudit"
+                        class="btn btn-secondary btn-xs h-7 flex items-center gap-1"
+                        :disabled="isAuditingAssets"
+                        title="Check that every CSS, JS, image, audio and font file loads when the app is opened full-page"
+                    >
+                        <IconAnimateSpin v-if="isAuditingAssets" class="w-3 h-3 animate-spin" />
+                        <IconLink v-else class="w-3 h-3" />
+                        <span class="hidden md:inline text-[10px] font-bold">Full Page</span>
+                    </button>
+                    <button
+                        v-if="canEdit || publishState.is_admin"
+                        @click="openPublishDialog"
+                        class="btn btn-xs h-7 flex items-center gap-1"
+                        :class="publishState.published ? 'btn-secondary' : 'btn-primary'"
+                        :disabled="isPublishing"
+                        :title="publishState.published
+                            ? 'App is published — manage visibility'
+                            : 'Publish this app into your app menu'"
+                    >
+                        <IconAnimateSpin v-if="isPublishing" class="w-3 h-3 animate-spin" />
+                        <IconShare v-else class="w-3 h-3" />
+                        <span class="hidden md:inline text-[10px] font-bold">
+                            {{ publishState.published ? 'Published' : 'Publish' }}
+                        </span>
                     </button>
                     <button
                         v-if="canEdit && isZooApp"
@@ -432,12 +470,317 @@
             </div>
         </div>
 
+        <!-- ── PRE-FLIGHT CHECK REPORT ── -->
+        <div
+            v-if="checksOpen"
+            class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+            @click.self="checksOpen = false"
+        >
+            <div class="w-full max-w-lg bg-bg-card rounded-2xl border border-border-main shadow-xl overflow-hidden">
+                <div class="flex items-center justify-between px-4 py-3 border-b border-border-main">
+                    <h3 class="text-sm font-bold flex items-center gap-2">
+                        <IconCheckCircle class="w-4 h-4" />
+                        Pre-flight checks
+                    </h3>
+                    <button class="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-800" @click="checksOpen = false">
+                        <IconXMark class="w-4 h-4" />
+                    </button>
+                </div>
+
+                <div class="p-4 space-y-2 max-h-[60vh] overflow-y-auto custom-scrollbar">
+                    <div v-if="isTesting" class="flex items-center justify-center gap-2 py-6 text-xs text-gray-400">
+                        <IconAnimateSpin class="w-4 h-4 animate-spin" />
+                        Running static checks…
+                    </div>
+
+                    <template v-else-if="testReport">
+                        <div class="flex items-center gap-2 pb-2 mb-1 border-b border-border-main">
+                            <span
+                                class="px-2 py-0.5 rounded text-[9px] font-black uppercase tracking-widest"
+                                :class="testReport.ok
+                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                                    : 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300'"
+                            >{{ testReport.ok ? 'Ready to publish' : 'Blocking issues' }}</span>
+                            <span class="text-[10px] text-gray-400 font-mono">
+                                {{ testReport.file_count }} file(s) · entry {{ testReport.entry }}
+                            </span>
+                        </div>
+
+                        <div
+                            v-for="check in testReport.checks"
+                            :key="check.id"
+                            class="flex items-start gap-2 px-2 py-1.5 rounded-lg border"
+                            :class="check.status === 'fail'
+                                ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/50'
+                                : (check.status === 'warn'
+                                    ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900/50'
+                                    : 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200/70 dark:border-emerald-900/40')"
+                        >
+                            <span class="text-xs shrink-0 mt-px">
+                                {{ check.status === 'fail' ? '✕' : (check.status === 'warn' ? '!' : '✓') }}
+                            </span>
+                            <div class="min-w-0">
+                                <p class="text-[11px] font-bold text-gray-700 dark:text-gray-200">{{ check.label }}</p>
+                                <p class="text-[10px] text-gray-500 dark:text-gray-400 break-words">{{ check.detail }}</p>
+                            </div>
+                        </div>
+                    </template>
+
+                    <p v-else class="text-[11px] text-gray-400 italic text-center py-4">
+                        No report yet — run the checks.
+                    </p>
+                </div>
+
+                <div class="flex items-center justify-between gap-2 px-4 py-3 border-t border-border-main bg-bg-card/60">
+                    <button class="btn btn-secondary btn-sm" :disabled="isTesting" @click="runChecks">
+                        Re-run
+                    </button>
+                    <div class="flex items-center gap-2">
+                        <button class="btn btn-secondary btn-sm" @click="checksOpen = false">Close</button>
+                        <button
+                            v-if="canEdit || publishState.is_admin"
+                            class="btn btn-primary btn-sm"
+                            @click="openPublishFromChecks"
+                        >
+                            Publish…
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ── FULL-PAGE ASSET AUDIT ── -->
+        <div
+            v-if="assetsOpen"
+            class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+            @click.self="assetsOpen = false"
+        >
+            <div class="w-full max-w-2xl bg-bg-card rounded-2xl border border-border-main shadow-xl overflow-hidden flex flex-col max-h-[85vh]">
+                <div class="flex items-center justify-between px-4 py-3 border-b border-border-main shrink-0">
+                    <h3 class="text-sm font-bold flex items-center gap-2">
+                        <IconLink class="w-4 h-4" />
+                        Full-page asset check
+                    </h3>
+                    <button class="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-800" @click="assetsOpen = false">
+                        <IconXMark class="w-4 h-4" />
+                    </button>
+                </div>
+
+                <div class="p-4 space-y-2 overflow-y-auto custom-scrollbar grow">
+                    <div v-if="isAuditingAssets" class="flex items-center justify-center gap-2 py-8 text-xs text-gray-400">
+                        <IconAnimateSpin class="w-4 h-4 animate-spin" />
+                        Walking the bundle and every stylesheet…
+                    </div>
+
+                    <template v-else-if="assetReport">
+                        <!-- Verdict -->
+                        <div
+                            class="flex items-start gap-2 px-3 py-2 rounded-lg border"
+                            :class="assetReport.ok
+                                ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/50'
+                                : 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/50'"
+                        >
+                            <span class="text-xs shrink-0 mt-0.5">{{ assetReport.ok ? '✓' : '✕' }}</span>
+                            <div class="min-w-0">
+                                <p class="text-[11px] font-bold text-gray-700 dark:text-gray-200">
+                                    {{ assetReport.ok ? 'Safe to open full-page' : 'Would break full-page' }}
+                                </p>
+                                <p class="text-[10px] text-gray-500 dark:text-gray-400 break-words">
+                                    {{ assetReport.summary }}
+                                </p>
+                            </div>
+                        </div>
+
+                        <!-- Counts -->
+                        <div class="grid grid-cols-4 gap-1.5">
+                            <div class="px-2 py-1.5 rounded-lg bg-gray-50 dark:bg-gray-800/60 border border-border-main text-center">
+                                <div class="text-[13px] font-black text-gray-700 dark:text-gray-200">{{ assetReport.counts.total }}</div>
+                                <div class="text-[8px] font-bold uppercase tracking-wider text-gray-400">Audited</div>
+                            </div>
+                            <div class="px-2 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/40 text-center">
+                                <div class="text-[13px] font-black text-emerald-700 dark:text-emerald-300">{{ assetReport.counts.ok }}</div>
+                                <div class="text-[8px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">OK</div>
+                            </div>
+                            <div
+                                class="px-2 py-1.5 rounded-lg border text-center"
+                                :class="assetReport.counts.missing
+                                    ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/50'
+                                    : 'bg-gray-50 dark:bg-gray-800/60 border-border-main'"
+                            >
+                                <div class="text-[13px] font-black" :class="assetReport.counts.missing ? 'text-red-600 dark:text-red-400' : 'text-gray-400'">{{ assetReport.counts.missing }}</div>
+                                <div class="text-[8px] font-bold uppercase tracking-wider text-gray-400">Missing</div>
+                            </div>
+                            <div
+                                class="px-2 py-1.5 rounded-lg border text-center"
+                                :class="assetReport.counts.wrong_type
+                                    ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900/50'
+                                    : 'bg-gray-50 dark:bg-gray-800/60 border-border-main'"
+                            >
+                                <div class="text-[13px] font-black" :class="assetReport.counts.wrong_type ? 'text-amber-600 dark:text-amber-400' : 'text-gray-400'">{{ assetReport.counts.wrong_type }}</div>
+                                <div class="text-[8px] font-bold uppercase tracking-wider text-gray-400">Bad type</div>
+                            </div>
+                        </div>
+
+                        <!-- Per-family breakdown -->
+                        <div v-if="assetKindRows.length" class="flex flex-wrap items-center gap-1 pt-1">
+                            <span class="text-[8px] font-black uppercase tracking-widest text-gray-400">Contains</span>
+                            <span
+                                v-for="row in assetKindRows"
+                                :key="row.kind"
+                                class="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-[9px] font-bold text-gray-600 dark:text-gray-300"
+                            >{{ row.kind }} {{ row.count }}</span>
+                        </div>
+
+                        <!-- Problems first, then everything else -->
+                        <div v-if="assetReport.assets.length" class="space-y-1 pt-1">
+                            <div class="text-[8px] font-black uppercase tracking-widest text-gray-400">
+                                Assertions
+                            </div>
+                            <div
+                                v-for="asset in sortedAssets"
+                                :key="asset.path + '@' + asset.declared_in"
+                                class="flex items-start gap-2 px-2 py-1.5 rounded-lg border"
+                                :class="asset.status === 'missing'
+                                    ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/50'
+                                    : (asset.status === 'wrong_type'
+                                        ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900/50'
+                                        : 'bg-gray-50/60 dark:bg-gray-800/40 border-border-main')"
+                            >
+                                <span class="text-[10px] shrink-0 mt-0.5 w-3 text-center">
+                                    {{ asset.status === 'missing' ? '✕' : (asset.status === 'wrong_type' ? '!' : '✓') }}
+                                </span>
+                                <div class="min-w-0 grow">
+                                    <div class="flex items-center gap-1.5 flex-wrap">
+                                        <span class="text-[10px] font-mono font-bold text-gray-700 dark:text-gray-200 break-all">{{ asset.path }}</span>
+                                        <span class="text-[8px] font-black uppercase tracking-wider px-1 rounded bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-300">{{ asset.kind }}</span>
+                                    </div>
+                                    <p class="text-[9px] text-gray-500 dark:text-gray-400 break-words">
+                                        <span v-if="asset.detail">{{ asset.detail }}</span>
+                                        <span v-else>
+                                            {{ asset.content_type }}<template v-if="asset.size"> · {{ formatBytes(asset.size) }}</template>
+                                        </span>
+                                    </p>
+                                    <p class="text-[8px] text-gray-400 font-mono truncate">
+                                        declared in {{ asset.declared_in }}
+                                    </p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <p v-else class="text-[11px] text-gray-400 italic text-center py-4">
+                            This app references no assets at all.
+                        </p>
+                    </template>
+
+                    <p v-else class="text-[11px] text-gray-400 italic text-center py-4">
+                        No audit yet — run the check.
+                    </p>
+                </div>
+
+                <div class="flex items-center justify-between gap-2 px-4 py-3 border-t border-border-main bg-bg-card/60 shrink-0">
+                    <button class="btn btn-secondary btn-sm" :disabled="isAuditingAssets" @click="runAssetAudit">
+                        Re-run
+                    </button>
+                    <div class="flex items-center gap-2">
+                        <button class="btn btn-secondary btn-sm" @click="assetsOpen = false">Close</button>
+                        <button class="btn btn-primary btn-sm flex items-center gap-1" @click="openFullPageVerified">
+                            <IconLink class="w-3 h-3" />
+                            Open full page
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ── PUBLISH ── -->
+        <div
+            v-if="publishOpen"
+            class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+            @click.self="publishOpen = false"
+        >
+            <div class="w-full max-w-md bg-bg-card rounded-2xl border border-border-main shadow-xl overflow-hidden">
+                <div class="flex items-center justify-between px-4 py-3 border-b border-border-main">
+                    <h3 class="text-sm font-bold flex items-center gap-2">
+                        <IconShare class="w-4 h-4" />
+                        Publish "{{ activeApp?.title }}"
+                    </h3>
+                    <button class="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-800" @click="publishOpen = false">
+                        <IconXMark class="w-4 h-4" />
+                    </button>
+                </div>
+
+                <div class="p-4 space-y-3">
+                    <p class="text-[11px] text-gray-500 dark:text-gray-400 leading-relaxed">
+                        Publishing adds this app to an app menu. It keeps running from its own
+                        project path, so later edits are live immediately — no copy is made.
+                    </p>
+
+                    <div
+                        v-if="checkFailures"
+                        class="text-[10px] leading-snug px-2 py-1.5 rounded-lg bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-900/50"
+                    >
+                        {{ checkFailures }} blocking issue(s) from the last check run. You can still
+                        publish, but the app may not work.
+                    </div>
+
+                    <label class="flex items-start gap-2 p-2 rounded-lg border border-border-main cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800/60">
+                        <input v-model="publishPublic" type="checkbox" class="mt-0.5 rounded" />
+                        <span class="min-w-0">
+                            <span class="text-[11px] font-bold block">Publish for every user</span>
+                            <span class="text-[10px] text-gray-400 block leading-snug">
+                                <template v-if="publishState.is_admin">
+                                    Makes this app appear in every user's app menu.
+                                </template>
+                                <template v-else>
+                                    Only an administrator can publish an app for every user.
+                                </template>
+                            </span>
+                        </span>
+                    </label>
+
+                    <p class="text-[10px] text-gray-400 leading-snug">
+                        <template v-if="publishPublic">
+                            Visibility: <strong>everyone</strong> on this instance.
+                        </template>
+                        <template v-else>
+                            Visibility: <strong>your account only</strong> — reachable from your
+                            user menu under "Running Apps".
+                        </template>
+                    </p>
+                </div>
+
+                <div class="flex items-center justify-between gap-2 px-4 py-3 border-t border-border-main bg-bg-card/60">
+                    <button
+                        v-if="publishState.published"
+                        class="btn btn-secondary btn-sm text-red-600 dark:text-red-400"
+                        :disabled="isPublishing"
+                        @click="confirmUnpublish"
+                    >Unpublish</button>
+                    <span v-else></span>
+
+                    <div class="flex items-center gap-2">
+                        <button class="btn btn-secondary btn-sm" @click="publishOpen = false">Cancel</button>
+                        <button class="btn btn-primary btn-sm" :disabled="isPublishing" @click="confirmPublish">
+                            {{ isPublishing ? 'Publishing…' : (publishState.published ? 'Update' : 'Publish') }}
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <!-- ── COMPANION OVERLAY (chat + file versions) ── -->
         <AppsCompanionOverlay
             v-model:open="companionOpen"
             :initial-file="companionFile"
             :initial-tab="companionTab"
             @refresh="refreshPreview"
+        />
+
+        <!-- New-app wizard: the only place a template can be picked. -->
+        <NewAppWizard
+            :open="isNewAppWizardOpen"
+            @close="isNewAppWizardOpen = false"
+            @created="onAppCreated"
         />
     </div>
 </template>
@@ -447,8 +790,10 @@ import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useAppsStore } from '../../stores/apps';
 import { useUiStore } from '../../stores/ui';
+import { useDataStore } from '../../stores/data';
 import CodeMirrorComponent from '../ui/CodeMirrorComponent/index.vue';
 import AppsCompanionOverlay from './AppsCompanionOverlay.vue';
+import NewAppWizard from './NewAppWizard.vue';
 
 import IconPlus from '../../assets/icons/IconPlus.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
@@ -468,12 +813,16 @@ import IconCog from '../../assets/icons/IconCog.vue';
 import IconUserGroup from '../../assets/icons/IconUserGroup.vue';
 import IconXMark from '../../assets/icons/IconXMark.vue';
 import IconClock from '../../assets/icons/IconClock.vue';
+import IconShare from '../../assets/icons/IconShare.vue';
 
 const appsStore = useAppsStore();
 const uiStore = useUiStore();
+const dataStore = useDataStore();
 
 const {
     activeAppId, activeApp, files, fileList, canEdit, isLoadingApp, dirtyPaths, isSaving,
+    testReport, isTesting, publishState, isPublishing,
+    assetReport, isAuditingAssets,
 } = storeToRefs(appsStore);
 
 const appStore = appsStore;
@@ -560,6 +909,167 @@ async function downloadExport() {
     } finally {
         isExporting.value = false;
     }
+}
+
+// ── Refresh (file list + preview) ───────────────────────────────────────────
+const isRefreshing = ref(false);
+
+/**
+ * Re-read the project from the server, then reload the preview.
+ *
+ * The companion's assistant edits files through the artefact system, so the
+ * store's snapshot goes stale after every generation; this is the manual
+ * counterpart of the automatic refresh the overlay triggers on success.
+ */
+async function refreshAll() {
+    if (!activeAppId.value || isRefreshing.value) return;
+    isRefreshing.value = true;
+    try {
+        await appStore.refreshFiles(activeAppId.value);
+        if (selectedPath.value && !fileList.value.some(f => f.path === selectedPath.value)) {
+            selectedPath.value = fileList.value[0]?.path || '';
+        }
+        previewKey.value += 1;
+    } finally {
+        isRefreshing.value = false;
+    }
+}
+
+// ── Pre-flight checks ───────────────────────────────────────────────────────
+const checksOpen = ref(false);
+
+async function runChecks() {
+    if (!activeAppId.value) return;
+    checksOpen.value = true;
+    try {
+        await appStore.testApp(activeAppId.value);
+    } catch (e) {
+        // Notification already surfaced by the store.
+    }
+}
+
+const checkFailures = computed(
+    () => (testReport.value?.checks || []).filter(c => c.status === 'fail').length
+);
+const checkWarnings = computed(
+    () => (testReport.value?.checks || []).filter(c => c.status === 'warn').length
+);
+
+// ── Full-page asset audit ───────────────────────────────────────────────────
+
+const assetsOpen = ref(false);
+
+/**
+ * Verify the app can be opened full-page.
+ *
+ * The iframe preview hides a whole class of bugs: an asset referenced at the
+ * wrong relative depth, a font declared inside a stylesheet, or a `.js` served
+ * with a non-script content type. The server walks the entry document *and*
+ * every stylesheet it reaches, then reports each asset's resolved path, family
+ * and predicted content type.
+ */
+async function runAssetAudit() {
+    if (!activeAppId.value) return;
+    assetsOpen.value = true;
+    try {
+        await appStore.testAssets(activeAppId.value);
+    } catch (e) {
+        // Notification already surfaced by the store.
+    }
+}
+
+/** Problems first, then healthy assets — the eye should land on the breakage. */
+const sortedAssets = computed(() => {
+    const items = assetReport.value?.assets || [];
+    const rank = { missing: 0, wrong_type: 1, ok: 2 };
+    return [...items].sort((a, b) => (rank[a.status] ?? 3) - (rank[b.status] ?? 3));
+});
+
+/** Per-family counts for the summary chips. */
+const assetKindRows = computed(() => {
+    const byKind = assetReport.value?.counts?.by_kind || {};
+    return Object.keys(byKind)
+        .map(kind => ({ kind, count: byKind[kind] }))
+        .sort((a, b) => b.count - a.count);
+});
+
+function formatBytes(size) {
+    const value = Number(size) || 0;
+    if (value < 1024) return `${value} B`;
+    if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} kB`;
+    return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/**
+ * Open the app full-page, refusing when the audit found problems.
+ *
+ * Opening a known-broken page just produces a blank screen; the report already
+ * says why, so we keep the dialog open instead of sending the user into a
+ * dead end.
+ */
+function openFullPageVerified() {
+    if (assetReport.value && !assetReport.value.ok) {
+        uiStore.addNotification(
+            'Fix the reported assets first — the page would fail to load them.',
+            'warning'
+        );
+        return;
+    }
+    assetsOpen.value = false;
+    openAppInNewTab();
+}
+
+// ── Publishing ──────────────────────────────────────────────────────────────
+const publishOpen = ref(false);
+const publishPublic = ref(false);
+
+async function openPublishDialog() {
+    if (!activeAppId.value) return;
+    publishPublic.value = !!publishState.value.public;
+    publishOpen.value = true;
+    await appStore.fetchPublishState(activeAppId.value);
+    publishPublic.value = !!publishState.value.public;
+}
+
+/**
+ * Publishing writes a registry row that the user menu reads from its own
+ * cached list, so that list must be re-fetched for the app to appear (or
+ * disappear) in "Running Apps" without a page reload.
+ */
+async function syncRunningApps() {
+    try {
+        await dataStore.fetchApps();
+    } catch (e) {
+        // The menu simply keeps its previous contents; not worth an alert.
+    }
+}
+
+async function confirmPublish() {
+    if (!activeAppId.value) return;
+    try {
+        await appStore.publishApp(activeAppId.value, { public: publishPublic.value });
+        publishOpen.value = false;
+        await syncRunningApps();
+    } catch (e) {
+        // Notification already surfaced by the store.
+    }
+}
+
+async function confirmUnpublish() {
+    if (!activeAppId.value) return;
+    try {
+        await appStore.unpublishApp(activeAppId.value);
+        publishOpen.value = false;
+        await syncRunningApps();
+    } catch (e) {
+        // Notification already surfaced by the store.
+    }
+}
+
+/** Hand off from the check report to the publish dialog. */
+function openPublishFromChecks() {
+    checksOpen.value = false;
+    openPublishDialog();
 }
 
 const settingsForm = ref({ title: '', slug: '', entry: '', description: '' });
@@ -749,23 +1259,23 @@ watch(activeAppId, async (id) => {
         selectedPath.value = preferred?.path || fileList.value[0]?.path || '';
     }
     previewKey.value += 1;
+    testReport.value = null;
+    assetReport.value = null;
+    assetsOpen.value = false;
+    await appsStore.fetchPublishState(id);
 });
 
-async function onCreateAppEvent() {
-    const { confirmed, value } = await uiStore.showConfirmation({
-        title: 'New App',
-        message: 'Name your app:',
-        confirmText: 'Create',
-        inputType: 'text',
-        inputPlaceholder: 'My App',
-    });
-    if (!confirmed) return;
-    try {
-        const created = await appsStore.createApp((value || '').trim() || 'My App');
-        if (created?.id) appsStore.activeAppId = created.id;
-    } catch (e) {
-        // Notification already surfaced by the store.
-    }
+// Creating an app is the only moment a template may be applied, so the bare
+// name prompt became a wizard that also offers an OPTIONAL template. Once the
+// app exists, restyling goes through the companion as a prompt instead.
+const isNewAppWizardOpen = ref(false);
+
+function onCreateAppEvent() {
+    isNewAppWizardOpen.value = true;
+}
+
+function onAppCreated(created) {
+    if (created?.id) appsStore.activeAppId = created.id;
 }
 
 onMounted(async () => {
@@ -777,6 +1287,7 @@ onMounted(async () => {
             const preferred = fileList.value.find(f => f.path === (activeApp.value?.entry || 'index.html'));
             selectedPath.value = preferred?.path || fileList.value[0]?.path || '';
         }
+        await appsStore.fetchPublishState(activeAppId.value);
     }
 });
 

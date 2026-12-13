@@ -305,6 +305,3 @@ watch(() => uiStore.mainView, (view) => {
     }
 });
 </script>
-</｜DSML｜ parameter>
-</｜DSML｜ invoke>
-</｜DSML｜ calls>

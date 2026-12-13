@@ -31,25 +31,20 @@ const { apps, isLoadingApps, activeAppId } = storeToRefs(appsStore);
 const myApps = computed(() => apps.value.filter(a => a.source !== 'zoo'));
 const zooApps = computed(() => apps.value.filter(a => a.source === 'zoo'));
 
+/**
+ * Open the new-app wizard.
+ *
+ * The wizard lives in `AppsWorkspace` because it needs the design catalog and
+ * owns the template selection, so this list only asks for it: navigating first
+ * guarantees the workspace is mounted (and therefore listening) before the
+ * event fires. Creating straight from here with a bare name prompt would bypass
+ * the template gallery entirely.
+ */
 async function createApp() {
-    const { confirmed, value } = await uiStore.showConfirmation({
-        title: 'New App',
-        message: 'Name your app:',
-        confirmText: 'Create',
-        inputType: 'text',
-        inputPlaceholder: 'My App',
-    });
-    if (!confirmed) return;
-    const title = (value || '').trim() || 'My App';
-    try {
-        const app = await appsStore.createApp(title);
-        if (app?.id) {
-            selectApp(app.id);
-            uiStore.addNotification(`Created "${app.title || title}".`, 'success');
-        }
-    } catch (e) {
-        // The store already surfaced the failure.
+    if (router.currentRoute.value.path !== '/apps-studio') {
+        await router.push('/apps-studio');
     }
+    setTimeout(() => window.dispatchEvent(new CustomEvent('lollms:new-app')), 60);
 }
 
 function selectApp(appId) {
@@ -215,6 +210,3 @@ onMounted(() => {
     </div>
   </div>
 </template>
-</｜DSML｜ parameter>
-</｜DSML｜ invoke>
-</｜DSML｜ calls>

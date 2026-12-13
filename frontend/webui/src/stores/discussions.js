@@ -315,6 +315,39 @@ export const useDiscussionsStore = defineStore('discussions', () => {
         return encodeURIComponent(value);
     }
 
+    /**
+     * The whole discussion as Markdown.
+     *
+     * Rendering copies what the panel happens to show (collapsed tags, truncated
+     * previews); the server-side exporter walks the actual active branch instead,
+     * so what lands on the clipboard is what the conversation really contains.
+     */
+    async function fetchDiscussionMarkdown(discussionId) {
+        const id = discussionId || currentDiscussionId.value;
+        if (!id) return '';
+        const { data } = await apiClient.get(`/api/discussions/${id}/export_markdown`);
+        return data?.markdown || '';
+    }
+
+    /**
+     * Delete every message in the discussion, keeping the discussion itself.
+     *
+     * Used by the Apps companion's "Clear" action: clearing the chat must never
+     * touch the app's artefacts, which is why the backend route is owner-only
+     * and only prunes messages.
+     */
+    async function clearDiscussion(discussionId = null) {
+        const id = discussionId || currentDiscussionId.value;
+        if (!id) return null;
+        const { data } = await apiClient.post(`/api/discussions/${id}/messages/clear`);
+        // The server pruned the messages, so drop them locally too. Reloading the
+        // discussion here would re-enter selectDiscussion (which stops generation
+        // and resets the workspace) just to end up with the same empty list.
+        messages.value = [];
+        generationState.value = { status: 'idle', details: '' };
+        return data;
+    }
+
     async function generateTTSRaw(text) {
         const response = await apiClient.post('/api/discussions/generate_tts', 
             { text },
@@ -741,6 +774,8 @@ export const useDiscussionsStore = defineStore('discussions', () => {
                 throw error;
             }
         },
+        fetchDiscussionMarkdown,
+        clearDiscussion,
         generateTTSRaw,
         generateTTSForMessage,
         transcribeAudio,

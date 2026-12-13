@@ -536,6 +536,60 @@ def build_message_router(router: APIRouter):
         )
         return db_task
 
+    @router.post("/{discussion_id}/messages/clear", status_code=200)
+    async def clear_discussion_messages(
+        discussion_id: str,
+        current_user: UserAuthDetails = Depends(get_current_active_user),
+        db: Session = Depends(get_db)
+    ):
+        """
+        Remove every message from a discussion while keeping the discussion itself.
+
+        Owner-only: this is a bulk destructive operation, far larger than deleting
+        one message, so it never rides on an 'interact' grant.
+
+        Artefacts (and therefore every Apps Studio app file) are deliberately
+        untouched: "clear the conversation" must not delete the product of it.
+        """
+        username = current_user.username
+        discussion_obj, _, _, _ = await get_discussion_and_owner_for_request(
+            discussion_id, current_user, db, 'owner'
+        )
+        if not discussion_obj:
+            raise HTTPException(status_code=404, detail="Discussion not found.")
+
+        try:
+            # Collect the forest roots first: prune_branch removes a message AND
+            # its descendants, so pruning the roots empties the whole tree.
+            flat = discussion_obj.get_all_messages_flat() or []
+            root_ids = [msg.id for msg in flat if not getattr(msg, 'parent_id', None)]
+            removed_ids = [msg.id for msg in flat]
+
+            for root_id in root_ids:
+                # A previous prune may already have removed this root's subtree.
+                if discussion_obj.get_message(root_id) is None:
+                    continue
+                discussion_obj.prune_branch(root_id)
+
+            discussion_obj.active_branch_id = None
+            discussion_obj.commit()
+        except Exception as e:
+            trace_exception(e)
+            raise HTTPException(status_code=500, detail=f"Could not clear the discussion: {e}")
+
+        # Per-message grades are keyed by message id and would otherwise dangle.
+        try:
+            db_user = db.query(DBUser).filter(DBUser.username == username).one()
+            db.query(UserMessageGrade).filter_by(
+                user_id=db_user.id, discussion_id=discussion_id
+            ).delete(synchronize_session=False)
+            db.commit()
+        except Exception as e:
+            trace_exception(e)
+            db.rollback()
+
+        return {"message": "Discussion cleared.", "removed": len(removed_ids)}
+
     @router.delete("/{discussion_id}/messages/{message_id}", status_code=200)
     async def delete_discussion_message(discussion_id: str, message_id: str, current_user: UserAuthDetails = Depends(get_current_active_user), db: Session = Depends(get_db)):
         username = current_user.username

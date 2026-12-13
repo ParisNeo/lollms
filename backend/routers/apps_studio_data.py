@@ -47,6 +47,7 @@ Security model
   action except plain reads, and a progress handler aborts runaway scans.
 """
 import json
+import contextlib
 import re
 import sqlite3
 import threading
@@ -287,12 +288,32 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA busy_timeout = 5000")
     connection.execute("PRAGMA foreign_keys = ON")
+    # WAL is what lets readers proceed while a writer holds the lock. Without it
+    # every concurrent read contends for the same exclusive lock, which is why
+    # a handful of parallel requests used to serialise into seconds.
+    try:
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = NORMAL")
+    except sqlite3.DatabaseError:
+        # Best effort: a read-only or exotic filesystem simply stays in the
+        # default journal mode and keeps working, only slower under contention.
+        pass
     return connection
 
 
-def _run_with_lock_retry(db_path: Path, action):
-    """Serialise writers per database, retrying briefly on SQLite lock contention."""
-    lock = _lock_for(str(db_path))
+def _run_with_lock_retry(db_path: Path, action, serialise: bool = True):
+    """
+    Run ``action``, retrying briefly on SQLite lock contention.
+
+    ``serialise=True`` takes the per-database mutex (writes must not overlap).
+    Reads pass ``serialise=False``: WAL already gives them a consistent snapshot,
+    so making every GET queue behind a global lock was pure added latency.
+    """
+    if serialise:
+        lock = _lock_for(str(db_path))
+    else:
+        lock = contextlib.nullcontext()
+
     with lock:
         delay = 0.15
         for attempt in range(3):
@@ -363,6 +384,34 @@ def _read_schema_file(discussion) -> str:
     return (artefact or {}).get("content") or ""
 
 
+# Prepared-database cache: ``_ensure_database`` runs CREATE TABLE + PRAGMA
+# ``table_info`` for every declared table. That is idempotent but *not* free, and
+# it used to run on every single data request. Keying on the schema text means it
+# runs once and again only when the app's schema file actually changes.
+_ENSURED_DATABASES: Dict[str, str] = {}
+_ENSURED_GUARD = threading.Lock()
+
+
+def _mark_database_ready(db_path: Path, schema_text: str) -> bool:
+    """True when this exact schema was already applied to this exact file."""
+    key = str(db_path)
+    with _ENSURED_GUARD:
+        if _ENSURED_DATABASES.get(key) == schema_text:
+            return True
+    return False
+
+
+def _remember_database(db_path: Path, schema_text: str) -> None:
+    with _ENSURED_GUARD:
+        _ENSURED_DATABASES[str(db_path)] = schema_text
+
+
+def forget_database(db_path: Path) -> None:
+    """Drop the readiness marker (used when an app's database is recreated)."""
+    with _ENSURED_GUARD:
+        _ENSURED_DATABASES.pop(str(db_path), None)
+
+
 def load_data_context(
     owner: str,
     slug: str,
@@ -386,8 +435,9 @@ def load_data_context(
     resolved_owner = _owner_of(discussion)
     title = _read_settings(discussion)["title"]
 
+    schema_text = _read_schema_file(discussion)
     try:
-        schema = parse_backend_schema(_read_schema_file(discussion))
+        schema = parse_backend_schema(schema_text)
     except SchemaError as exc:
         if require_schema:
             raise HTTPException(
@@ -399,9 +449,10 @@ def load_data_context(
     viewer_key = "__shared__" if schema["scope"] == "shared" else current_user.username
     db_path = _db_path(resolved_owner, project_id, viewer_key)
 
-    if schema["tables"]:
+    if schema["tables"] and not _mark_database_ready(db_path, schema_text):
         try:
             _ensure_database(db_path, schema)
+            _remember_database(db_path, schema_text)
         except sqlite3.DatabaseError as exc:
             trace_exception(exc)
             raise HTTPException(status_code=500, detail=f"Could not prepare the app database: {exc}")
@@ -801,7 +852,8 @@ async def list_table_rows(
             connection.close()
 
     try:
-        rows, total = _run_with_lock_retry(context.db_path, _read)
+        # Reads hold a WAL snapshot, so they must not queue behind the writer lock.
+        rows, total = _run_with_lock_retry(context.db_path, _read, serialise=False)
     except sqlite3.DatabaseError as exc:
         trace_exception(exc)
         raise HTTPException(status_code=500, detail=f"Could not read table '{spec['name']}': {exc}")
@@ -893,7 +945,7 @@ async def get_table_row(
             connection.close()
 
     try:
-        found = _run_with_lock_retry(context.db_path, _read)
+        found = _run_with_lock_retry(context.db_path, _read, serialise=False)
     except sqlite3.DatabaseError as exc:
         trace_exception(exc)
         raise HTTPException(status_code=500, detail=f"Could not read '{spec['name']}': {exc}")
