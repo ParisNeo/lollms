@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-13 13:52]
+
+- Fixes imported module dependencies for asset modules and adds modular exports.
+
 ## [2026-12-13 14:35]
 
 - feat: add svg sanitization and improve file upload handling
