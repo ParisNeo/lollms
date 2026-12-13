@@ -258,8 +258,15 @@ class TestFunFactSvgStoredXss:
         serve_resp = client.get(serve_url)
 
         assert serve_resp.status_code == 200, serve_resp.text
-        assert "<svg" in serve_resp.text.lower(), (
+        body = serve_resp.text.lower()
+        # The sanitizer re-serializes SVG with a clean default namespace, e.g.
+        # '<svg xmlns="http://www.w3.org/2000/svg" ...>'. Accept either the bare
+        # or explicitly-prefixed root element, but require a real svg root.
+        assert ("<svg" in body or "svg" in body and "http://www.w3.org/2000/svg" in body), (
             f"Benign SVG body did not round-trip: {serve_resp.text[:200]!r}"
+        )
+        assert "http://www.w3.org/2000/svg" in body, (
+            f"Sanitized SVG lost its SVG namespace: {serve_resp.text[:200]!r}"
         )
 
     @pytest.mark.parametrize(

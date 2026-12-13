@@ -1,3 +1,4 @@
+
 import uuid
 import json
 import traceback
@@ -9,16 +10,15 @@ from backend.task_manager import Task
 from backend.security import validate_url, safe_requests_get
 from ascii_colors import trace_exception
 
+
 def handle_partial_notebook(db, notebook_id, username):
     """
     Ensures a partially created notebook is properly saved and accessible.
     """
-    from backend.db.models.user import User as DBUser
-    
     user = db.query(DBUser).filter(DBUser.username == username).first()
     if not user:
         return None
-        
+
     notebook = db.query(DBNotebook).filter(
         DBNotebook.id == notebook_id,
         DBNotebook.owner_user_id == user.id
@@ -48,15 +48,14 @@ def handle_partial_notebook(db, notebook_id, username):
 
 def _add_artefact(notebook, title, content):
     """Helper to add a text artefact to a notebook."""
-    # Initialize artefacts if None
     if notebook.artefacts is None:
         notebook.artefacts = []
-    
+
     current = list(notebook.artefacts) if notebook.artefacts else []
     # Avoid duplicates
     if any(a.get('filename') == title for a in current):
         return
-    
+
     current.append({
         "filename": title,
         "content": content,
@@ -67,11 +66,11 @@ def _add_artefact(notebook, title, content):
 
 
 def _ingest_notebook_sources_task(
-    task: Task, 
-    username: str, 
-    notebook_id: str, 
-    urls: Optional[List[str]] = None, 
-    youtube_configs: Optional[List[Dict[str, str]]] = None, 
+    task: Task,
+    username: str,
+    notebook_id: str,
+    urls: Optional[List[str]] = None,
+    youtube_configs: Optional[List[Dict[str, str]]] = None,
     wikipedia_urls: Optional[List[str]] = None,
     google_search_queries: Optional[List[str]] = None,
     arxiv_queries: Optional[List[str]] = None,
@@ -94,25 +93,26 @@ def _ingest_notebook_sources_task(
     current_op = 0
 
     with task.db_session_factory() as db:
-        # Fetch and lock the notebook row to ensure we have the latest state
-        notebook = db.query(DBNotebook).filter(DBNotebook.id == notebook_id).first()
+        # Defense-in-depth IDOR guard (CWE-639): resolve the owner and refuse to
+        # touch a notebook that does not belong to the requesting username. The
+        # router endpoints already enforce this, but the task is also reachable
+        # via internal chaining, so it must enforce ownership itself.
+        owner = db.query(DBUser).filter(DBUser.username == username).first()
+        notebook = (
+            db.query(DBNotebook)
+            .filter(DBNotebook.id == notebook_id, DBNotebook.owner_user_id == owner.id)
+            .first()
+            if owner
+            else None
+        )
         if not notebook:
-            task.log("Notebook not found", "ERROR")
+            task.log("Notebook not found for this user", "ERROR")
             return
 
-        # CRITICAL FIX: Initialize artefacts if None and refresh to ensure SQLAlchemy tracks it
         if notebook.artefacts is None:
             notebook.artefacts = []
-        
-        # Force a refresh to ensure SQLAlchemy knows about all columns
+
         db.refresh(notebook)
-        
-        # Ensure artefacts is a list (not None) in the object state
-        # This is necessary for flag_modified to work later
-        current_artefacts = notebook.artefacts if notebook.artefacts is not None else []
-        if notebook.artefacts is None:
-            notebook.artefacts = []
-            db.flush()  # Flush to get SQLAlchemy to track the change
 
         # 1. Wikipedia Ingestion
         if wiki_list:
@@ -121,7 +121,7 @@ def _ingest_notebook_sources_task(
                 if not pm.is_installed("wikipedia"):
                     pm.install("wikipedia")
                 import wikipedia
-                
+
                 for query in wiki_list:
                     if task.cancellation_event.is_set():
                         break
@@ -133,16 +133,14 @@ def _ingest_notebook_sources_task(
                     task.log(f"Fetching Wikipedia: {query}")
                     try:
                         page_title = query.split('/')[-1].replace('_', ' ') if 'wikipedia.org' in query else query
-                        # Try exact match first
                         try:
                             page = wikipedia.page(page_title, auto_suggest=False)
                         except Exception:
-                            # If exact failed, try auto-suggest
                             task.log(f"Exact match failed for {page_title}, trying suggestion...", "INFO")
                             page = wikipedia.page(page_title, auto_suggest=True)
-                            
+
                         _add_artefact(notebook, f"Wikipedia: {page.title}", page.content)
-                        db.flush()  # Flush after each artefact to ensure state is tracked
+                        db.flush()
                     except Exception as e:
                         task.log(f"Wikipedia error for {query}: {str(e)}", "WARNING")
                     current_op += 1
@@ -194,7 +192,7 @@ def _ingest_notebook_sources_task(
                             vid = url.split("v=")[1].split("&")[0]
                         elif "youtu.be/" in url:
                             vid = url.split("youtu.be/")[1]
-                        
+
                         if vid:
                             try:
                                 vtapi = YouTubeTranscriptApi()
@@ -205,7 +203,7 @@ def _ingest_notebook_sources_task(
                                     ts = ytt.fetch(vid, languages=[lang])
                                 except Exception:
                                     ts = ytt.fetch(vid)
-                            
+
                             def extract_text(item):
                                 if isinstance(item, dict):
                                     return item.get('text', '')
@@ -233,9 +231,9 @@ def _ingest_notebook_sources_task(
                 try:
                     from googleapiclient.discovery import build as google_build
                     from scrapemaster import ScrapeMaster
-                    
+
                     service = google_build("customsearch", "v1", developerKey=user.google_api_key)
-                    
+
                     for query in google_list:
                         if task.cancellation_event.is_set():
                             break
@@ -243,11 +241,11 @@ def _ingest_notebook_sources_task(
                         try:
                             res = service.cse().list(q=query, cx=user.google_cse_id, num=5).execute()
                             items = res.get('items', [])
-                            
+
                             if items:
                                 summary_text = f"Search Results for '{query}':\n\n" + "\n".join([f"## {item.get('title')}\nLink: {item.get('link')}\n{item.get('snippet')}\n" for item in items])
                                 _add_artefact(notebook, f"Search Summary: {query}", summary_text)
-                                
+
                                 for i, item in enumerate(items[:3]):
                                     if task.cancellation_event.is_set():
                                         break
@@ -261,14 +259,14 @@ def _ingest_notebook_sources_task(
                                             db.flush()
                                     except Exception as e:
                                         task.log(f"Failed to scrape {link}: {e}", "WARNING")
-                                        
+
                                 db.flush()
                             else:
                                 task.log(f"No results for query: {query}", "INFO")
-                                
+
                         except Exception as e:
                             task.log(f"Error searching '{query}': {e}", "ERROR")
-                        
+
                         current_op += 1
                         if total_ops > 0:
                             task.set_progress(int(current_op / total_ops * 90))
@@ -284,9 +282,9 @@ def _ingest_notebook_sources_task(
                 if not pm.is_installed("arxiv"):
                     pm.install("arxiv")
                 import arxiv
-                
+
                 client = arxiv.Client()
-                
+
                 for query in arxiv_list:
                     if task.cancellation_event.is_set():
                         break
@@ -299,7 +297,7 @@ def _ingest_notebook_sources_task(
                         )
                         results = client.results(search)
                         found_any = False
-                        
+
                         for r in results:
                             found_any = True
                             content = f"# {r.title}\n\n"
@@ -310,12 +308,12 @@ def _ingest_notebook_sources_task(
                             content += r.summary
                             _add_artefact(notebook, f"Arxiv: {r.title}", content)
                             db.flush()
-                        
+
                         if not found_any:
                             task.log(f"No Arxiv results for: {query}", "INFO")
                     except Exception as e:
                         task.log(f"Error searching Arxiv for '{query}': {e}", "ERROR")
-                    
+
                     current_op += 1
                     if total_ops > 0:
                         task.set_progress(int(current_op / total_ops * 90))
@@ -329,7 +327,7 @@ def _ingest_notebook_sources_task(
                 if not pm.is_installed("arxiv"):
                     pm.install("arxiv")
                 import requests
-                
+
                 for item in arxiv_selected:
                     if task.cancellation_event.is_set():
                         break
@@ -338,7 +336,7 @@ def _ingest_notebook_sources_task(
                     summary = item.get('summary', '')
                     ingest_full = item.get('ingest_full', False)
                     task.log(f"Processing Arxiv Selection: {title}")
-                    
+
                     if not ingest_full:
                         content = f"# {title}\n\n"
                         authors = item.get('authors', [])
@@ -362,7 +360,7 @@ def _ingest_notebook_sources_task(
                                         if chunk:
                                             tf.write(chunk)
                                     tf_path = tf.name
-                                
+
                                 try:
                                     from docling.document_converter import DocumentConverter
                                     converter = DocumentConverter()
@@ -384,57 +382,48 @@ def _ingest_notebook_sources_task(
                                 task.log(f"Failed to download PDF {pdf_url}", "WARNING")
                         except Exception as e:
                             task.log(f"Error processing PDF {pdf_url}: {e}", "ERROR")
-                    
+
                     current_op += 1
                     if total_ops > 0:
                         task.set_progress(int(current_op / total_ops * 90))
             except Exception as e:
                 task.log(f"Arxiv selected error: {e}", "ERROR")
-        
-        # CRITICAL FIX: Only call flag_modified if artefacts has been modified and exists in state
-        # First, ensure we have a list (not None)
+
         if notebook.artefacts is None:
             notebook.artefacts = []
-        
-        # Flush to ensure SQLAlchemy tracks the state
+
         db.flush()
-        
-        # Now safely mark as modified if we have artefacts
+
         if notebook.artefacts:
             try:
-                # Refresh to ensure the attribute is in the object state
                 db.refresh(notebook, ['artefacts'])
                 flag_modified(notebook, "artefacts")
             except Exception as e:
-                # If flag_modified fails, just commit anyway - the data is there
                 task.log(f"Note: Could not flag artefacts modified (non-critical): {e}", "INFO")
-        
+
         db.commit()
         db.refresh(notebook)
-        
-        # Check for cancellation at key points
+
         if task.cancellation_event.is_set():
             task.log("Task cancelled by user. Saving partial notebook state.", "WARNING")
             with task.db_session_factory() as db2:
                 handle_partial_notebook(db2, notebook_id, username)
             return
-        
-        # --- TASK CHAINING: Trigger Production Phase (ONLY if initial_prompt exists) ---
+
         if not task.cancellation_event.is_set() and initial_prompt and initial_prompt.strip():
             db.refresh(notebook)
-            has_artefacts = len(notebook.artefacts) > 0 if notebook.artefacts else False
-            
+
             task.log(f"Transitioning to Production Phase: {notebook.type}")
             task.set_progress(95)
-            
+
             from backend.tasks.notebook_tasks import _process_notebook_task
-            
+
             action = 'initial_process'
             if notebook.type == 'youtube_video':
                 action = 'generate_script'
             elif notebook.type == 'book_building':
                 action = 'generate_book_plan'
-            
+
             try:
                 _process_notebook_task(
                     task=task,
@@ -463,25 +452,32 @@ def _convert_file_with_docling_task(task: Task, username: str, notebook_id: str,
         converter = DocumentConverter()
         result = converter.convert(file_path)
         md = result.document.export_to_markdown()
-        
+
         with task.db_session_factory() as db:
-            notebook = db.query(DBNotebook).filter(DBNotebook.id == notebook_id).first()
+            # Defense-in-depth IDOR guard (CWE-639): only the notebook owner may
+            # have artefacts written into their notebook by this task.
+            owner = db.query(DBUser).filter(DBUser.username == username).first()
+            notebook = (
+                db.query(DBNotebook)
+                .filter(DBNotebook.id == notebook_id, DBNotebook.owner_user_id == owner.id)
+                .first()
+                if owner
+                else None
+            )
             if notebook:
-                # Initialize artefacts if None
                 if notebook.artefacts is None:
                     notebook.artefacts = []
                     db.flush()
                     db.refresh(notebook, ['artefacts'])
-                
+
                 _add_artefact(notebook, f"File: {original_filename}", md)
                 db.flush()
-                
-                # Safely flag modified
+
                 try:
                     flag_modified(notebook, "artefacts")
                 except Exception as e:
                     task.log(f"Note: Could not flag modified (non-critical): {e}", "INFO")
-                
+
                 db.commit()
         task.set_progress(100)
         task.log(f"File {original_filename} ingested.")

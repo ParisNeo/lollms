@@ -1240,10 +1240,15 @@ async def build_book(
                 for i, item in enumerate(resolved, start=1):
                     ext = item["path"].suffix or ".png"
                     zf.write(item["path"], arcname=f"{str(i).zfill(pad)}{ext}")
+                # SECURITY (CWE-91): title is user-controlled; escape XML special
+                # chars so a crafted title ("</Title><x>") cannot corrupt/inject
+                # into ComicInfo.xml (low severity: affects the owner's own CBZ).
+                from xml.sax.saxutils import escape as _xml_escape
+                safe_xml_title = _xml_escape(str(title))
                 comic_info = (
                     '<?xml version="1.0" encoding="utf-8"?>\n'
                     '<ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n'
-                    f"  <Title>{title}</Title>\n"
+                    f"  <Title>{safe_xml_title}</Title>\n"
                     f"  <PageCount>{len(resolved)}</PageCount>\n"
                     "</ComicInfo>\n"
                 )

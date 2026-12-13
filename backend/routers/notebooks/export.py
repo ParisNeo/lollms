@@ -11,6 +11,7 @@ from pathlib import Path
 from werkzeug.utils import secure_filename
 from backend.db import get_db
 from backend.db.models.notebook import Notebook as DBNotebook
+from backend.db.models.user import User as DBUser
 from backend.models import UserAuthDetails, TaskInfo
 from backend.session import get_current_active_user, get_user_notebook_assets_path, build_lollms_client_from_params
 
@@ -127,10 +128,25 @@ def _get_image_path(assets_path: Path, slide: dict) -> str:
             filename = img_url.split('/assets/')[-1]
         else:
             filename = os.path.basename(img_url)
-            
-        local_path = assets_path / filename
 
-        if local_path.exists():
+        # SECURITY (CWE-22): the slide image path is user-controlled notebook
+        # content. Never trust the tail after '/assets/' - strip any directory
+        # components and enforce containment inside the notebook assets dir so
+        # a crafted '../..' cannot exfiltrate arbitrary files (e.g. config.toml
+        # or another user's assets) through PDF/ZIP/MD/PPTX export.
+        filename = os.path.basename(filename.replace("\\", "/"))
+        if not filename or filename in (".", ".."):
+            return None
+        filename = secure_filename(filename)
+        if not filename:
+            return None
+
+        base = assets_path.resolve()
+        local_path = (base / filename).resolve()
+        if not local_path.is_relative_to(base):
+            return None
+
+        if local_path.exists() and local_path.is_file():
             return str(local_path)
     except Exception:
         pass

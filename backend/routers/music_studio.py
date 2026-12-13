@@ -221,10 +221,15 @@ async def get_track_audio(
     if not audio_path.exists():
         raise HTTPException(status_code=404, detail="Audio file missing from storage.")
 
+    # SECURITY (CWE-113): the track title is user-controlled; never inject it
+    # verbatim into a response header. Strip CR/LF and quote-breaking chars.
+    safe_title = secure_filename(str(target.get("title") or "track")) or "track"
+    disposition = f'inline; filename="{safe_title}.wav"'
+
     return FileResponse(
         str(audio_path),
         media_type="audio/wav",
-        headers={"Content-Disposition": f'inline; filename="{target["title"]}.wav"'}
+        headers={"Content-Disposition": disposition, "X-Content-Type-Options": "nosniff"}
     )
 
 @music_studio_router.delete("/tracks/{track_id}")

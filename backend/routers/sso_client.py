@@ -1,9 +1,11 @@
-# [CREATE] backend/routers/sso_client.py
+
+# backend/routers/sso_client.py
 from fastapi import APIRouter, Depends, Request, HTTPException, status
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 from authlib.integrations.starlette_client import OAuth
 import secrets
+import html as html_escape
 
 from backend.db import get_db
 from backend.settings import settings
@@ -24,7 +26,7 @@ def get_oauth_client():
         client_id_changed = oauth._clients['oidc_provider'].client_id != settings.get("sso_client_id")
         secret_changed = oauth._clients['oidc_provider'].client_secret != settings.get("sso_client_secret")
         url_changed = oauth._clients['oidc_provider'].server_metadata_url != settings.get("sso_client_provider_url")
-        
+
         if client_id_changed or secret_changed or url_changed:
             oauth.unregister('oidc_provider')
 
@@ -32,7 +34,7 @@ def get_oauth_client():
         discovery_url = settings.get("sso_client_provider_url")
         if not discovery_url:
             raise HTTPException(status_code=500, detail="SSO Provider URL not configured")
-        
+
         oauth.register(
             name='oidc_provider',
             client_id=settings.get("sso_client_id"),
@@ -73,7 +75,10 @@ async def sso_callback(request: Request, db: Session = Depends(get_db)):
 
     if not user:
         if not settings.get("sso_client_auto_create_users"):
-            return HTMLResponse(content=f"<h1>Login Failed</h1><p>User with email {email} does not exist. Please contact an administrator to create an account.</p>")
+            # SECURITY (CWE-79): `email` is an attacker-influenceable OIDC claim;
+            # escape it before reflecting into an HTML response (reflected XSS).
+            safe_email = html_escape.escape(str(email))
+            return HTMLResponse(content=f"<h1>Login Failed</h1><p>User with email {safe_email} does not exist. Please contact an administrator to create an account.</p>")
 
         username = user_info.get('preferred_username', user_info.get('name', email.split('@')[0]))
         base_username = username

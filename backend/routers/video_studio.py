@@ -647,10 +647,13 @@ async def stream_project_video(
     if not video_path.exists():
         raise HTTPException(status_code=404, detail="Video file missing from disk.")
 
+    # SECURITY (CWE-113): project title is user-controlled; sanitize before it
+    # reaches a response header to prevent CRLF/header injection.
+    safe_title = secure_filename(str(project.get("title") or "video")) or "video"
     return FileResponse(
         str(video_path),
         media_type="video/mp4",
-        headers={"Content-Disposition": f'inline; filename="{project["title"]}.mp4"'},
+        headers={"Content-Disposition": f'inline; filename="{safe_title}.mp4"'},
     )
 
 

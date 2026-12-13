@@ -208,9 +208,21 @@ async def describe_notebook_asset(
 def scrape_url_to_notebook(
     notebook_id: str,
     payload: Dict[str, str],
-    current_user: UserAuthDetails = Depends(get_current_active_user)
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+    db: Session = Depends(get_db)
 ):
     """Triggers a background task to scrape a URL and add it as a source."""
+    # IDOR guard (CWE-639): the target notebook must belong to the caller.
+    owns = db.query(DBNotebook.id).filter(
+        DBNotebook.id == notebook_id,
+        DBNotebook.owner_user_id == current_user.id
+    ).first()
+    if not owns:
+        raise HTTPException(status_code=404, detail="Notebook not found")
+
+    if not isinstance(payload, dict) or not payload.get("url"):
+        raise HTTPException(status_code=400, detail="Missing 'url' in payload.")
+
     from backend.task_manager import task_manager
     from backend.tasks.notebook_tasks import _ingest_notebook_sources_task
     return task_manager.submit_task(
@@ -241,9 +253,18 @@ def create_text_artefact(
 def import_sources_to_notebook(
     notebook_id: str,
     payload: Dict[str, Any], # expects urls, wikipedia_urls, youtube_configs, arxiv_selected, initialPrompt, target_tab_id
-    current_user: UserAuthDetails = Depends(get_current_active_user)
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+    db: Session = Depends(get_db)
 ):
     """Triggers a background ingestion task for an existing notebook."""
+    # IDOR guard (CWE-639): the target notebook must belong to the caller.
+    owns = db.query(DBNotebook.id).filter(
+        DBNotebook.id == notebook_id,
+        DBNotebook.owner_user_id == current_user.id
+    ).first()
+    if not owns:
+        raise HTTPException(status_code=404, detail="Notebook not found")
+
     from backend.task_manager import task_manager
     from backend.tasks.notebook_tasks import _ingest_notebook_sources_task
     
