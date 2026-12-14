@@ -590,6 +590,14 @@ def get_personality_catalog(db_user: DBUser = Depends(get_current_db_user_from_t
     except Exception as seed_err:
         trace_exception(seed_err)
 
+    # Phase 1d — the Personality Builder persona is also self-healing so the
+    # "build/edit a personality with AI" entry point always exists.
+    try:
+        from backend.personality_builder import ensure_builder_handbag
+        ensure_builder_handbag()
+    except Exception as builder_err:
+        trace_exception(builder_err)
+
     # Phase 2 — filesystem discovery (single source of truth)
     try:
         return discover_catalog(db, db_user)
@@ -785,6 +793,53 @@ def list_received_shares(db_user: DBUser = Depends(get_current_db_user_from_toke
     except Exception as exc:
         trace_exception(exc)
         ASCIIColors_log.warning(f"[personalities] share/received lookup failed: {exc}")
+        return []
+
+
+@personalities_router.get("/share/sent", response_model=List[dict])
+def list_sent_shares(handbag_name: str,
+                     db_user: DBUser = Depends(get_current_db_user_from_token),
+                     db: Session = Depends(get_db)):
+    """Who the caller has shared a given personal handbag with.
+
+    Returns the outgoing ACL rows for ``handbag_name``, enriched with the
+    recipient's username/icon so the unified share panel can render a real
+    'who has access' list. Group grants are flagged with ``group_id`` and no
+    user identity. Never raises out of the route: a DB hiccup yields [].
+    """
+    try:
+        links = (db.query(PersonalityShareLink)
+                 .filter(PersonalityShareLink.owner_user_id == db_user.id,
+                         PersonalityShareLink.handbag_name == handbag_name)
+                 .order_by(PersonalityShareLink.id.desc())
+                 .all())
+        if not links:
+            return []
+
+        target_ids = [l.shared_with_user_id for l in links
+                      if l.shared_with_user_id is not None]
+        users_by_id = {}
+        if target_ids:
+            for u in db.query(DBUser).filter(DBUser.id.in_(target_ids)).all():
+                users_by_id[u.id] = u
+
+        out: List[dict] = []
+        for link in links:
+            recipient = users_by_id.get(link.shared_with_user_id)
+            out.append({
+                "id": link.id,
+                "owner_user_id": link.owner_user_id,
+                "handbag_name": link.handbag_name,
+                "shared_with_user_id": link.shared_with_user_id,
+                "shared_with_username": recipient.username if recipient else None,
+                "shared_with_icon": recipient.icon if recipient else None,
+                "group_id": link.group_id,
+                "permission": link.permission,
+            })
+        return out
+    except Exception as exc:
+        trace_exception(exc)
+        ASCIIColors_log.warning(f"[personalities] share/sent lookup failed: {exc}")
         return []
 
 
@@ -1575,6 +1630,63 @@ def generate_tool_endpoint(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# Junk that lollms_client / editors / OS tooling scatter into a handbag folder.
+# These are never part of a personality's contract and must be stripped when
+# bundling so an exported ZIP reproduces a clean, portable personality.
+_EXPORT_IGNORED_DIRS = frozenset({
+    ".versions",       # lollms_client version snapshots
+    ".git", ".svn", ".hg", ".bzr",
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".ipynb_checkpoints", ".idea", ".vscode", ".vs",
+    "node_modules", ".cache", ".lollms_workspace", ".lollms",
+})
+_EXPORT_IGNORED_SUFFIXES = (
+    ".pyc", ".pyo", ".pyd", ".so", ".dylib", ".dll",
+    ".tmp", ".temp", ".swp", ".swo", ".bak", ".orig", ".rej",
+    ".log", ".lock",
+)
+_EXPORT_IGNORED_FILES = frozenset({
+    ".DS_Store", "Thumbs.db", "desktop.ini", "nohup.out",
+    ".gitignore", ".gitattributes",
+})
+
+
+def _is_exportable_handbag_entry(path: Path) -> bool:
+    """Return True if *path* is a real, portable personality file to bundle.
+
+    Excludes VCS/cache/editor dirs, dot-directories (like ``.versions``),
+    lollms_client workspace scratch folders, OS cruft, and transient/temp
+    files, so the exported archive contains only the personality proper.
+    """
+    name = path.name
+    if name in _EXPORT_IGNORED_FILES:
+        return False
+    # Any dotfile or dot-directory is metadata/scratch, never personality data.
+    if name.startswith("."):
+        return False
+    rel_parts = path.parts
+    if any(part in _EXPORT_IGNORED_DIRS or part.startswith(".")
+           for part in rel_parts):
+        return False
+    return not name.lower().endswith(_EXPORT_IGNORED_SUFFIXES)
+
+
+def _iter_exportable_handbag_files(root: Path):
+    """Yield file paths under *root* that belong in a clean export archive."""
+    for entry in root.rglob("*"):
+        if not entry.is_file():
+            continue
+        try:
+            rel = entry.relative_to(root)
+        except ValueError:
+            continue
+        if any(part in ("..", "") for part in rel.parts):
+            continue
+        if not _is_exportable_handbag_entry(rel):
+            continue
+        yield entry
+
+
 @personalities_router.get("/studio/handbags/{scope}/{handbag_name}/export")
 def export_handbag_zip(
     scope: str, handbag_name: str,
@@ -1600,17 +1712,8 @@ def export_handbag_zip(
     archive_root = re.sub(r"[^A-Za-z0-9_\-\. ]", "_", path.name).strip() or "personality"
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        for entry in path.rglob("*"):
-            if not entry.is_file():
-                continue
-            # Path traversal guard: rglob can only return children of `path`,
-            # but keep an explicit check so a symlink never escapes the tree.
-            try:
-                rel = entry.relative_to(path)
-            except ValueError:
-                continue
-            if any(part in ("..", "") for part in rel.parts):
-                continue
+        for entry in _iter_exportable_handbag_files(path):
+            rel = entry.relative_to(path)
             zf.write(entry, arcname=str(Path(archive_root) / rel))
     buffer.seek(0)
 
@@ -1853,3 +1956,17 @@ async def import_personality(
     db.commit()
     db.refresh(new_pers)
     return new_pers
+
+
+# ---------------------------------------------------------------------------
+# Personality Builder agent routes.
+#
+# Mounted onto ``personalities_router`` (already registered by the app) so the
+# builder endpoints live under ``/api/personalities/builder/*`` without needing
+# a separate top-level router registration. The import is placed at the end of
+# the module: ``personality_builder`` imports the *service* module
+# (``backend.personalities``), never this router, so there is no import cycle.
+# ---------------------------------------------------------------------------
+from backend.routers.personality_builder import personality_builder_router  # noqa: E402
+
+personalities_router.include_router(personality_builder_router)

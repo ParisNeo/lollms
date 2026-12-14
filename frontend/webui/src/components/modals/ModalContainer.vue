@@ -62,6 +62,7 @@ const FunFactCategoryModal = defineAsyncComponent(() => import('./FunFactCategor
 const FunFactModal = defineAsyncComponent(() => import('./FunFactModal.vue'));
 const GenerateFunFactsModal = defineAsyncComponent(() => import('./GenerateFunFactsModal.vue'));
 const SharePersonalityModal = defineAsyncComponent(() => import('./SharePersonalityModal.vue'));
+const ShareDialog = defineAsyncComponent(() => import('./ShareDialog.vue'));
 const DiscussionGroupModal = defineAsyncComponent(() => import('./DiscussionGroupModal.vue'));
 const MoveDiscussionModal = defineAsyncComponent(() => import('./MoveDiscussionModal.vue'));
 const EnhancePromptModal = defineAsyncComponent(() => import('./EnhancePromptModal.vue'));
@@ -150,6 +151,7 @@ const FlowWizardModal = defineAsyncComponent(() => import('../flow/FlowWizardMod
     <FunFactModal v-if="activeModal === 'funFact'" />
     <GenerateFunFactsModal v-if="activeModal === 'generateFunFacts'" />
     <SharePersonalityModal v-if="activeModal === 'sharePersonality'" />
+    <ShareDialog v-if="activeModal === 'shareUnified'" />
     <DiscussionGroupModal v-if="activeModal === 'discussionGroup'" />
     <MoveDiscussionModal v-if="activeModal === 'moveDiscussion'" />
     <EnhancePromptModal v-if="activeModal === 'enhancePrompt'" />

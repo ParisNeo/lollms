@@ -168,7 +168,7 @@ async function handleFileImport(event) {
                                 <button @click="addToContext(skill)" class="menu-item text-blue-600">
                                     <IconArrowUpTray class="w-4 h-4 mr-2"/> Add to Discussion
                                 </button>
-                                <button @click="uiStore.openModal('shareDiscussion', { title: skill.name, content: skill.content })" class="menu-item">
+                                <button @click="uiStore.openModal('shareResource', { id: skill.id, name: skill.name, type: 'skill' })" class="menu-item">
                                     <IconUserCircle class="w-4 h-4 mr-2"/> Share with Friend
                                 </button>
                                 <div class="menu-divider"></div>
@@ -215,7 +215,7 @@ async function handleFileImport(event) {
                                 <button @click="addToContext(skill)" class="menu-item text-blue-600">
                                     <IconArrowUpTray class="w-4 h-4 mr-2"/> Add to Discussion
                                 </button>
-                                <button @click="uiStore.openModal('shareDiscussion', { title: skill.name, content: skill.content })" class="menu-item">
+                                <button @click="uiStore.openModal('shareResource', { id: skill.id, name: skill.name, type: 'skill' })" class="menu-item">
                                     <IconUserCircle class="w-4 h-4 mr-2"/> Share with Friend
                                 </button>
                                 <div class="menu-divider"></div>

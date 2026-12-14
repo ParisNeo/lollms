@@ -2349,6 +2349,76 @@ def build_llm_generation_router(router: APIRouter):
         for k, v in replacements.items(): user_data_zone = user_data_zone.replace(k, v)
         discussion_obj.user_data_zone = user_data_zone
 
+        # --- PERSONALITY BUILDER: BIND THIS DISCUSSION'S HANDBAG AS WORKSPACE ---
+        # A builder discussion is tagged with `personality_builder_target`, so the
+        # agent edits the personality it was opened for — it never has to guess a
+        # scope or handbag name. The whole handbag folder is exposed as a set of
+        # path-safe workspace tools and summarised in the preamble.
+        try:
+            from backend.personality_builder_workspace import (
+                read_builder_target,
+                resolve_target_path,
+                build_workspace_prompt,
+                build_workspace_tools,
+            )
+
+            _builder_target = read_builder_target(discussion_obj)
+            if _builder_target:
+                try:
+                    _workspace_root = resolve_target_path(_builder_target, owner_db_user, db)
+                except Exception as _ws_path_err:
+                    trace_exception(_ws_path_err)
+                    _workspace_root = None
+
+                if _workspace_root is not None:
+                    # Writes require an editable handbag: personal handbags owned
+                    # by the acting user, or global handbags for admins. Toolsets
+                    # run arbitrary Python, so they stay admin-only.
+                    _can_write = False
+                    try:
+                        from backend.routers.personalities import _studio_write_path
+                        _writer_root = _studio_write_path(
+                            _builder_target["scope"],
+                            _builder_target["handbag_name"],
+                            owner_db_user,
+                            db,
+                        )
+                        _can_write = _writer_root is not None
+                    except Exception:
+                        _can_write = False
+
+                    _can_toolsets = bool(getattr(owner_db_user, "is_admin", False))
+
+                    preamble_parts.append(
+                        build_workspace_prompt(_workspace_root, _builder_target)
+                    )
+                    if not _can_write:
+                        preamble_parts.append(
+                            "## WORKSPACE IS READ-ONLY\n"
+                            "You may inspect this personality but you cannot "
+                            "modify it (you lack write access to this scope). "
+                            "Explain what you would change and why instead."
+                        )
+
+                    agentic_tools.update(
+                        build_workspace_tools(
+                            _workspace_root,
+                            owner_db_user,
+                            db,
+                            allow_write=_can_write,
+                            allow_toolsets=_can_toolsets,
+                        )
+                    )
+                    # The preamble was mutated after `dynamic_preamble` was built
+                    # below in older revisions; rebuild it so the workspace section
+                    # actually reaches the model.
+                    dynamic_preamble = (
+                        "## Dynamic Context\n" + "\n".join(preamble_parts) + "\n\n"
+                        if preamble_parts else ""
+                    )
+        except Exception as _builder_err:
+            trace_exception(_builder_err)
+
         # 6. Setup Personality, Tools & Multi-Source RAG Registration
         combined_tools = list(set(active_tools_list + (db_pers.tools if db_pers and db_pers.tools else [])))
 

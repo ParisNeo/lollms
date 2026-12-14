@@ -135,10 +135,45 @@ export const useUiStore = defineStore('ui', {
     },
 
     openModal(name, props = {}) {
+        // Unify sharing: legacy share modals (shareResource / shareDiscussion /
+        // shareDataStore) are routed to the single advanced ShareDialog, with
+        // their varied descriptors normalized to {type, id, name, discussionId}.
+        const unified = this._normalizeShareModal(name, props);
+        if (unified) {
+            name = 'shareUnified';
+            props = unified;
+        }
         if (!this.modalStack.includes(name)) {
             this.modalStack.push(name);
         }
         this.modalProps[name] = props;
+    },
+
+    _normalizeShareModal(name, props) {
+        const data = props || {};
+        if (name === 'shareResource') {
+            return {
+                type: data.type || 'note',
+                id: data.id,
+                name: data.name || data.title,
+                discussionId: data.discussionId || data.discussion_id || null,
+            };
+        }
+        if (name === 'shareDataStore' && data.store) {
+            return {
+                type: 'datastore',
+                id: data.store.id,
+                name: data.store.name,
+            };
+        }
+        if (name === 'shareDiscussion' && (data.discussionId || data.id)) {
+            return {
+                type: 'discussion',
+                id: data.discussionId || data.id,
+                name: data.title || data.name || 'Untitled Discussion',
+            };
+        }
+        return null;
     },
 
     closeModal(name = null) {
@@ -147,7 +182,13 @@ export const useUiStore = defineStore('ui', {
             this.modalProps = {};
             return;
         }
-        
+
+        // Legacy share modals were folded into shareUnified — accept their
+        // close names as aliases so old callers don't leave the dialog stuck.
+        if (['shareResource', 'shareDiscussion', 'shareDataStore'].includes(name)) {
+            name = 'shareUnified';
+        }
+
         if (name && this.activeModal !== name) {
             return;
         }

@@ -4,8 +4,9 @@ import { ref, computed, onMounted, watch, markRaw } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import PageViewLayout from '../components/layout/PageViewLayout.vue';
 import PersonalityEditorModal from '@/components/modals/PersonalityEditorModal.vue';
-import SharePersonalityModal from '@/components/modals/SharePersonalityModal.vue';
+
 import PersonalityAssetTree from '@/components/studio/PersonalityAssetTree.vue';
+import PersonalityCompanionOverlay from '@/components/personalities/PersonalityCompanionOverlay.vue';
 import CodeMirrorEditor from '@/components/ui/CodeMirrorComponent/index.vue';
 import apiClient from '@/services/api';
 import { useUiStore } from '@/stores/ui';
@@ -75,17 +76,12 @@ const metaForm = ref({
   icon_base64: null,
 });
 
-const aiPrompt = ref('');
-const isGenerating = ref(false);
-const showCopilot = ref(true);
 const isGeneratingIcon = ref(false);
 const isTtiAvailable = computed(() => Boolean((dataStore.availableTtiModels?.length || 0) > 0));
 
 const showEditor = ref(false);
 const editorHandbag = ref(null);
-const showShareModal = ref(false);
-const shareHandbagName = ref(null);
-const shareOwner = ref(null);
+
 
 const showLibraryPicker = ref(false);
 const librarySkills = ref([]);
@@ -104,25 +100,6 @@ const editorContent = computed({
   set(value) {
     if (activeTab.value === 'SOUL') soulBuffer.value = value;
   },
-});
-
-const activeResource = computed(() => {
-  if (activeTab.value === 'SOUL') {
-    return {
-      type: 'soul',
-      label: 'Soul',
-      content: soulBuffer.value,
-      generateEndpoint: '/api/personalities/studio/generate_soul',
-      hint: 'Define the personality, tone, expertise, and behavioral boundaries.',
-    };
-  }
-  return null;
-});
-
-const activeResourceActionLabel = computed(() => {
-  const resource = activeResource.value;
-  if (!resource) return 'No AI target';
-  return resource.content.trim() ? `Update ${resource.label} with AI` : `Create ${resource.label} with AI`;
 });
 
 const canEdit = (item) => Boolean(item) && (
@@ -146,11 +123,6 @@ const canEditActiveBundle = computed(() => {
 
 /** Whether the bundle list exposes per-entry rename/delete actions. */
 const canMutateBundles = computed(() => canEditActiveBundle.value);
-
-const canEditActiveResource = computed(() => {
-  if (activeTab.value === 'SOUL') return canEdit(selectedHandbag.value);
-  return false;
-});
 
 const identityDirty = computed(() => {
   if (!detail.value) return false;
@@ -441,9 +413,12 @@ async function handleEditorSaved(saved) {
 }
 
 function openShare(item) {
-  shareHandbagName.value = item.handbag_name;
-  shareOwner.value = item.owner;
-  showShareModal.value = true;
+  // Unified share dialog (search friends, live access list, revoke).
+  uiStore.openModal('shareUnified', {
+    type: 'personality',
+    name: item.handbag_name,
+    owner: item.owner,
+  });
 }
 
 async function exportHandbag(item) {
@@ -764,29 +739,6 @@ async function confirmImportFromLibrary() {
   }
 }
 
-async function applyPromptToActiveResource() {
-  const resource = activeResource.value;
-  if (!resource || !aiPrompt.value.trim() || isGenerating.value || !canEditActiveResource.value) return;
-  isGenerating.value = true;
-  try {
-    const payload = { prompt: aiPrompt.value };
-    if (resource.content.trim()) payload.existing_content = resource.content;
-    const response = await apiClient.post(resource.generateEndpoint, payload);
-    const raw = response?.data;
-    const content = typeof raw === 'string' ? raw : raw?.content;
-    if (typeof content !== 'string' || !content) {
-      throw new Error('The AI endpoint returned an unexpected response. Verify that a model is configured.');
-    }
-    soulBuffer.value = content;
-    aiPrompt.value = '';
-    uiStore.addNotification(`AI drafted the ${resource.label.toLowerCase()}. Review it, then save.`, 'success');
-  } catch (error) {
-    uiStore.addNotification(describeError(error) || 'AI generation failed.', 'error');
-  } finally {
-    isGenerating.value = false;
-  }
-}
-
 watch(activeTab, (newTab) => {
   if (!detail.value) return;
   if (newTab === 'Skills' || newTab === 'Tools') {
@@ -826,7 +778,7 @@ onMounted(() => {
 <template>
   <PageViewLayout title="Personality Studio" :title-icon="titleIcon" :show-sidebar="false">
     <template #main>
-      <div class="flex flex-col xl:flex-row h-full w-full overflow-hidden bg-gray-50 dark:bg-gray-950 text-gray-900 dark:text-gray-100">
+      <div class="flex flex-col h-full w-full overflow-hidden bg-gray-50 dark:bg-gray-950 text-gray-900 dark:text-gray-100">
         <main class="flex-1 flex flex-col min-w-0 min-h-0 bg-white dark:bg-gray-900">
           <div v-if="selectedHandbag" class="shrink-0 px-4 py-3 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900">
             <div class="flex items-center gap-3">
@@ -846,9 +798,6 @@ onMounted(() => {
                 <span v-if="hasUnsavedChanges" class="hidden xl:inline text-[10px] font-semibold text-amber-600 dark:text-amber-400 mr-1">Unsaved changes</span>
                 <button v-if="!isActive(selectedHandbag)" @click="selectHandbag(selectedHandbag)" class="btn btn-primary btn-sm text-xs">Set Active</button>
                 <span v-else class="hidden sm:flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400 font-bold px-2"><IconCheckCircle class="w-4 h-4" /> Active</span>
-                <button @click="showCopilot = !showCopilot" class="btn btn-secondary btn-sm text-xs" :class="{ '!text-purple-600 dark:!text-purple-400': showCopilot }" title="Toggle AI Copilot">
-                  <IconSparkles class="w-3.5 h-3.5 sm:mr-1" /><span class="hidden sm:inline">Copilot</span>
-                </button>
                 <button @click="exportHandbag(selectedHandbag)" class="btn btn-secondary btn-sm text-xs" title="Export personality">Export</button>
                 <button v-if="selectedHandbag.scope === 'personal'" @click="openShare(selectedHandbag)" class="btn btn-secondary btn-sm text-xs" title="Share personality"><IconShare class="w-3.5 h-3.5" /></button>
                 <button v-if="canEdit(selectedHandbag)" @click="deleteHandbag(selectedHandbag)" class="p-2 text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg" title="Delete personality"><IconTrash class="w-4 h-4" /></button>
@@ -1049,40 +998,20 @@ onMounted(() => {
             </div>
           </template>
         </main>
-
-        <aside v-if="showCopilot" class="w-full xl:w-80 shrink-0 flex flex-col border-t xl:border-t-0 xl:border-l border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-900 max-h-96 xl:max-h-none">
-          <div class="p-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 flex items-center justify-between">
-            <div>
-              <h3 class="font-bold text-sm text-gray-800 dark:text-gray-200 flex items-center gap-2"><IconSparkles class="w-4 h-4 text-purple-500" /> LoLLMs Copilot</h3>
-              <p class="text-[11px] text-gray-500 mt-0.5">Draft and refine the open resource.</p>
-            </div>
-            <button @click="showCopilot = false" class="text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 xl:hidden">✕</button>
-          </div>
-          <div class="p-4 space-y-4 flex-1 overflow-y-auto">
-            <div class="p-3 rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-800/50">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[10px] font-bold text-gray-400 uppercase tracking-wider">Current target</span>
-                <span v-if="activeResource" class="px-2 py-0.5 rounded-full bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 text-[10px] font-bold">{{ activeResource.label }}</span>
-              </div>
-              <p class="text-xs text-gray-500 mt-2 leading-relaxed">{{ activeResource?.hint || 'Open the Soul tab to generate content with AI. Skills, tools, metadata, and databases are edited directly.' }}</p>
-            </div>
-            <div>
-              <label class="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1.5">What should the AI do?</label>
-              <textarea v-model="aiPrompt" rows="5" class="input-field w-full text-sm resize-none" :placeholder="activeResource ? 'e.g. Make the tone concise and add a verification checklist…' : 'Open the Soul tab first.'" :disabled="!activeResource || !canEditActiveResource"></textarea>
-            </div>
-            <button @click="applyPromptToActiveResource" :disabled="!aiPrompt.trim() || isGenerating || !activeResource || !canEditActiveResource" class="btn btn-primary w-full text-sm justify-center">
-              <IconSparkles v-if="!isGenerating" class="w-4 h-4 mr-2" /><IconAnimateSpin v-else class="w-4 h-4 mr-2 animate-spin" />
-              {{ isGenerating ? 'Generating…' : activeResourceActionLabel }}
-            </button>
-            <p v-if="activeResource && !canEditActiveResource" class="text-xs text-amber-600 dark:text-amber-400">This resource is read-only or restricted by administrator policy.</p>
-            <div class="text-[11px] text-gray-500 leading-relaxed border-t border-gray-200 dark:border-gray-800 pt-3">
-              Existing content is sent as context. The draft replaces the editor buffer only; nothing is persisted until you click <strong>Save</strong>.
-            </div>
-          </div>
-        </aside>
       </div>
 
       <PersonalityEditorModal v-if="showEditor" :personality="editorHandbag" @close="closeEditor" @saved="handleEditorSaved" />
+
+      <PersonalityCompanionOverlay
+        v-if="selectedHandbag && detail"
+        :scope="selectedHandbag.scope"
+        :handbag-name="selectedHandbag.handbag_name"
+        :owner-id="selectedHandbag.owner_id ?? null"
+        :display-name="detail?.name || selectedHandbag.name || selectedHandbag.handbag_name"
+        :can-write="canEdit(selectedHandbag)"
+        :can-manage-tools="allowUserTools"
+        @refresh="refreshDetail"
+      />
 
       <Teleport to="body">
         <!-- Internal name modal for creating / renaming a skill or toolset -->
@@ -1133,7 +1062,7 @@ onMounted(() => {
         </div>
       </Teleport>
 
-      <SharePersonalityModal v-if="showShareModal" :handbag-name="shareHandbagName" :owner="shareOwner" @close="showShareModal = false" @shared="fetchCatalog" />
+
     </template>
   </PageViewLayout>
 </template>

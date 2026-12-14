@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-14 02:50]
+
+- feat: add user data replacements in LLM generation and update UI components
+
 ## [2026-12-13 23:01]
 
 - fix(security): sanitize user-generated content in asset handling

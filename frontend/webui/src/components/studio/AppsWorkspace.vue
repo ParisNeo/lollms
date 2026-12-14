@@ -392,84 +392,6 @@
             </div>
         </div>
 
-        <!-- Share with friends -->
-        <div
-            v-if="shareOpen"
-            class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-            @click.self="shareOpen = false"
-        >
-            <div class="w-full max-w-md bg-bg-card rounded-2xl border border-border-main shadow-xl overflow-hidden">
-                <div class="flex items-center justify-between px-4 py-3 border-b border-border-main">
-                    <h3 class="text-sm font-bold flex items-center gap-2">
-                        <IconUserGroup class="w-4 h-4" />
-                        Share "{{ activeApp?.title }}"
-                    </h3>
-                    <button class="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-800" @click="shareOpen = false">
-                        <IconXMark class="w-4 h-4" />
-                    </button>
-                </div>
-
-                <div class="p-4 space-y-3 max-h-[60vh] overflow-y-auto custom-scrollbar">
-                    <p class="text-[11px] text-gray-500 dark:text-gray-400 leading-relaxed">
-                        Friends you pick can open and use this app — they can never edit it.
-                        Each friend gets their own private copy of its data.
-                    </p>
-
-                    <div v-if="isLoadingShares" class="text-[11px] text-gray-400 py-4 text-center">
-                        Loading friends…
-                    </div>
-
-                    <div v-else-if="shareFriends.length === 0" class="text-[11px] text-gray-400 italic py-4 text-center">
-                        You have no friends to share with yet. Add friends from the Friends page.
-                    </div>
-
-                    <label
-                        v-for="name in shareFriends"
-                        :key="name"
-                        class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer"
-                    >
-                        <span class="text-xs font-medium truncate">{{ name }}</span>
-                        <input
-                            type="checkbox"
-                            class="rounded"
-                            :value="name"
-                            :checked="pendingShares.includes(name)"
-                            @change="togglePendingShare(name)"
-                        />
-                    </label>
-
-                    <div v-if="staleShares.length" class="pt-2 border-t border-border-main">
-                        <div class="text-[9px] font-black uppercase tracking-widest text-gray-400 mb-1">
-                            No longer a friend (still has access)
-                        </div>
-                        <div
-                            v-for="name in staleShares"
-                            :key="name"
-                            class="flex items-center justify-between gap-2 text-[11px] text-amber-600 dark:text-amber-400"
-                        >
-                            <span class="truncate">{{ name }}</span>
-                            <button class="text-[10px] underline" @click="revokeFriendShare(name)">Revoke</button>
-                        </div>
-                    </div>
-
-                    <input
-                        v-if="shareUrl"
-                        :value="shareUrl"
-                        readonly
-                        class="w-full text-[10px] font-mono px-2 py-1.5 rounded-lg bg-gray-50 dark:bg-gray-800 border border-border-main text-gray-500"
-                        @focus="$event.target.select()"
-                    />
-                </div>
-
-                <div class="flex items-center justify-end gap-2 px-4 py-3 border-t border-border-main bg-bg-card/60">
-                    <button class="btn btn-secondary btn-sm" @click="shareOpen = false">Close</button>
-                    <button class="btn btn-primary btn-sm" :disabled="isSavingShares" @click="applyShares">
-                        {{ isSavingShares ? 'Saving…' : 'Save access' }}
-                    </button>
-                </div>
-            </div>
-        </div>
-
         <!-- ── PRE-FLIGHT CHECK REPORT ── -->
         <div
             v-if="checksOpen"
@@ -847,58 +769,19 @@ const backendSchema = computed(
 const dataUrl = computed(() => activeApp.value?.data_url || '');
 
 // ── Sharing ─────────────────────────────────────────────────────────────────
-const shareOpen = ref(false);
-const isLoadingShares = ref(false);
-const isSavingShares = ref(false);
-const shareFriends = ref([]);
-const staleShares = ref([]);
-const pendingShares = ref([]);
-const shareUrl = ref('');
+// Apps route through the unified ShareDialog (shareUnified) like every other
+// studio: friend search, live access list, per-recipient revoke. The app
+// adapter in useResourceSharing.js drives appsStore.fetchShares/saveShares/
+// revokeShare, so no local share modal is needed here.
 const isExporting = ref(false);
 
-async function openShareDialog() {
+function openShareDialog() {
     if (!activeAppId.value) return;
-    shareOpen.value = true;
-    isLoadingShares.value = true;
-    try {
-        const data = await appStore.fetchShares(activeAppId.value);
-        shareFriends.value = data.friends || [];
-        pendingShares.value = [...(data.shared_with || [])].filter(
-            (name) => (data.friends || []).includes(name)
-        );
-        staleShares.value = data.non_friends || [];
-        shareUrl.value = data.share_url || '';
-    } catch (e) {
-        uiStore.addNotification('Could not load the sharing settings.', 'error');
-        shareOpen.value = false;
-    } finally {
-        isLoadingShares.value = false;
-    }
-}
-
-function togglePendingShare(name) {
-    const index = pendingShares.value.indexOf(name);
-    if (index > -1) pendingShares.value.splice(index, 1);
-    else pendingShares.value.push(name);
-}
-
-async function applyShares() {
-    if (!activeAppId.value) return;
-    isSavingShares.value = true;
-    try {
-        const data = await appStore.saveShares(activeAppId.value, pendingShares.value);
-        pendingShares.value = [...(data.shared_with || [])];
-        shareOpen.value = false;
-    } finally {
-        isSavingShares.value = false;
-    }
-}
-
-async function revokeFriendShare(name) {
-    if (!activeAppId.value) return;
-    await appStore.revokeShare(activeAppId.value, name);
-    staleShares.value = staleShares.value.filter((entry) => entry !== name);
-    pendingShares.value = pendingShares.value.filter((entry) => entry !== name);
+    uiStore.openModal('shareUnified', {
+        type: 'app',
+        id: activeAppId.value,
+        name: activeApp.value?.title || 'App',
+    });
 }
 
 async function downloadExport() {

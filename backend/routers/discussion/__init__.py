@@ -275,6 +275,10 @@ def build_discussions_router():
                         continue
                     if metadata.get("app_project_kind"):
                         continue
+                    # Personality-builder discussions are private workspaces bound
+                    # to one handbag; the Studio companion owns their lifecycle.
+                    if metadata.get("personality_builder_kind"):
+                        continue
                     is_shared_by_me = disc_id in owned_shared_ids
                     has_art = bool(metadata.get("has_artefacts", False))
 
