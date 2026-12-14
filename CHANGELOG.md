@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-14 03:03]
+
+- feat: add companion overlay functionality to personality studio
+
 ## [2026-12-14 02:50]
 
 - feat: add user data replacements in LLM generation and update UI components

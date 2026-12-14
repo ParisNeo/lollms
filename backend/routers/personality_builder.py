@@ -30,8 +30,14 @@ from ascii_colors import trace_exception
 
 logger = logging.getLogger(__name__)
 
+# NOTE: this prefix is RELATIVE. The router is included into
+# ``personalities_router`` (which already carries ``/api/personalities``); giving
+# it the absolute ``/api/personalities/builder`` here would double the prefix to
+# ``/api/personalities/api/personalities/builder/...`` and make every builder
+# route unreachable (FastAPI answers 405 because a dynamic parent route matches
+# the path shape without the POST method).
 personality_builder_router = APIRouter(
-    prefix="/api/personalities/builder", tags=["Personality Builder"]
+    prefix="/builder", tags=["Personality Builder"]
 )
 
 

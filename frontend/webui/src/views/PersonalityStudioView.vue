@@ -336,6 +336,17 @@ async function fetchHandbagDetail(item, { force = false } = {}) {
   }
 }
 
+/**
+ * Re-fetch the active handbag after an external mutation (e.g. the Companion
+ * agent writing SOUL.md / skills / metadata).
+ *
+ * This is NOT just `detail.value = data`: the companion writes files on disk,
+ * so the SOUL editor buffer, the saved baseline, the metadata form AND the
+ * skill/tool bundle lists all have to be pulled back in, otherwise the studio
+ * keeps showing stale content. In-progress user edits are never clobbered: the
+ * SOUL buffer is only overwritten when it is not dirty, and the metadata form
+ * only when the identity fields were untouched.
+ */
 async function refreshDetail() {
   if (!selectedHandbag.value) return;
   try {
@@ -343,7 +354,31 @@ async function refreshDetail() {
       `/api/personalities/studio/handbags/${selectedHandbag.value.scope}/${encodeURIComponent(selectedHandbag.value.handbag_name)}`,
       { params: detailParams(selectedHandbag.value) }
     );
-    detail.value = response.data;
+    const data = response.data;
+    detail.value = data;
+
+    // SOUL: adopt the on-disk text unless the user has unsaved edits.
+    const diskSoul = data.prompt_text || '';
+    if (!soulDirty.value && diskSoul !== savedSoul.value) {
+      soulBuffer.value = diskSoul;
+      savedSoul.value = diskSoul;
+    }
+
+    // Metadata form: only refresh untouched fields so we never discard typing.
+    if (!identityDirty.value) {
+      metaForm.value = {
+        display_name: data.name || '',
+        description: data.description || '',
+        author: data.author || '',
+        category: data.category || '',
+        icon_base64: data.icon || null,
+      };
+    }
+
+    // Skills / tools may have been added or removed by the agent.
+    if (activeTab.value === 'Skills' || activeTab.value === 'Tools') {
+      await reloadActiveBundles();
+    }
   } catch (error) {
     uiStore.addNotification(describeError(error) || 'Failed to refresh details.', 'error');
   }

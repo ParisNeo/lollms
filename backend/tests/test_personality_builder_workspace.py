@@ -1,3 +1,4 @@
+
 """Unit tests for the personality builder agent workspace helpers.
 
 Covers ``backend/personality_builder_workspace.py``: builder-target metadata

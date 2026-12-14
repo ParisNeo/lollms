@@ -56,6 +56,16 @@ from backend.models.personality import (
 
 personalities_router = APIRouter(prefix="/api/personalities", tags=["Personalities"])
 
+# The Personality Builder router owns the explicit ``/api/personalities/builder/...``
+# namespace. It MUST be mounted before any dynamic ``/{personality_id}`` route is
+# registered on this router, otherwise Starlette's registration-ordered matching
+# lets a catch-all swallow (or 405) the builder endpoints. The import is safe:
+# ``backend.routers.personality_builder`` depends on the *service* module
+# (``backend.personalities``), never on this router, so there is no cycle.
+from backend.routers.personality_builder import personality_builder_router  # noqa: E402
+
+personalities_router.include_router(personality_builder_router)
+
 # Handbag roots are filesystem-only and safe to create at import time.
 # The full DB -> handbag migration runs exactly once inside
 # ``main._do_startup_tasks`` (via ``backend.bootstrap_personalities``)
@@ -1967,6 +1977,8 @@ async def import_personality(
 # the module: ``personality_builder`` imports the *service* module
 # (``backend.personalities``), never this router, so there is no import cycle.
 # ---------------------------------------------------------------------------
-from backend.routers.personality_builder import personality_builder_router  # noqa: E402
-
-personalities_router.include_router(personality_builder_router)
+# NOTE: ``personality_builder_router`` is included EARLY (see the top of this
+# module, right after ``personalities_router`` is declared) so its explicit
+# ``/builder/...`` paths are matched before the dynamic ``/{personality_id}``
+# catch-all routes below. Including it here would let those catch-alls shadow
+# the builder endpoints.

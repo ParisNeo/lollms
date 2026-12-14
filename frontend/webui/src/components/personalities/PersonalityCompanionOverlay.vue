@@ -220,6 +220,8 @@ function handleAttached() {
  * (scope, owner, handbag) so re-opening the panel never re-queries the backend.
  */
 const boundDiscussionId = ref(null);
+/** True while the bound discussion is being resolved/selected (shows a loader). */
+const binding = ref(false);
 let boundDiscussionKey = '';
 let discussionRequest = null;
 
@@ -265,10 +267,38 @@ async function resolveBoundDiscussion() {
 /**
  * Ensure the panel is chatting in this personality's own builder discussion and
  * that its message list is hydrated.
+ *
+ * The panel reads `messages` from the SHARED discussions store, so before the
+ * bound discussion is selected that ref still holds whatever discussion the user
+ * was last on (e.g. an Apps Studio app). We therefore:
+ *   1. flag `binding` so the template shows a loader instead of foreign history,
+ *   2. close the foreign discussion in the store up-front (`selectDiscussion(null)`)
+ *      so its messages can never be mistaken for this personality's,
+ *   3. select the bound discussion, and
+ *   4. surface a real error if binding fails instead of silently showing the
+ *      previous conversation.
  */
 async function ensureDiscussion() {
-    const id = await resolveBoundDiscussion();
-    await discussionsStore.selectDiscussion(id, null, true);
+    binding.value = true;
+    try {
+        // Detach from any foreign discussion first so its history cannot leak in.
+        if (currentDiscussionId.value && currentDiscussionId.value !== boundDiscussionId.value) {
+            await discussionsStore.selectDiscussion(null);
+        }
+
+        const id = await resolveBoundDiscussion();
+        await discussionsStore.selectDiscussion(id, null, true);
+    } catch (error) {
+        binding.value = false;
+        uiStore.addNotification(
+            error?.response?.data?.detail
+                || error?.message
+                || 'The personality companion could not open its discussion.',
+            'error'
+        );
+    } finally {
+        binding.value = false;
+    }
 }
 
 
@@ -288,7 +318,10 @@ async function sendPrompt() {
         await discussionsStore.sendMessage({ prompt: text });
         if (!generationInProgress?.value) emit('refresh');
     } catch (e) {
-        uiStore.addNotification('The companion could not answer. Check the task manager.', 'error');
+        uiStore.addNotification(
+            e?.response?.data?.detail || e?.message || 'The companion could not answer.',
+            'error'
+        );
     } finally {
         isSending.value = false;
         await scrollChatToBottom();
@@ -446,7 +479,11 @@ onUnmounted(() => {
         <!-- Chat -->
         <div class="grow flex flex-col min-h-0">
             <div ref="chatScroll" class="grow overflow-y-auto p-3 space-y-2 custom-scrollbar">
-                <div v-if="messages.length === 0" class="text-center py-8 space-y-2">
+                <div v-if="binding" class="flex flex-col items-center justify-center py-10 gap-2 text-gray-400">
+                    <IconAnimateSpin class="w-5 h-5 animate-spin" />
+                    <span class="text-[10px] font-bold uppercase tracking-wider">Opening companion…</span>
+                </div>
+                <div v-else-if="messages.length === 0" class="text-center py-8 space-y-2">
                     <svg class="w-10 h-10 mx-auto opacity-30" viewBox="0 0 64 64" aria-hidden="true">
                         <rect x="12" y="16" width="40" height="34" rx="13" fill="currentColor" />
                         <rect x="18" y="24" width="28" height="17" rx="8.5" fill="#0b1220" opacity="0.85" />
@@ -460,7 +497,7 @@ onUnmounted(() => {
                 </div>
 
                 <div
-                    v-for="msg in messages"
+                    v-for="msg in (binding ? [] : messages)"
                     :key="msg.id"
                     class="group/msg flex flex-col"
                     :class="msg.sender_type === 'user' ? 'items-end' : 'items-start'"
