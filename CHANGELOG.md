@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-15 07:40]
+
+- feat: add helper function to identify context files
+
 ## [2026-12-15 05:07]
 
 - feat: (batch) fix import/optimization issues in dist/assets

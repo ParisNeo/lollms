@@ -335,6 +335,11 @@ _CONTEXT_FILES = {
 }
 
 
+def _is_context_file(path: str) -> bool:
+    """True for files that must always be loaded into the app-builder context."""
+    return path in _CONTEXT_FILES
+
+
 
 
 
