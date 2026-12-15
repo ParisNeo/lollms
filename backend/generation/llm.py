@@ -1651,8 +1651,16 @@ def build_llm_generation_router(router: APIRouter):
                 "callable": tool_generate_app_texture,
             }
 
-        # Get personality from DB if active
-        db_pers = db.query(DBPersonality).filter(DBPersonality.id == owner_db_user.active_personality_id).first() if owner_db_user.active_personality_id else None
+        # Get personality from DB if active.
+        # App-companion discussions (Apps Studio) must NEVER inherit the user's global
+        # active personality: doing so injects persona-builder tools (e.g. create/remove skill)
+        # into the app build chat, which derails the model away from writing app files.
+        _is_app_discussion = (discussion_obj.metadata or {}).get('app_project_kind') == 'app'
+        db_pers = (
+            db.query(DBPersonality).filter(DBPersonality.id == owner_db_user.active_personality_id).first()
+            if owner_db_user.active_personality_id and not _is_app_discussion
+            else None
+        )
 
         force_rag = settings.get("force_rag_settings_mode") == "force_always"
         effective_top_k = (
@@ -2077,8 +2085,15 @@ def build_llm_generation_router(router: APIRouter):
                 "callable": tool_schedule_task
             }
         
-        # Get personality if active
-        db_pers = db.query(DBPersonality).filter(DBPersonality.id == owner_db_user.active_personality_id).first() if owner_db_user.active_personality_id else None
+        # Get personality if active. App-companion discussions must never inherit the
+        # user's global active personality (it injects persona-builder tools like
+        # create_skill/remove_skill and derails the model from writing app files).
+        _is_app_discussion = (discussion_obj.metadata or {}).get('app_project_kind') == 'app'
+        db_pers = (
+            db.query(DBPersonality).filter(DBPersonality.id == owner_db_user.active_personality_id).first()
+            if owner_db_user.active_personality_id and not _is_app_discussion
+            else None
+        )
         
         # NEW: Prepare personality data_source parameter
         personality_data_source = None
