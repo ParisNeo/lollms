@@ -152,6 +152,9 @@ function _encodePath(path) {
                 icon: null,
                 db_app_id: null,
             });
+            // Re-fetch the authoritative list so ordering/filters/source
+            // metadata stay correct after creation.
+            await fetchApps();
             return data;
         } catch (e) {
             _notify(e?.response?.data?.detail || 'Failed to create the app.', 'error');
@@ -159,15 +162,29 @@ function _encodePath(path) {
         }
     }
 
-    /** Rename an app in place (the slug is derived by the server unless given). */
+    /**
+     * Rename an app in place (the slug is derived by the server unless given).
+     *
+     * The list's `⋮` menu lets a user rename ANY row, so this must not assume
+     * the renamed app is the open one: applying the returned bundle
+     * unconditionally would swap the editor over to an app the user never
+     * asked to open. Only the active app takes the full bundle; every other
+     * row is updated in place from the summary the server returns.
+     */
     async function renameApp(appId, title, slug = null) {
         if (!appId) return null;
         const payload = { title };
         if (slug !== null) payload.slug = slug;
         try {
             const { data } = await apiClient.put(`/api/apps-studio/apps/${appId}/settings`, payload);
-            _applyBundle(data);
-            _syncListMeta();
+            const isActive = activeAppId.value === appId;
+            if (isActive) {
+                _applyBundle(data);
+                _syncListMeta();
+            } else {
+                _mergeListSummary(appId, data);
+            }
+            await fetchApps();
             _notify(`Renamed to "${data.title}".`, 'success');
             return data;
         } catch (e) {
@@ -202,6 +219,7 @@ function _encodePath(path) {
                 icon: null,
                 db_app_id: null,
             });
+            await fetchApps();
             _notify(`Duplicated as "${data.title}".`, 'success');
             return data;
         } catch (e) {
@@ -220,6 +238,7 @@ function _encodePath(path) {
                 files.value = {};
                 fileList.value = [];
             }
+            await fetchApps();
             _notify('App deleted.', 'success');
         } catch (e) {
             _notify(e?.response?.data?.detail || 'Failed to delete the app.', 'error');
@@ -373,13 +392,25 @@ function _encodePath(path) {
 
     function _syncListMeta() {
         if (!activeApp.value) return;
-        const summary = apps.value.find(a => a.id === activeApp.value.id);
+        _mergeListSummary(activeApp.value.id, activeApp.value);
+    }
+
+    /**
+     * Copy the mutable summary fields of an app payload onto its row.
+     *
+     * Renaming or renaming+re-slugging a NON-active app produces a fresh bundle
+     * for that app; the list row still has to reflect the new title, slug and
+     * URL (the URL contains the slug, so a stale row would serve the old path).
+     */
+    function _mergeListSummary(appId, source) {
+        if (!appId || !source) return;
+        const summary = apps.value.find(a => a.id === appId);
         if (!summary) return;
-        summary.title = activeApp.value.title;
-        summary.slug = activeApp.value.slug;
-        summary.description = activeApp.value.description;
-        summary.entry = activeApp.value.entry;
-        summary.url = activeApp.value.url;
+        summary.title = source.title;
+        summary.slug = source.slug;
+        summary.description = source.description;
+        summary.entry = source.entry;
+        summary.url = source.url;
     }
     // â”€â”€ Sharing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     async function fetchShares(appId) {

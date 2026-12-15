@@ -839,7 +839,7 @@ def sync_project_from_directory(
     _write_settings(discussion, settings)
     discussion.commit()
     _materialize_files(username, discussion, project_id, force=True)
-    _refresh_assets_doc(discussion, username, project_id)
+    _refresh_assets_doc(username, project_id)
     return imported
 
 
@@ -1275,7 +1275,7 @@ async def delete_app_file(
         _write_settings(discussion, settings)
         discussion.commit()
         _materialize_files(owner, discussion, project_id, force=True)
-        _refresh_assets_doc(discussion, owner, project_id)
+        _refresh_assets_doc(owner, project_id)
         return _full_bundle(discussion, owner, current_user)
 
     raise HTTPException(status_code=404, detail=f"File '{path}' not found.")
@@ -1441,7 +1441,7 @@ async def upload_app_asset(
     # Re-materialise so the pruning pass learns about the new asset and does
     # not remove it on the next serve.
     _materialize_files(owner, discussion, project_id, force=True)
-    _refresh_assets_doc(discussion, owner, project_id)
+    _refresh_assets_doc(owner, project_id)
     return _full_bundle(discussion, owner, current_user)
 
 
