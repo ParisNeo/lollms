@@ -2134,6 +2134,74 @@ def _describe_asset_entry(relative: str, size: int) -> str:
     )
 
 
+def _build_assets_doc(settings: dict) -> str:
+    """Starter ASSETS.md: fold the preset asset list into the inventory block."""
+    doc = _STARTER_ASSETS_DOC
+    declared = settings.get("assets") if isinstance(settings, dict) else None
+    if not declared:
+        return doc
+    lines = [_ASSET_INVENTORY_START]
+    for entry in declared:
+        if isinstance(entry, dict):
+            rel = str(entry.get("path") or entry.get("name") or "").strip()
+            size = int(entry.get("size") or 0)
+        else:
+            rel = str(entry or "").strip()
+            size = 0
+        if rel:
+            lines.append(_describe_asset_entry(rel, size))
+    lines.append(_ASSET_INVENTORY_END)
+    inventory = "\n".join(lines)
+    if _ASSET_INVENTORY_START in doc and _ASSET_INVENTORY_END in doc:
+        head, _, rest = doc.partition(_ASSET_INVENTORY_START)
+        _, _, tail = rest.partition(_ASSET_INVENTORY_END)
+        return head + inventory + tail
+    return doc.rstrip() + "\n\n" + inventory + "\n"
+
+
+def _refresh_assets_doc(username: str, project_id: str) -> None:
+    """Rewrite the ASSETS.md inventory block from the assets actually on disk."""
+    root = _files_root(username, project_id)
+    doc_path = root / "ASSETS.md"
+    if not doc_path.exists():
+        return
+    try:
+        current = doc_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return
+
+    asset_dir = root / "assets"
+    entries = []
+    if asset_dir.is_dir():
+        for child in sorted(asset_dir.rglob("*")):
+            if not child.is_file() or child.name.startswith("."):
+                continue
+            relative = "assets/" + child.relative_to(asset_dir).as_posix()
+            try:
+                size = child.stat().st_size
+            except OSError:
+                continue
+            entries.append(_describe_asset_entry(relative, size))
+
+    lines = [_ASSET_INVENTORY_START]
+    lines.extend(entries or ["_No assets yet._"])
+    lines.append(_ASSET_INVENTORY_END)
+    inventory = "\n".join(lines)
+
+    if _ASSET_INVENTORY_START in current and _ASSET_INVENTORY_END in current:
+        head, _, rest = current.partition(_ASSET_INVENTORY_START)
+        _, _, tail = rest.partition(_ASSET_INVENTORY_END)
+        updated = head + inventory + tail
+    else:
+        updated = current.rstrip() + "\n\n" + inventory + "\n"
+
+    if updated != current:
+        try:
+            doc_path.write_text(updated, encoding="utf-8")
+        except OSError:
+            pass
+
+
 
 _STARTER_BACKEND_DOC = """# Backend
 
