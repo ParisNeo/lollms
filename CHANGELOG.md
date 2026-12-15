@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-15 05:07]
+
+- feat: (batch) fix import/optimization issues in dist/assets
+
 ## [2026-12-15 03:47]
 
 - feat(apps): add app version metadata and enhance installation flow
