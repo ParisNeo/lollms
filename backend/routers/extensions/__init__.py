@@ -264,8 +264,18 @@ def _format_app_public(app: DBApp) -> AppPublic:
 
 @apps_router.get("", response_model=List[AppPublic])
 def list_apps(db: Session = Depends(get_db), current_user: UserAuthDetails = Depends(get_current_active_user)):
+    # The ``apps`` table physically stores both apps and MCPs; the discriminator
+    # is ``app_metadata['item_type']`` ("app" vs "mcp"), with an absent key
+    # meaning "app" (see ``app_utils.serialize_app_to_public``). Published
+    # studio apps write studio_* metadata WITHOUT an ``item_type`` key, so
+    # requiring ``item_type == 'app'`` silently hid every published app from the
+    # menu. Exclude only rows explicitly flagged as MCPs instead.
     query = db.query(DBApp).options(joinedload(DBApp.owner)).filter(
-        or_(DBApp.app_metadata.is_(None), DBApp.app_metadata['item_type'].as_string() == 'app')
+        or_(
+            DBApp.app_metadata.is_(None),
+            DBApp.app_metadata['item_type'].as_string().is_(None),
+            DBApp.app_metadata['item_type'].as_string() != 'mcp',
+        )
     )
     if not current_user.is_admin:
         query = query.filter(or_(DBApp.owner_user_id == current_user.id, DBApp.type == 'system'))

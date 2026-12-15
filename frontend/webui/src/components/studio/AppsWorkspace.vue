@@ -1,7 +1,7 @@
 
 <!-- frontend/webui/src/components/studio/AppsWorkspace.vue -->
 <template>
-    <div class="h-full flex flex-col min-h-0 overflow-hidden bg-bg-app">
+    <div class="relative h-full flex flex-col min-h-0 overflow-hidden bg-bg-app">
         <!-- No app selected -->
         <div v-if="!activeAppId" class="h-full w-full flex flex-col items-center justify-center text-gray-400 space-y-3 px-6">
             <span class="text-6xl opacity-20">🧩</span>
@@ -690,7 +690,16 @@
             </div>
         </div>
 
-        <!-- ── COMPANION OVERLAY (chat + file versions) ── -->
+        <!-- Floating companion launcher: only while an app is open (store-bound discussion). -->
+        <CompanionLauncher
+            :visible="!!activeAppId && !companionOpen"
+            label="Open app companion"
+            glyph="🧩"
+            accent="#6d5efc"
+            @open="companionOpen = true"
+        />
+
+        <!-- â”€â”€ COMPANION OVERLAY (chat + file versions) â”€â”€ -->
         <AppsCompanionOverlay
             v-model:open="companionOpen"
             :initial-file="companionFile"
@@ -715,6 +724,7 @@ import { useUiStore } from '../../stores/ui';
 import { useDataStore } from '../../stores/data';
 import CodeMirrorComponent from '../ui/CodeMirrorComponent/index.vue';
 import AppsCompanionOverlay from './AppsCompanionOverlay.vue';
+import CompanionLauncher from '../common/CompanionLauncher.vue';
 import NewAppWizard from './NewAppWizard.vue';
 
 import IconPlus from '../../assets/icons/IconPlus.vue';

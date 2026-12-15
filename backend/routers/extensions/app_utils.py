@@ -106,11 +106,18 @@ def serialize_app_to_public(app: DBApp, db: Session) -> dict:
     public_model.item_type = item_type
 
     if item_type == "app":
-        # Apps have no process and no port: they are always reachable through
-        # their studio sub-path once installed.
+        # Apps have no process and no port. They are reachable whenever they
+        # have a studio serve linkage: either an app installed from the Zoo
+        # (``is_installed == True``) or a *published* studio app, which is
+        # served live from its own sub-path and therefore deliberately keeps
+        # ``is_installed == False`` (that flag means "installed from the Zoo").
+        # Without the studio-linkage branch a published app would report no URL
+        # and a "stopped" status, so the user menu would silently drop it.
+        studio_url = app_public_url(app_metadata)
+        is_reachable = bool(app.is_installed or studio_url)
         public_model.port = None
-        public_model.url = app_public_url(app_metadata) if app.is_installed else None
-        public_model.status = "running" if app.is_installed else "stopped"
+        public_model.url = studio_url if is_reachable else None
+        public_model.status = "running" if is_reachable else "stopped"
     elif app.is_installed and app.status == "running" and app.port:
         public_model.url = f"http://{accessible_host}:{app.port}/mcp"
 
@@ -234,6 +241,7 @@ def _import_app_into_studio(
     folder_name: str,
     entry: str = "index.html",
     existing_project_id: Optional[str] = None,
+    icon: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Create (or refresh) the Apps Studio project backing an installed app.
@@ -241,9 +249,15 @@ def _import_app_into_studio(
     Returns the studio linkage dict that is persisted on the DB row's metadata.
     """
     from backend.routers.apps_studio import (
+        _bump_files_rev,
+        _materialize_files,
+        _write_settings,
         create_app_project,
         sync_project_from_directory,
     )
+
+    if not icon:
+        icon = _icon_base64(Path(source_dir))
 
     if existing_project_id:
         project_id = existing_project_id
@@ -258,15 +272,21 @@ def _import_app_into_studio(
             zoo_repository=repository,
             zoo_folder=folder_name,
             version=version,
+            icon=icon,
         )
         project_id = created["id"]
         task.log(f"Created studio project {project_id} for '{item_name}'.")
+
+    overrides: Dict[str, Any] = {}
+    if icon:
+        overrides["icon"] = icon
 
     imported = sync_project_from_directory(
         username=username,
         project_id=project_id,
         source_dir=source_dir,
         author=username,
+        settings_overrides=overrides or None,
     )
     task.log(f"Imported {imported} file(s) into the app project.")
 
@@ -274,6 +294,15 @@ def _import_app_into_studio(
 
     discussion = _load_project(username, project_id)
     project_settings = _read_settings(discussion)
+    # ``sync_project_from_directory`` rewrites settings from the source tree, so
+    # the icon must be stamped afterwards — otherwise a refresh would blank a
+    # project's icon every time the upstream app is re-synced.
+    if icon and project_settings.get("icon") != icon:
+        project_settings["icon"] = icon
+        _bump_files_rev(project_settings)
+        _write_settings(discussion, project_settings)
+        discussion.commit()
+        _materialize_files(username, discussion, project_id, force=True)
     return {
         "studio_discussion_id": project_id,
         "studio_owner": username,

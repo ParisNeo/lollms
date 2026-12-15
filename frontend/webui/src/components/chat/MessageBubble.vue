@@ -1318,12 +1318,30 @@ function getFavicon(url) {
     }
 }
 
-function handleBranchOrRegenerate() {
+
+/**
+ * Regenerate the answer to THIS user message: truncates the branch back to
+ * (and including) this user turn, then asks the model again. `initiateBranch`
+ * already drops what follows the anchor and re-sends with is_resend=true, so
+ * this wrapper only guarantees a clean UI (edit mode closed) before branching.
+ */
+async function handleRegenerateFromUserMessage() {
+    if (areActionsDisabled.value) return;
+    if (isEditing.value) {
+        isEditing.value = false;
+        await nextTick();
+    }
     discussionsStore.initiateBranch(props.message);
 }
 
+/**
+ * Persist the in-progress edit, then regenerate the answer from that edited
+ * user turn. `initiateBranch` truncates everything below the anchor and
+ * re-sends with is_resend=true, so saving first is what makes the new
+ * prompt authoritative. UI stays in edit mode if the save throws.
+ */
 async function handleSaveAndSend() {
-    if (isNewManualMessage.value) return;
+    if (isNewManualMessage.value || areActionsDisabled.value) return;
     
     try {
         const keptImagesB64 = editedImages.value.filter(img => !img.isNew).map(img => img.url);
@@ -1748,14 +1766,15 @@ function getSimilarityColor(score) { if (score === undefined || score === null) 
                             @ready="handleEditorReady"
                         />
                         <div class="flex justify-between items-center mt-2">
-                             <button v-if="currentModelVisionSupport" @click="triggerEditImageUpload" class="btn btn-secondary !p-2" title="Add Images">
+                            <button v-if="currentModelVisionSupport" @click="triggerEditImageUpload" class="btn btn-secondary !p-2" title="Add Images">
                                 <IconPhoto class="w-5 h-5" />
                             </button>
                             <div class="flex justify-end space-x-2">
                                 <button @click="handleCancelEdit" class="btn btn-secondary !py-1 !px-3">Cancel</button>
-                                <button v-if="isCurrentUser && !isNewManualMessage" @click="handleSaveAndSend" :disabled="areActionsDisabled" class="btn btn-primary !py-1 !px-3 flex items-center gap-1.5" title="Save changes and create a new branch with regenerated response">
-                                    <IconGitBranch class="w-3.5 h-3.5" />
-                                    <span>Save & Send</span>
+                                <!-- User turns can be edited and re-answered in one shot. -->
+                                <button v-if="isCurrentUser && !isNewManualMessage" @click="handleSaveAndSend" :disabled="areActionsDisabled" class="btn btn-secondary !py-1 !px-3 flex items-center gap-1.5" title="Save the edited prompt and regenerate the answer from it">
+                                    <IconRefresh class="w-3.5 h-3.5" />
+                                    <span>Save &amp; Regenerate</span>
                                 </button>
                                 <button @click="handleSaveEdit" class="btn btn-primary !py-1 !px-3">Save</button>
                             </div>
@@ -1885,7 +1904,12 @@ function getSimilarityColor(score) { if (score === undefined || score === null) 
                         </button>
                     </div>
                     <div v-if="!isEditing" class="shrink-0 flex items-center gap-1">
-                        <div class="actions flex items-center space-x-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <!-- User turns keep their action bar permanently visible: editing and
+                             regenerating your own prompt is a primary action, not a hidden one. -->
+                        <div
+                            class="actions flex items-center space-x-0.5 transition-opacity"
+                            :class="isCurrentUser ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'"
+                        >
                             <!-- Debug Metadata Button -->
                             <button v-if="isTtsActive && isAi" @click="handleSpeak" :title="messageTtsState.isLoading ? 'Generating...' : 'Speak'" class="action-btn" :disabled="messageTtsState.isLoading">
                                 <IconAnimateSpin v-if="messageTtsState.isLoading" class="w-4 h-4 animate-spin" />
@@ -1899,8 +1923,15 @@ function getSimilarityColor(score) { if (score === undefined || score === null) 
                             
                             <button v-if="containsCode" :disabled="areActionsDisabled" @click="handleExportCode" title="Export Code" class="action-btn"><IconCode class="w-4 h-4" /></button>
                             <button :disabled="areActionsDisabled" @click="copyContent" title="Copy" class="action-btn"><IconCopy /></button>
-                            <button :disabled="areActionsDisabled" @click="toggleEdit" title="Edit" class="action-btn"><IconPencil /></button>
-                            <button :disabled="areActionsDisabled" @click="handleBranchOrRegenerate" :title="isCurrentUser ? 'Resend / Branch' : 'Regenerate'" class="action-btn"><IconRefresh /></button>
+                            <button :disabled="areActionsDisabled" @click="toggleEdit" :title="isCurrentUser ? 'Edit message' : 'Edit'" class="action-btn"><IconPencil /></button>
+                            <!-- User turn: regenerate the answer below this message from the
+                                 (optionally edited) prompt. AI turn: regenerate this response. -->
+                            <button
+                                :disabled="areActionsDisabled"
+                                @click="isCurrentUser ? handleRegenerateFromUserMessage() : handleRegenerateFromHere()"
+                                :title="isCurrentUser ? 'Regenerate answer from this message' : 'Regenerate'"
+                                class="action-btn"
+                            ><IconRefresh /></button>
                             <button :disabled="areActionsDisabled" @click="handleBuildNewDiscussion" title="Build a new discussion from here" class="action-btn"><IconGitBranch class="w-4 h-4" /></button>
                             <button :disabled="areActionsDisabled" @click="handleDelete" title="Delete" class="action-btn text-red-500 hover:bg-red-200 dark:hover:bg-red-700"><IconTrash /></button>
                         </div>

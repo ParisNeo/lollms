@@ -164,6 +164,9 @@ def _normalize_settings(raw: Any) -> Dict[str, Any]:
         "version": settings.get("version"),
         "files_rev": settings.get("files_rev") or "",
         "assets": [str(a) for a in assets if str(a).strip()] if isinstance(assets, list) else [],
+        # Optional data-URI icon carried over from a zoo install / manual upload.
+        # Kept as-is (already base64) so the studio card can render it directly.
+        "icon": settings.get("icon") or None,
     }
 
 
@@ -323,7 +326,7 @@ def _write_text_file(
 
 # Files the app-builder chat must always see: the entry document it edits and
 # the backend declaration it must respect.
-CONTEXT_FILES = {
+_CONTEXT_FILES = {
     DEFAULT_ENTRY,
     "app.backend.json",
     "BACKEND.md",
@@ -332,8 +335,8 @@ CONTEXT_FILES = {
 }
 
 
-def _is_context_file(path: str) -> bool:
-    return path in CONTEXT_FILES
+
+
 
 
 def _soft_delete_file(discussion, path: str) -> bool:
@@ -675,7 +678,7 @@ def _project_summary(discussion_id: str, settings: Dict[str, Any], owner: str,
         "zoo_repository": settings["zoo_repository"],
         "zoo_folder": settings["zoo_folder"],
         "url": app_serve_url(owner, settings["slug"]),
-        "icon": db_app.icon if db_app else None,
+        "icon": (db_app.icon if db_app and db_app.icon else None) or settings.get("icon"),
         "db_app_id": db_app.id if db_app else None,
     }
 
@@ -724,6 +727,7 @@ def create_app_project(
     zoo_folder: Optional[str] = None,
     version: Optional[str] = None,
     slug: Optional[str] = None,
+    icon: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a tagged discussion that acts as an app project."""
     project_id = str(uuid.uuid4())
@@ -741,6 +745,7 @@ def create_app_project(
         "zoo_repository": zoo_repository,
         "zoo_folder": zoo_folder,
         "version": version,
+        "icon": icon or "",
         "files_rev": "",
         "assets": [],
     })
@@ -829,6 +834,7 @@ def sync_project_from_directory(
     _write_settings(discussion, settings)
     discussion.commit()
     _materialize_files(username, discussion, project_id, force=True)
+    _refresh_assets_doc(discussion, username, project_id)
     return imported
 
 
@@ -1014,9 +1020,7 @@ async def create_app(
             current_user.username,
         )
 
-    settings = _bump_files_rev(_read_settings(discussion))
-    _write_settings(discussion, settings)
-    discussion.commit()
+
     bootstrap_project_files(current_user.username, created["id"], current_user.username)
     discussion = _load_project(current_user.username, created["id"])
     return _full_bundle(discussion, current_user.username, current_user)
@@ -1266,6 +1270,7 @@ async def delete_app_file(
         _write_settings(discussion, settings)
         discussion.commit()
         _materialize_files(owner, discussion, project_id, force=True)
+        _refresh_assets_doc(discussion, owner, project_id)
         return _full_bundle(discussion, owner, current_user)
 
     raise HTTPException(status_code=404, detail=f"File '{path}' not found.")
@@ -1431,6 +1436,7 @@ async def upload_app_asset(
     # Re-materialise so the pruning pass learns about the new asset and does
     # not remove it on the next serve.
     _materialize_files(owner, discussion, project_id, force=True)
+    _refresh_assets_doc(discussion, owner, project_id)
     return _full_bundle(discussion, owner, current_user)
 
 
@@ -1634,6 +1640,38 @@ def _inject_head_scripts(html: str, scripts: List[str]) -> str:
     return payload + html
 
 
+def _normalize_asset_path(value) -> str:
+    """Normalise one registered asset entry to a posix relative path."""
+    if isinstance(value, dict):
+        value = value.get("path") or ""
+    return str(value or "").replace("\\", "/").strip().lstrip("/")
+
+
+def _asset_url(relative: str) -> str:
+    """Relative URL of an asset as seen from the served ``index.html``."""
+    return "./" + urllib.parse.quote(relative, safe="/")
+
+
+def _inject_assets_manifest(html: str, settings: dict) -> str:
+    """
+    Publish the app's asset list to the running document.
+
+    Apps cannot list their own folder (there is no directory endpoint), so the
+    serve path injects ``window.__APP_ASSETS__``: an array of ``{path, url}``
+    objects built from the asset paths registered in ``settings["assets"]``.
+    That is the contract ``ASSETS.md`` tells the builder to rely on, and it keeps
+    texture/model URLs correct even for paths containing spaces.
+    """
+    entries = []
+    for value in settings.get("assets") or []:
+        relative = _normalize_asset_path(value)
+        if relative:
+            entries.append({"path": relative, "url": _asset_url(relative)})
+    if not entries:
+        return html
+    payload = json.dumps(entries, ensure_ascii=False).replace("</", "<\\/")
+    script = "<script>window.__APP_ASSETS__ = " + payload + ";</script>"
+    return _inject_before_body_close(html, script)
 def _inject_backend_sdk(html: str, owner: str, slug: str) -> str:
     """
     Add the platform clients to an app document.
@@ -1932,7 +1970,7 @@ def _starter_html(title: str) -> str:
     """
     from backend.routers.apps_studio_starter import build_starter_html
 
-    return build_starter_html(title)
+
 
 
 
@@ -1967,10 +2005,27 @@ export bundle, so a relative path is all your code needs.
 /audio/theme.mp3
 ```
 
-Reference them **relatively** from `index.html`:
+Reference them **relatively** from `index.html` — never absolute paths, never
+the `/apps/...` browser URL (that path is rewritten by a proxy in production).
+Every path in the inventory below is already relative to `index.html`, so pasting
+it verbatim into `src`, `load()` or `url()` resolves correctly both in the studio
+preview and once the app is published.
 
 ```html
 <img src="textures/ground.png" alt="">
+```
+
+```css
+.arena { background-image: url('textures/ground.png'); }
+```
+
+There is no directory listing and no 404 page: a wrong path fails **silently** as
+a flat black surface (textures) or an empty scene (models). After wiring an asset,
+verify it resolves:
+
+```js
+const res = await fetch('textures/ground.png', { method: 'HEAD' });
+if (!res.ok) console.error('missing asset', res.status);
 ```
 
 ```js
@@ -2000,6 +2055,29 @@ Sizes snap to **256 / 512 / 1024** because GPU sampling is defined for
 power-of-two dimensions. A non-power-of-two texture cannot use repeat wrapping
 and will lose its mipmaps.
 
+## Wiring assets into a game
+
+Asset type dictates how it enters the scene. These are the rules that decide
+whether the app looks finished or broken:
+
+| asset | how to use it |
+| --- | --- |
+| texture (`tileable`) | `THREE.TextureLoader` → material `map`; `colorSpace = SRGBColorSpace`; `wrapS = wrapT = RepeatWrapping`; `repeat.set(n, n)` to match world scale |
+| texture (normal / roughness) | `material.normalMap` / `material.roughnessMap`; leave `colorSpace` at `NoColorSpace` (linear data, not colour) |
+| texture (`skybox`) | `scene.background = skyTexture; skyTexture.mapping = THREE.EquirectangularReflectionMapping;` |
+| texture (`sprite`) | `THREE.SpriteMaterial({ map })` on a `THREE.Sprite`, or a plane that faces the camera |
+| model (`.glb`) | `new GLTFLoader().load('models/x.glb', gltf => { scene.add(gltf.scene); ... })` — add the callback, never drop the result |
+| audio | `new Audio('audio/theme.ogg')`; browsers block autoplay — start playback from the first `click`/`keydown` handler, not on load |
+| font | `@font-face { font-family: X; src: url('fonts/x.woff2'); }` in the inlined `<style>`, then `font-family: X` |
+
+Model orientation: glTF/GLB is **Y-up, right-handed, metres**. If a model faces
+away or sits in the floor, fix it with `scale`/`rotation` on the loaded
+`gltf.scene` — never regenerate the asset to work around an orientation bug.
+
+If a texture or model is missing, load it lazily and fall back to a designed
+state (`scene.background = new THREE.Color(0x101418)`), so the game stays
+playable while the companion generates the real art.
+
 ## Inspecting assets
 
 The companion has `list_app_assets` and `inspect_asset`. They report, for every
@@ -2011,39 +2089,45 @@ with no meshes, image with unreadable dimensions).
 Use them instead of assuming: a 0-byte write and a model with no animations both
 look fine in source review and both ship as a bug.
 
-## GLB models
-
-```js
-import { GLTFLoader } from 'https://esm.sh/three@0.160.0/examples/jsm/loaders/GLTFLoader.js';
-
-const gltf = await new GLTFLoader().loadAsync('models/hero.glb');
-const hero = gltf.scene;
-
-// Centre and scale from real bounds, never by guesswork.
-const box = new THREE.Box3().setFromObject(hero);
-const size = box.getSize(new THREE.Vector3());
-hero.position.y -= box.min.y;
-hero.scale.setScalar(1.8 / Math.max(size.x, size.y, size.z));
-
-hero.traverse((node) => {
-  if (node.isMesh) { node.castShadow = true; node.receiveShadow = true; }
-});
-
-// Animations exist only if the file has them - check first.
-if (gltf.animations.length) {
-  const mixer = new THREE.AnimationMixer(hero);
-  const clip = gltf.animations.find(a => /idle/i.test(a.name)) || gltf.animations[0];
-  mixer.clipAction(clip).play();
-  // advance mixer by the SAME clamped delta as your render loop
-}
-```
-
-## Rules
-
-* Never reference an asset you have not confirmed exists.
-* Never ship a placeholder gradient where a generated texture would do.
-* A black canvas with no message is a failure state: say what went wrong.
+> ## THIS APP'S ASSETS (auto-generated — do not edit this section)
+>
+> The block below is rewritten by the platform every time an asset is added or
+> removed. It is the authoritative inventory of art already in this app. Any
+> texture or model this game needs and that is NOT listed here must be generated
+> (`generate_app_texture`) or written as a binary asset — never referenced by a
+> URL that does not exist, and never replaced by a flat colour.
+>
+> Paths below are relative to `index.html`; use them verbatim.
+>
+> <!-- ASSET_INVENTORY:START -->
+> *(no assets yet)*
+> <!-- ASSET_INVENTORY:END -->
 """
+
+
+_ASSET_INVENTORY_START = "<!-- ASSET_INVENTORY:START -->"
+_ASSET_INVENTORY_END = "<!-- ASSET_INVENTORY:END -->"
+
+
+def _describe_asset_entry(relative: str, size: int) -> str:
+    """One markdown bullet for the inventory: path, size, and usage hint."""
+    lowered = relative.lower()
+    if lowered.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+        usage = "image — `new THREE.TextureLoader().load('%s')`" % relative
+    elif lowered.endswith((".glb", ".gltf")):
+        usage = "model — `new GLTFLoader().load('%s', gltf => scene.add(gltf.scene))`" % relative
+    elif lowered.endswith((".mp3", ".ogg", ".wav")):
+        usage = "audio — `new Audio('%s')` (play from a user gesture)" % relative
+    elif lowered.endswith((".ttf", ".woff", ".woff2")):
+        usage = "font — `@font-face { src: url('%s') }`" % relative
+    elif lowered.endswith((".json", ".bin")):
+        usage = "data — `fetch('%s')`" % relative
+    else:
+        usage = "asset"
+    return "- `{rel}` — {size} bytes — {usage}".format(
+        rel=relative.lstrip("/"), size=size, usage=usage
+    )
+
 
 
 _STARTER_BACKEND_DOC = """# Backend
@@ -2191,7 +2275,8 @@ def bootstrap_project_files(username: str, project_id: str, author: str) -> None
     included so the app starts with a working database and a `notes` table.
     """
     discussion = _load_project(username, project_id)
-    title = _read_settings(discussion)["title"]
+    settings = _read_settings(discussion)
+    title = settings["title"]
     year = str(__import__("datetime").date.today().year)
 
     for path, content in (
@@ -2200,8 +2285,10 @@ def bootstrap_project_files(username: str, project_id: str, author: str) -> None
         (BACKEND_SCHEMA_FILENAME, _STARTER_SCHEMA),
         ("BACKEND.md", _STARTER_BACKEND_DOC),
         # The asset contract is a context file: the companion must know how to
-        # generate, reference and verify art before it writes a game.
-        ("ASSETS.md", _STARTER_ASSETS_DOC),
+        # generate, reference and verify art before it writes a game. It is
+        # rendered from the live settings so an already-populated app lists its
+        # real inventory instead of a stale empty manifest.
+        ("ASSETS.md", _build_assets_doc(settings)),
     ):
         # Contract files are loaded into the chat context: the builder must see
         # the backend declaration it has to respect.
