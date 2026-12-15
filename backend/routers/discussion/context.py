@@ -1,3 +1,4 @@
+
 # backend/routers/discussion/context.py
 import json
 import shutil
@@ -30,21 +31,72 @@ from .helpers import get_discussion_and_owner_for_request
 from lollms_client import MSG_TYPE, LollmsPersonality
 from backend.routers.discussion.helpers import get_discussion_and_owner_for_request
 
+CONTEXT_STATUS_FALLBACK_SIZE = 32000
+
+
+def _resolve_active_model_profile(lc: Any, discussion: Any) -> Optional[str]:
+    """Return the model-profile alias the discussion will actually run against.
+
+    lollms_client's ``get_context_status(model=...)`` expects a profile alias
+    (resolved against ``llm_model_profiles_registry``) or a raw model name; it
+    then honours that profile's ``forced_context_size`` before falling back to
+    the binding probe. We therefore never guess the window ourselves — we only
+    identify WHICH profile is active and let the library resolve the window.
+    """
+    profile = getattr(discussion, "model_profile_name", None)
+    if profile:
+        return str(profile)
+    if lc is None:
+        return None
+    active = getattr(lc, "active_model_profile", None) or getattr(lc, "model_profile", None)
+    if active:
+        return str(active)
+    return None
+
+
+def _resolve_active_personality(discussion: Any, db: Session) -> Optional[Any]:
+    """Return the LollmsPersonality the discussion will assemble chat() from.
+
+    ``get_context_status(personality=...)`` mirrors the chat() composition for
+    that persona (base prompt + skills context + tool grammar) so a fresh
+    discussion reports an accurate system zone instead of a near-empty one.
+    """
+    personality = getattr(discussion, "personality", None)
+    if personality is not None:
+        return personality
+    personality_id = getattr(discussion, "personality_id", None)
+    if not personality_id:
+        return None
+    try:
+        row = db.query(DBPersonality).filter(DBPersonality.id == personality_id).first()
+    except Exception as e:
+        trace_exception(e)
+        return None
+    if row is None:
+        return None
+    return row.to_lollms_personality() if hasattr(row, "to_lollms_personality") else row
+
+
 def build_context_router(router: APIRouter):
     @router.get("/{discussion_id}/context_status", response_model=ContextStatusResponse)
     async def get_discussion_context_status(
         discussion_id: str,
         current_user: DBUser = Depends(get_current_db_user_from_token),
-        db: Session = Depends(get_db)  
+        db: Session = Depends(get_db)
     ):
         """
         Retrieves context status.
-        Uses get_current_db_user_from_token to avoid heavy LollmsClient init on every poll.
+
+        The token budget and per-zone accounting come exclusively from
+        lollms_client's ``LollmsDiscussion.get_context_status()``. We pass the
+        ACTIVE model profile and the ACTIVE personality so the library resolves
+        the real context window and mirrors the prompt chat() would assemble;
+        no part of this endpoint re-estimates tokens or re-resolves the window.
         """
         discussion, _, _, _ = await get_discussion_and_owner_for_request(discussion_id, current_user, db)
         if not discussion:
             raise HTTPException(status_code=404, detail="Discussion not found")
-        
+
         try:
             if not getattr(discussion, 'lollms_client', None):
                 try:
@@ -52,66 +104,34 @@ def build_context_router(router: APIRouter):
                 except Exception:
                     pass
 
-            # Resolve authoritative context size from profile/user/binding settings
-            resolved_ctx = None
             lc = getattr(discussion, 'lollms_client', None)
+            model_profile = _resolve_active_model_profile(lc, discussion)
+            personality = _resolve_active_personality(discussion, db)
 
-            if lc:
-                profiles = getattr(lc, 'llm_model_profiles', {})
-                if isinstance(profiles, dict):
-                    for p in profiles.values():
-                        if isinstance(p, dict) and p.get('is_default'):
-                            p_ctx = p.get('forced_context_size') or p.get('ctx_size')
-                            if p_ctx and int(p_ctx) > 1:
-                                resolved_ctx = int(p_ctx)
-                                break
-                    if not resolved_ctx and profiles:
-                        first_p = next(iter(profiles.values()), {})
-                        if isinstance(first_p, dict):
-                            p_ctx = first_p.get('forced_context_size') or first_p.get('ctx_size')
-                            if p_ctx and int(p_ctx) > 1:
-                                resolved_ctx = int(p_ctx)
+            status = discussion.get_context_status(
+                model=model_profile,
+                personality=personality,
+            )
 
-                if not resolved_ctx:
-                    cfg_ctx = getattr(lc, 'llm_binding_config', {}).get('ctx_size')
-                    if cfg_ctx and int(cfg_ctx) > 1:
-                        resolved_ctx = int(cfg_ctx)
-
-            if not resolved_ctx and getattr(current_user, 'llm_ctx_size', None):
-                if int(current_user.llm_ctx_size) > 1:
-                    resolved_ctx = int(current_user.llm_ctx_size)
-
-            if not resolved_ctx and lc:
-                try:
-                    ctx = lc.get_ctx_size()
-                    if ctx and int(ctx) > 1:
-                        resolved_ctx = int(ctx)
-                except Exception:
-                    pass
-
-            discussion.max_context_size = resolved_ctx or 32000
-            from backend.routers.discussion.artefact_context import inject_loaded_artefact_tokens
-            status = inject_loaded_artefact_tokens(discussion.get_context_status(), discussion)
-
-            # Guard against status returning max_tokens <= 1
+            # get_context_status always resolves a real window (profile
+            # forced_context_size -> binding probe -> default). Only guard
+            # against a pathological non-positive value, never re-resolve here.
             if isinstance(status, dict):
-                if not status.get("max_tokens") or status.get("max_tokens") <= 1:
-                    status["max_tokens"] = discussion.max_context_size or 32000
-                    cur = status.get("current_tokens", 0)
-                    status["percent"] = (cur / status["max_tokens"]) * 100 if status["max_tokens"] > 0 else 0
-            elif hasattr(status, "max_tokens"):
-                if not status.max_tokens or status.max_tokens <= 1:
-                    status.max_tokens = discussion.max_context_size or 32000
-                    status.percent = (status.current_tokens / status.max_tokens) * 100 if status.max_tokens > 0 else 0
-
+                max_tokens = status.get("max_tokens")
+                if not isinstance(max_tokens, int) or max_tokens <= 1:
+                    fallback = CONTEXT_STATUS_FALLBACK_SIZE
+                    status["max_tokens"] = fallback
+                    cur = status.get("current_tokens", 0) or 0
+                    status["percent"] = (cur / fallback) * 100
             return status
 
         except Exception as e:
             trace_exception(e)
-            resolved_max = getattr(discussion, 'max_context_size', 32000)
-            if not resolved_max or resolved_max <= 1:
-                resolved_max = 32000
-            return ContextStatusResponse(current_tokens=0, max_tokens=resolved_max, zones={})
+            return ContextStatusResponse(
+                current_tokens=0,
+                max_tokens=CONTEXT_STATUS_FALLBACK_SIZE,
+                zones={},
+            )
 
     @router.get("/{discussion_id}/generation_status")
     async def get_discussion_generation_status(
@@ -137,7 +157,7 @@ def build_context_router(router: APIRouter):
         binding_alias = None
         if user_model_full and '/' in user_model_full:
             binding_alias, _ = user_model_full.split('/', 1)
-        
+
         lc = None
         try:
             lc = get_user_lollms_client(current_user.username, binding_alias)
