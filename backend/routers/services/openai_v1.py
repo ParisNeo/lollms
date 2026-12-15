@@ -983,21 +983,52 @@ _LOLLMS_TOOL_XML_PATTERN = re.compile(
     re.DOTALL,
 )
 
+# Alternate lollms form emitted by some models: the tool name lives in an
+# attribute and each parameter is a child element:
+#   <tool name="tool_kicad_run_erc">
+#     <sch_path>smoke_test_divider.kicad_sch</sch_path>
+#   </tool>
+_LOLLMS_ATTR_TOOL_XML_PATTERN = re.compile(
+    r"<tool\s+name\s*=\s*\"([^\"]+)\"\s*>(.*?)</tool>",
+    re.DOTALL | re.IGNORECASE,
+)
+_LOLLMS_PARAM_TAG_PATTERN = re.compile(
+    r"<([A-Za-z_][\w.\-]*)\s*>(.*?)</\1\s*>",
+    re.DOTALL,
+)
+
+
+def _parse_attr_tool_blocks(block_body: str) -> Dict[str, Any]:
+    """
+    Parses child ``<param>value</param>`` tags into a parameter dict.
+    Values that look like JSON (object/array/number/boolean/null) are decoded;
+    everything else stays as the raw trimmed string.
+    """
+    params: Dict[str, Any] = {}
+    for param_match in _LOLLMS_PARAM_TAG_PATTERN.finditer(block_body):
+        key = param_match.group(1)
+        raw_value = param_match.group(2).strip()
+        try:
+            params[key] = json.loads(raw_value)
+        except (json.JSONDecodeError, ValueError):
+            params[key] = raw_value
+    return params
+
 
 def _parse_lollms_tool_xml(content: str) -> Tuple[Optional[str], Optional[List[ToolCall]]]:
     """
-    Extracts modern lollms_client ``<tool>{"name":...,"parameters":{...}}</tool>``
-    blocks. Returns (text_without_blocks_or_None, tool_calls_or_None).
+    Extracts modern lollms_client tool blocks in both supported shapes:
+    - ``<tool>{"name":...,"parameters":{...}}</tool>`` (JSON body)
+    - ``<tool name="..."><param>value</param>...</tool>`` (attribute + child tags)
+    Returns (text_without_blocks_or_None, tool_calls_or_None).
     """
     if not content:
         return None, None
 
-    matches = list(_LOLLMS_TOOL_XML_PATTERN.finditer(content))
-    if not matches:
-        return None, None
+    # Ordered collection: (start_index, end_index, tool_call)
+    found: List[Tuple[int, int, ToolCall]] = []
 
-    tool_calls: List[ToolCall] = []
-    for m in matches:
+    for m in _LOLLMS_TOOL_XML_PATTERN.finditer(content):
         raw = m.group(1).strip()
         try:
             payload = json.loads(raw)
@@ -1018,18 +1049,47 @@ def _parse_lollms_tool_xml(content: str) -> Tuple[Optional[str], Optional[List[T
             args_str = "{}"
         else:
             args_str = str(params)
-        tool_calls.append(
-            ToolCall(
-                id=generate_mistral_compatible_id(),
-                type="function",
-                function=FunctionCall(name=name, arguments=args_str),
+        found.append(
+            (
+                m.start(),
+                m.end(),
+                ToolCall(
+                    id=generate_mistral_compatible_id(),
+                    type="function",
+                    function=FunctionCall(name=name, arguments=args_str),
+                ),
             )
         )
 
-    if not tool_calls:
+    for m in _LOLLMS_ATTR_TOOL_XML_PATTERN.finditer(content):
+        name = m.group(1).strip()
+        if not name:
+            continue
+        params = _parse_attr_tool_blocks(m.group(2))
+        found.append(
+            (
+                m.start(),
+                m.end(),
+                ToolCall(
+                    id=generate_mistral_compatible_id(),
+                    type="function",
+                    function=FunctionCall(name=name, arguments=json.dumps(params)),
+                ),
+            )
+        )
+
+    if not found:
         return None, None
 
-    cleaned = _LOLLMS_TOOL_XML_PATTERN.sub("", content).strip()
+    found.sort(key=lambda item: item[0])
+    tool_calls: List[ToolCall] = [item[2] for item in found]
+
+    # Strip every matched block (iterate in reverse to preserve offsets).
+    cleaned = content
+    for start, end, _ in sorted(found, key=lambda item: item[0], reverse=True):
+        cleaned = cleaned[:start] + cleaned[end:]
+    cleaned = cleaned.strip()
+
     ASCIIColors.success(
         f"Parsed {len(tool_calls)} lollms-spec tool call(s) from <tool> XML."
     )

@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-15 15:41]
+
+- feat: enhance music studio with discussion manager and openai v1 tools
+
 ## [2026-12-15 10:54]
 
 - fix(backend): prevent active personality injection in Apps Studio discussions

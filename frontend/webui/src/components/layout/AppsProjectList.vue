@@ -10,9 +10,16 @@
  * because the store refetches after every write; the header button covers
  * the "another tab / external change" case.
  */
+import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { useAppsStore } from '@/stores/apps'
 import { useUiStore } from '@/stores/ui'
-import { IconPlus, IconPuzzle, IconEllipsisVertical, IconPencil, IconCopy, IconTrash, IconRefresh } from '@/assets/icons'
+import IconPlus from '../../assets/icons/IconPlus.vue'
+import IconSquares2x2 from '../../assets/icons/IconSquares2x2.vue'
+import IconEllipsisVertical from '../../assets/icons/IconEllipsisVertical.vue'
+import IconPencil from '../../assets/icons/IconPencil.vue'
+import IconCopy from '../../assets/icons/IconCopy.vue'
+import IconTrash from '../../assets/icons/IconTrash.vue'
+import IconRefresh from '../../assets/icons/IconRefresh.vue'
 
 const props = defineProps({
     selectedId: { type: String, default: null },
@@ -143,7 +150,7 @@ async function deleteApp(app) {
         </div>
 
         <div v-if="appsStore.isLoadingApps && !appsStore.ownedApps.length" class="apps-empty">
-            Loading…
+            Loadingâ€¦
         </div>
         <div v-else-if="!appsStore.ownedApps.length" class="apps-empty">
             No apps yet. Click + to create one.
@@ -156,7 +163,7 @@ async function deleteApp(app) {
             :class="{ active: app.id === selectedId }"
             @click="selectApp(app.id)"
         >
-            <span class="apps-item-icon"><IconPuzzle /></span>
+            <span class="apps-item-icon"><IconSquares2x2 /></span>
             <span class="apps-item-body">
                 <span class="apps-item-title">{{ app.title }}</span>
                 <span class="apps-item-slug">v{{ app.version || '1.0' }} · {{ app.slug }}</span>
@@ -192,7 +199,7 @@ async function deleteApp(app) {
             :key="app.id"
             class="apps-item apps-item--zoo"
         >
-            <span class="apps-item-icon"><IconPuzzle /></span>
+            <span class="apps-item-icon"><IconSquares2x2 /></span>
             <span class="apps-item-body">
                 <span class="apps-item-title">{{ app.title }}</span>
                 <span class="apps-item-slug">v{{ app.version || '1.0' }} · {{ app.slug }}</span>

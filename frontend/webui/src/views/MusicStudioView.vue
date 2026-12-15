@@ -18,11 +18,30 @@ const musicStore = useMusicStore();
 const tasksStore = useTasksStore();
 const uiStore = useUiStore();
 
-const { 
-    activeTab, prompt, lyrics, globalMetadata, vocalDetails, arrangement,
-    duration, instrumental, tracks, isLoadingTracks, isGenerating,
-    isWritingLyrics, isWritingPrompt, currentTrack
+// Real store refs (discussion-backed project + flat editor state).
+const {
+    prompt, lyrics, duration, instrumental, tracks, loading, generating,
+    currentTrack, projects, activeProject, presets, canGenerateVideo,
+    activeProjectId,
 } = storeToRefs(musicStore);
+
+// UI-only aliases: the legacy template reads these names. They are local UI
+// state (not persisted) because the store has no equivalent fields.
+const activeTab = ref('simple');
+const globalMetadata = ref('');
+const vocalDetails = ref(musicStore.activeProject?.settings?.vocal_details || '');
+const arrangement = ref(musicStore.activeProject?.settings?.arrangement || '');
+
+// Busy flags the template binds to spinners.
+const isLoadingTracks = loading;
+const isGenerating = generating;
+const isWritingLyrics = ref(false);
+const isWritingPrompt = ref(false);
+
+// Project rail + companion overlay visibility.
+const showProjectRail = ref(true);
+const companionOpen = ref(false);
+
 
 const customLyricsPrompt = ref('');
 const customSoundPrompt = ref('');
@@ -255,7 +274,57 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="h-full flex flex-col bg-gray-50 dark:bg-gray-950 overflow-y-auto custom-scrollbar">
+  <div class="h-full flex bg-gray-50 dark:bg-gray-950">
+    <!-- Project rail (left, collapsible) -->
+    <aside
+      class="shrink-0 border-r border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 flex flex-col transition-all duration-200"
+      :class="projectRailOpen ? 'w-64' : 'w-12'"
+    >
+      <div class="flex items-center justify-between px-2 py-3 border-b border-gray-200 dark:border-gray-800">
+        <span v-if="projectRailOpen" class="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 px-1">Songs</span>
+        <div class="flex items-center gap-1 ml-auto">
+          <button v-if="projectRailOpen" @click="onCreateProject" title="New song"
+            class="p-1.5 rounded-md text-gray-400 hover:text-amber-500 hover:bg-gray-100 dark:hover:bg-gray-800">
+            <span class="text-base leading-none">＋</span>
+          </button>
+          <button @click="projectRailOpen = !projectRailOpen" :title="projectRailOpen ? 'Collapse' : 'Expand'"
+            class="p-1.5 rounded-md text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800">
+            <span class="text-sm leading-none">{{ projectRailOpen ? '‹' : '›' }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="flex-1 overflow-y-auto custom-scrollbar py-2">
+        <template v-if="projectRailOpen">
+          <div v-if="!hasProjects" class="px-3 py-6 text-center text-xs text-gray-400">
+            No songs yet.<br />Click ＋ to start one.
+          </div>
+          <button v-for="p in projects" :key="p.id" @click="onOpenProject(p.id)"
+            class="w-full text-left px-3 py-2 group flex items-start gap-2 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
+            :class="activeProject?.id === p.id ? 'bg-amber-50 dark:bg-amber-900/20 border-l-2 border-amber-500' : 'border-l-2 border-transparent'">
+            <span class="text-base leading-none mt-0.5">🎵</span>
+            <span class="min-w-0 flex-1">
+              <span class="block text-xs font-semibold text-gray-800 dark:text-gray-100 truncate">{{ p.title || 'Untitled' }}</span>
+              <span class="block text-[10px] text-gray-400 truncate">{{ p.genre || p.preset || 'song' }}</span>
+            </span>
+            <span @click.stop="onDeleteProject(p.id)" title="Delete"
+              class="opacity-0 group-hover:opacity-100 p-1 text-gray-400 hover:text-red-500 shrink-0">
+              <span class="text-xs leading-none">✕</span>
+            </span>
+          </button>
+        </template>
+        <template v-else>
+          <button v-for="p in projects" :key="p.id" @click="onOpenProject(p.id)" :title="p.title || 'Untitled'"
+            class="w-full flex items-center justify-center py-2 hover:bg-gray-100 dark:hover:bg-gray-800"
+            :class="activeProject?.id === p.id ? 'text-amber-500' : 'text-gray-400'">
+            <span class="text-base leading-none">🎵</span>
+          </button>
+        </template>
+      </div>
+    </aside>
+
+    <!-- Main studio column -->
+    <div class="flex-1 min-w-0 flex flex-col overflow-y-auto custom-scrollbar">
     
     <!-- Top Banner & Header -->
     <div class="border-b border-gray-200 dark:border-gray-800 bg-white/80 dark:bg-gray-900/80 backdrop-blur-md px-6 py-4 shrink-0">

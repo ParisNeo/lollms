@@ -27,6 +27,73 @@ def get_user_discussion_manager(username: str) -> LollmsDataManager:
     return manager
 
 
+def _create_discussion(manager: LollmsDataManager, discussion_id: str):
+    """Build an (auto-created) LollmsDiscussion handle for a fresh discussion id."""
+    from lollms_client.lollms_discussion import LollmsDiscussion
+
+    return LollmsDiscussion(
+        lollms_client=None,
+        db_manager=manager,
+        discussion_id=str(discussion_id),
+        auto_create_db=True,
+    )
+
+
+def get_user_discussion(
+    username: str, discussion_id: str, create_if_missing: bool = False
+):
+    """
+    Fetch a user's discussion by id. Returns None when absent and not creating.
+
+    When ``create_if_missing`` is set a fresh LollmsDiscussion is materialised
+    (and its row persisted) so callers can start writing messages immediately.
+    """
+    manager = get_user_discussion_manager(username)
+    try:
+        if not manager.discussion_exists(str(discussion_id)):
+            if not create_if_missing:
+                return None
+            return _create_discussion(manager, discussion_id)
+        return manager.get_discussion(None, str(discussion_id))
+    except Exception as ex:
+        trace_exception(ex)
+        if create_if_missing:
+            try:
+                return _create_discussion(manager, discussion_id)
+            except Exception as inner:
+                trace_exception(inner)
+        return None
+
+
+def get_user_discussions(username: str) -> List[Dict[str, Any]]:
+    """
+    List all discussion records for a user as plain metadata dicts.
+
+    ``LollmsDataManager.list_discussions`` returns row dicts (id, title,
+    metadata, ...). Never raises: DB errors are logged and yield an empty list
+    so listing endpoints degrade gracefully.
+    """
+    manager = get_user_discussion_manager(username)
+    try:
+        return list(manager.list_discussions())
+    except Exception as ex:
+        trace_exception(ex)
+        return []
+
+
+def delete_user_discussion(username: str, discussion_id: str) -> bool:
+    """Delete a discussion by id. Returns True when removed, False otherwise."""
+    manager = get_user_discussion_manager(username)
+    try:
+        if not manager.discussion_exists(str(discussion_id)):
+            return False
+        manager.delete_discussion(str(discussion_id))
+        return True
+    except Exception as ex:
+        trace_exception(ex)
+        return False
+
+
 def _persona_id(scope: str, owner: str | None, handbag_name: str) -> str:
     """Deterministic, stable persona identity keyed by (scope, owner, handbag_name)."""
     return f"{scope}:{owner or ''}:{handbag_name}"
