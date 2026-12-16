@@ -1931,6 +1931,7 @@ def get_safe_store_instance(
             strategy = getattr(datastore_record, "chunking_strategy", "recursive") or "recursive"
             strategy_kwargs = getattr(datastore_record, "chunking_kwargs", {}) or {}
 
+
             ss_instance = safe_store.SafeStore(
                 name=datastore_record.name,
                 description=datastore_record.description,

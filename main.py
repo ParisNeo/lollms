@@ -676,8 +676,12 @@ async def startup_event():
     init_database(APP_DB_URL)
     await asyncio.to_thread(run_one_time_startup_tasks)
 
-    from backend.routers.stores import _prewarm_sentence_transformer
-    threading.Thread(target=_prewarm_sentence_transformer, daemon=True, name="sentence_transformers_prewarm").start()
+    # NOTE: sentence_transformers is deliberately NOT prewarmed here. Importing
+    # it pulls CUDA-enabled torch and the first CUDA call pins ~500-550 MB of
+    # VRAM per process on GPU 0. It is loaded lazily on the first datastore
+    # vectorization request (see backend.routers.stores) so that an idle
+    # server consumes zero VRAM and only a process that actually serves a
+    # vectorization request pays the cost once.
 
     # Per-process state: these live in each worker's memory.
     try:
