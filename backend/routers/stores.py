@@ -113,20 +113,11 @@ from backend.task_manager import task_manager, Task
 from backend.db.models.config import RAGBinding as DBRAGBinding, LLMBinding as DBLLMBinding
 from backend.routers.files import extract_text_from_file_bytes
 
-def _prewarm_sentence_transformer():
-    """Deprecated no-op kept for import compatibility.
-
-    Embeddings are produced by safe_store's SHARED model-server daemon, which
-    loads torch/sentence-transformers exactly once (port + token handshake).
-    This backend process must NEVER import sentence_transformers itself:
-    importing it pulls CUDA-enabled torch and the first CUDA call pins
-    ~500-550 MB of VRAM on GPU 0 *per process* - under uvicorn's multi-worker
-    spawn that is hundreds of MB multiplied by every worker.
-
-    Left as a callable stub so existing import sites keep working.
-    """
-    return None
-
+# NOTE: sentence_transformers is NOT pre-warmed here. Importing it pulls in
+# CUDA-enabled torch and the first CUDA call pins ~500-550 MB of VRAM on
+# GPU 0 per process. Vectorisation is handled by safe_store in shared mode,
+# which loads the embedding model once in a single owner server that every
+# worker reuses. Loading it eagerly in the API process is pure waste.
 
 def _ensure_sentence_transformer():
     """Deprecated no-op: safe_store owns the shared vectorizer server.

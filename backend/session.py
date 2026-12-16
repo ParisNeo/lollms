@@ -1493,6 +1493,25 @@ def build_lollms_client_from_params(
             "ttm_model_profiles": ttm_model_profiles,
         }
 
+        # ── Local-model loading gate (single-owner) ────────────────────────
+        # ``uvicorn --workers N`` spawns N interpreters that all import
+        # ``main:app``; a per-process ``LollmsClient`` with ``load_stt=True``
+        # would spin up N whisper servers and pin ~550MB CUDA per worker.
+        # Only ONE process (the owner, elected via a lock file in
+        # ``backend.process_role``) is allowed to load *local* bindings;
+        # every other worker must reuse the shared server it launched.
+        try:
+            from backend.process_role import (
+                apply_load_gate,
+                is_local_server_owner,
+            )
+        except Exception:  # pragma: no cover - defensive import
+            apply_load_gate = None  # type: ignore[assignment]
+            is_local_server_owner = None  # type: ignore[assignment]
+
+        if apply_load_gate is not None:
+            client_init_params = apply_load_gate(client_init_params)
+
         # Enforce the single-default invariant per modality (§7) and the
         # binding-reference invariant (§6) at session-init time — fail fast.
         _enforce_single_default_invariant("llm", llm_binding_profiles, llm_model_profiles)
@@ -1650,21 +1669,6 @@ def build_lollms_client_from_params(
 
             registry_key = _registry_key(registry_payload)
 
-            # [LOLLMS_DEBUG] Now that registry_key exists, log the build
-            # demand: every LollmsClient build loads each modality flagged
-            # load_X=True, so this line names exactly which engines are about
-            # to allocate (VRAM/RAM), for which key, and who called us.
-            import traceback as _tb_dbg
-            ASCIIColors.info(
-                f"[LOLLMS_DEBUG] LollmsClient build demanded >> registry_key={registry_key} "
-                f"load={{llm:{load_llm}, tti:{load_tti}, tts:{load_tts}, stt:{load_stt}, "
-                f"ttv:{load_ttv}, ttm:{load_ttm}}} "
-                f"pending_engines={_pending_load_engines} "
-                f"stt_alias={target_stt_alias} tti_alias={target_tti_alias} "
-                f"llm_alias={target_binding_alias} "
-                f"caller={' | '.join(_tb_dbg.format_stack()[-4:-1]).replace(chr(10), ' ')}"
-            )
-
             # Merge runtime params: reasoning fields + volatile llm fields
             runtime = {
                 k: active_prof[k]
@@ -1723,52 +1727,7 @@ def build_lollms_client_from_params(
                     # a no-op when the resource manager is unavailable.
                     for _engine in _pending_load_engines:
                         _coord_request_capacity(_engine)
-                    # [LOLLMS_DEBUG] Wrap the constructor so we can log the
-                    # before/after torch VRAM on GPU 0 for every build.
-                    def _vram_snapshot() -> str:
-                        try:
-                            import torch  # noqa: WPS433
-                            if not torch.cuda.is_available():
-                                return "cuda:unavailable"
-                            parts = []
-                            for idx in range(torch.cuda.device_count()):
-                                free, total = torch.cuda.mem_get_info(idx)
-                                parts.append(f"gpu{idx} used={round((total-free)/1048576,1)}MB")
-                            return " ".join(parts)
-                        except Exception as _snap_err:  # noqa: BLE001
-                            return f"vram:unavailable({_snap_err})"
-
-                    _vram_before = _vram_snapshot()
-                    ASCIIColors.info(
-                        f"[LOLLMS_DEBUG] BEFORE build >> key={registry_key} {_vram_before}"
-                    )
                     lc = LollmsClient(**registry_payload, callback=callback)
-                    ASCIIColors.info(
-                        f"[LOLLMS_DEBUG] AFTER build >> key={registry_key} "
-                        f"{_vram_snapshot()} (before: {_vram_before})"
-                    )
-                    # [LOLLMS_DEBUG] Attribute the delta: list the bindings the
-                    # client actually instantiated + which torch modules are live
-                    # in this process, so a mysterious 550MB has an owner.
-                    try:
-                        _loaded = {
-                            _m: getattr(lc, _m, None)
-                            for _m in ("llm", "tti", "tts", "stt", "ttv", "ttm")
-                        }
-                        _loaded = {k: type(v).__name__ for k, v in _loaded.items() if v is not None}
-                        ASCIIColors.info(
-                            f"[LOLLMS_DEBUG] Bindings live in client >> {_loaded}"
-                        )
-                        import torch as _torch_dbg  # noqa: WPS433
-                        for _idx in range(_torch_dbg.cuda.device_count()):
-                            _alloc = _torch_dbg.cuda.memory_allocated(_idx) / 1048576
-                            _resv = _torch_dbg.cuda.memory_reserved(_idx) / 1048576
-                            ASCIIColors.info(
-                                f"[LOLLMS_DEBUG] torch gpu{_idx} allocated={round(_alloc,1)}MB "
-                                f"reserved={round(_resv,1)}MB"
-                            )
-                    except Exception as _attr_err:  # noqa: BLE001
-                        ASCIIColors.info(f"[LOLLMS_DEBUG] attribute probe failed >> {_attr_err}")
                     # Post-construction: push forced ctx + runtime params onto the
                     # live binding (the client's default model is the profile
                     # marked is_default=True in llm_model_profiles).
