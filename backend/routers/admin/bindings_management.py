@@ -1589,9 +1589,80 @@ async def get_binding_model_profile_schema(
 
 @bindings_management_router.put("/bindings/{binding_id}/alias", response_model=LLMBindingPublicAdmin)
 async def update_model_alias(binding_id: int, payload: ModelAliasUpdate, db: Session = Depends(get_db)):
+    """
+    Create/update a model profile (alias) on a LLM binding.
+
+    The profile can be *re-pointed* to any model of any binding: sending
+    `target_binding_id` (and usually `target_model_name`) moves the profile
+    out of this binding into `target_binding_id`'s `model_aliases` map while
+    keeping its identity (title, description, icon, ...). This is how the
+    admin UI implements "change the source model of a profile".
+    """
     binding = db.query(DBLLMBinding).filter(DBLLMBinding.id == binding_id).first()
     if not binding:
         raise HTTPException(status_code=404, detail="Binding not found.")
+
+    # --- Cross-binding re-pointing -------------------------------------------
+    # A profile may be moved to another binding while keeping its identity
+    # (key, title, description, icon, ...). This is the admin-visible
+    # "change the source model of a profile" operation.
+    target_binding = None
+    if payload.target_binding_id and payload.target_binding_id != binding_id:
+        target_binding = db.query(DBLLMBinding).filter(DBLLMBinding.id == payload.target_binding_id).first()
+        if not target_binding:
+            raise HTTPException(status_code=404, detail="Target binding not found.")
+
+        def _aliases_of(b):
+            if b.model_aliases is None:
+                return {}
+            if isinstance(b.model_aliases, str):
+                try:
+                    parsed = json.loads(b.model_aliases)
+                    return parsed if isinstance(parsed, dict) else {}
+                except Exception:
+                    return {}
+            return dict(b.model_aliases)
+
+        source_aliases = _aliases_of(binding)
+        dest_aliases = _aliases_of(target_binding)
+
+        # Preserve the existing profile config as the base, then apply the
+        # submitted changes on top so a pure re-point keeps title/description.
+        existing = source_aliases.get(payload.original_model_name) or {}
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        if payload.new_model_name:
+            merged.update({k: v for k, v in payload.alias.model_dump().items() if v is not None})
+        else:
+            merged.update(payload.alias.model_dump())
+        merged["binding_profile_name"] = target_binding.alias
+        merged["binding_alias"] = target_binding.alias
+        if payload.target_model_name:
+            merged["model_name"] = payload.target_model_name
+
+        profile_key = payload.new_model_name or payload.original_model_name
+        if profile_key in dest_aliases:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A profile named '{profile_key}' already exists on binding '{target_binding.alias}'.",
+            )
+        dest_aliases[profile_key] = merged
+        # Remove the old key from the source binding. If the model name is
+        # unchanged the key is identical on the target only, so the source copy
+        # always has to go (it would otherwise keep advertising the old model).
+        source_aliases.pop(payload.original_model_name, None)
+
+        binding.model_aliases = source_aliases
+        target_binding.model_aliases = dest_aliases
+        flag_modified(binding, "model_aliases")
+        flag_modified(target_binding, "model_aliases")
+
+        db.commit()
+        db.refresh(binding)
+        db.refresh(target_binding)
+        invalidate_model_cache(db)
+        _purge_user_client_caches(db)
+        manager.broadcast_sync({"type": "bindings_updated"})
+        return target_binding
 
     if binding.model_aliases is None:
         binding.model_aliases = {}

@@ -228,6 +228,11 @@ class ModelAliasUpdate(BaseModel):
     original_model_name: str
     new_model_name: Optional[str] = None
     alias: ModelAlias
+    # Optional cross-binding re-pointing: move this profile to another binding
+    # and/or change the underlying model while preserving its identity
+    # (title, description, icon, ...).
+    target_binding_id: Optional[int] = None
+    target_model_name: Optional[str] = None
 
 class TtiModelAliasUpdate(BaseModel):
     original_model_name: str

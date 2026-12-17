@@ -175,6 +175,10 @@ class ModelAliasUpdate(BaseModel):
     original_model_name: str
     alias: ModelAlias
     new_model_name: Optional[str] = None
+    # Optional: id of another binding the profile should be (re-)pointed to.
+    # When set, the profile is removed from the URL binding and written into
+    # that binding's model_aliases (keeping title/description/icon/metadata).
+
 
 class TtiModelAliasUpdate(BaseModel):
     original_model_name: str

@@ -1326,9 +1326,56 @@ async def list_models(
     all_models = []
     created_time = int(time.time())
 
+    def _profile_capabilities(prof_info):
+        """Build OpenAI-compatible capability metadata for a universal profile.
+
+        Clients read these fields to know whether a model supports vision,
+        its context window, reasoning, etc. Without them a profile that points
+        at a vision-capable backing model is advertised as capability-less.
+        """
+        vision = bool(prof_info.get("vision_enabled") or prof_info.get("has_vision"))
+        ctx_size = prof_info.get("forced_context_size") or prof_info.get("ctx_size")
+        caps = {
+            "vision": vision,
+            "function_calling": bool(prof_info.get("allow_parameters_override", True)),
+            "json_mode": True,
+        }
+        if ctx_size:
+            try:
+                caps["context_length"] = int(ctx_size)
+            except (TypeError, ValueError):
+                pass
+        return caps
+
+    def _build_model_entry(entry_id, name, binding_alias, prof_info=None):
+        """Assemble a single /v1/models entry, enriched with profile metadata."""
+        entry = {
+            "id": entry_id,
+            "name": name,
+            "object": "model",
+            "created": created_time,
+            "owned_by": binding_alias,
+        }
+        if prof_info:
+            # Extra fields are strictly ADDITIVE: the OpenAI spec base object
+            # (id/name/object/created/owned_by) is always present and extra
+            # metadata is ignored by spec-compliant clients, while LoLLMs-aware
+            # clients can read the profile configuration. Nothing standard is
+            # renamed or removed, and no field is set to a non-spec value.
+            caps = _profile_capabilities(prof_info)
+            entry["capabilities"] = caps
+            # Flat booleans for clients that don't look at nested capabilities
+            entry["vision"] = bool(caps.get("vision"))
+            if caps.get("context_length") is not None:
+                entry["context_length"] = caps["context_length"]
+                entry["context_window"] = caps["context_length"]
+            profile_name = prof_info.get("name") or prof_info.get("title") or name
+            if profile_name and profile_name != entry_id:
+                entry["profile_name"] = profile_name
+        return entry
+
     if listing_mode in ["all_models", "binding_model", "all"]:
-        # Mode B: Forward all available models across active bindings in binding/model format
-        active_bindings = db.query(DBLLMBinding).filter(DBLLMBinding.is_active == True).all()
+        # Mode B: Profiles across all active bindings (no raw binding models).
         seen_ids = set()
 
         for prof_id, prof_info in model_profiles.items():
@@ -1339,36 +1386,14 @@ async def list_models(
 
             if prof_id not in seen_ids:
                 seen_ids.add(prof_id)
-                all_models.append({
-                    "id": prof_id,
-                    "name": title,
-                    "object": "model",
-                    "created": created_time,
-                    "owned_by": binding_alias
-                })
+                all_models.append(_build_model_entry(prof_id, title, binding_alias, prof_info))
 
-        for binding in active_bindings:
-            if binding.name == 'smart_router' or binding.alias == 'smart_router':
-                continue
-            try:
-                from lollms_client.lollms_llm_binding import list_binding_models as list_llm_binding_models
-                raw_list = list_llm_binding_models(llm_binding_name=binding.name, llm_binding_config=binding.config or {})
-                if isinstance(raw_list, list):
-                    for r in raw_list:
-                        m_name = r if isinstance(r, str) else (r.get("name") or r.get("id") or r.get("model_name"))
-                        if m_name:
-                            full_id = f"{binding.alias}/{m_name}"
-                            if full_id not in seen_ids:
-                                seen_ids.add(full_id)
-                                all_models.append({
-                                    "id": full_id,
-                                    "name": m_name,
-                                    "object": "model",
-                                    "created": created_time,
-                                    "owned_by": binding.alias
-                                })
-            except Exception:
-                pass
+        # NOTE: Raw binding models are deliberately NOT advertised here. Every
+        # model a client may call must be a configured profile, otherwise that
+        # entry would lack the profile's configuration (vision, context length,
+        # title, ...) and clients would silently lose those capabilities. The
+        # per-binding profiles are already emitted above by iterating
+        # `model_profiles`.
     else:
         # Mode A (DEFAULT): Profiles Only with actual profile names as ID
         seen_ids = set()
@@ -1385,14 +1410,10 @@ async def list_models(
 
             if target_id not in seen_ids:
                 seen_ids.add(target_id)
-                all_models.append({
-                    "id": target_id,
-                    "name": profile_name,
-                    "object": "model",
-                    "created": created_time,
-                    "owned_by": binding_alias
-                })
+                all_models.append(_build_model_entry(target_id, profile_name, binding_alias, prof_info))
 
+    # OpenAI-compatible list envelope: only {object, data}. The `data` items
+    # keep the 5 mandatory spec fields and may carry additive LoLLMs metadata.
     final_list = sorted(all_models, key=lambda x: x['id'])
     return {"object": "list", "data": final_list}
 

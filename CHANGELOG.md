@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-17 05:35]
+
+- feat: add model profile support to bindings and apps studio, fix BOM in apps_studio router
+
 ## [2026-12-17 01:35]
 
 - chore: update email marketing models, router, and component

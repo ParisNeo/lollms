@@ -1,4 +1,4 @@
-﻿
+
 # backend/routers/apps_studio.py
 """
 Apps Studio backend.
@@ -585,6 +585,16 @@ def _load_project(username: str, project_id: str):
     return discussion
 
 
+def _is_zoo_source(discussion) -> bool:
+    """True when this project is an admin-installed system (zoo) app."""
+    try:
+        return _read_settings(discussion).get("source") == "zoo"
+    except Exception:
+        return False
+
+
+
+
 def _unique_slug(username: str, base: str, ignore_id: Optional[str] = None) -> str:
     taken = {
         p["settings"]["slug"]
@@ -646,22 +656,24 @@ def _bundle(discussion, owner: str) -> Dict[str, Any]:
     ]
     files.extend(
         {"path": asset, "version": None, "artefact_type": "asset", "binary": True}
-        for asset in settings["assets"]
+        for asset in (settings.get("assets") or [])
     )
+    slug = settings.get("slug") or "app"
+    title = settings.get("title") or settings.get("name") or slug
     return {
         "id": discussion.id,
         "owner": owner,
-        "title": settings["title"],
-        "slug": settings["slug"],
-        "description": settings["description"],
-        "entry": settings["entry"],
-        "source": settings["source"],
-        "version": settings["version"],
-        "zoo_repository": settings["zoo_repository"],
-        "zoo_folder": settings["zoo_folder"],
+        "title": title,
+        "slug": slug,
+        "description": settings.get("description", ""),
+        "entry": settings.get("entry") or "index.html",
+        "source": settings.get("source") or "user",
+        "version": settings.get("version"),
+        "zoo_repository": settings.get("zoo_repository"),
+        "zoo_folder": settings.get("zoo_folder"),
         "files": files,
-        "url": app_serve_url(owner, settings["slug"]),
-        "data_url": f"/api/apps-studio/data/{owner}/{settings['slug']}",
+        "url": app_serve_url(owner, slug),
+        "data_url": f"/api/apps-studio/data/{owner}/{slug}",
         "backend": _backend_summary(discussion),
         "layout_warnings": validate_app_layout([entry["path"] for entry in files]),
         "created_at": discussion.created_at.isoformat() if discussion.created_at else None,
@@ -671,27 +683,53 @@ def _bundle(discussion, owner: str) -> Dict[str, Any]:
 
 def _project_summary(discussion_id: str, settings: Dict[str, Any], owner: str,
                      db_app: Optional[DBApp] = None) -> Dict[str, Any]:
+    """Compact row for the studio sidebar.
+
+    Legacy projects can carry an incomplete ``app_project`` blob (no ``title`` /
+    ``slug`` written back). Every field is therefore read defensively and given
+    a readable fallback so the sidebar renders instead of showing a blank line.
+    """
+    title = (settings.get("title") or "").strip()
+    slug = (settings.get("slug") or "").strip()
+    if not title:
+        # Fall back to a humanised slug, then to the discussion id.
+        title = slug.replace("-", " ").replace("_", " ").title() if slug else discussion_id
+    source = settings.get("source") or ("zoo" if db_app and db_app.zoo_folder else "user")
     return {
         "id": discussion_id,
         "owner": owner,
-        "title": settings["title"],
-        "slug": settings["slug"],
-        "description": settings["description"],
-        "entry": settings["entry"],
-        "source": settings["source"],
-        "version": settings["version"] or (db_app.version if db_app else None),
-        "zoo_repository": settings["zoo_repository"],
-        "zoo_folder": settings["zoo_folder"],
-        "url": app_serve_url(owner, settings["slug"]),
+        "title": title,
+        "slug": slug,
+        "description": settings.get("description") or "",
+        "entry": settings.get("entry") or "index.html",
+        "source": source,
+        "is_system": source == "zoo",
+        "version": settings.get("version") or (db_app.version if db_app else None),
+        "zoo_repository": settings.get("zoo_repository") or "",
+        "zoo_folder": settings.get("zoo_folder") or "",
+        "url": app_serve_url(owner, slug) if slug else "",
         "icon": (db_app.icon if db_app and db_app.icon else None) or settings.get("icon"),
         "db_app_id": db_app.id if db_app else None,
     }
-
-
 def _can_edit(project_source: str, is_admin: bool, is_owner: bool) -> bool:
     if project_source == "zoo":
         return bool(is_admin)
     return bool(is_owner)
+
+
+def _assert_can_view_source(source: str, is_admin: bool, is_owner: bool) -> None:
+    """
+    System (zoo) app SOURCE is admin-only.
+
+    Any authenticated user may *run* a zoo app through its serve URL, but the
+    studio (file tree, bundle, companion tools) must not hand a non-admin the
+    code. Raise 403 (not 404) so the UI can show a clear "admin only" state.
+    """
+    if source == "zoo" and not is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="System app source code is restricted to administrators.",
+        )
 
 
 def _full_bundle(discussion, owner: str, current_user: UserAuthDetails) -> Dict[str, Any]:
@@ -703,7 +741,9 @@ def _full_bundle(discussion, owner: str, current_user: UserAuthDetails) -> Dict[
     """
     bundle = _bundle(discussion, owner)
     is_admin = bool(getattr(current_user, "is_admin", False))
-    bundle["can_edit"] = _can_edit(bundle["source"], is_admin, owner == current_user.username)
+    is_owner = owner == current_user.username
+    _assert_can_view_source(bundle["source"], is_admin, is_owner)
+    bundle["can_edit"] = _can_edit(bundle["source"], is_admin, is_owner)
 
     contents: Dict[str, str] = {}
     for entry in bundle["files"]:
@@ -890,12 +930,18 @@ async def list_apps(
         summaries.append(_project_summary(project["id"], settings, current_user.username))
         seen_ids.add(project["id"])
 
-    zoo_apps = (
-        db.query(DBApp)
-        .filter(DBApp.is_installed.is_(True))
-        .order_by(DBApp.updated_at.desc())
-        .all()
-    )
+    # System (zoo) apps are public to USE via their serve URL, but their source
+    # code must never leak to regular users: only admins see them in the studio
+    # project list. Non-admins still open them through the apps launcher.
+    is_admin = bool(getattr(current_user, "is_admin", False))
+    zoo_apps = []
+    if is_admin:
+        zoo_apps = (
+            db.query(DBApp)
+            .filter(DBApp.is_installed.is_(True))
+            .order_by(DBApp.updated_at.desc())
+            .all()
+        )
     for app in zoo_apps:
         metadata = app.app_metadata or {}
         project_id = metadata.get("studio_discussion_id")
@@ -919,6 +965,7 @@ async def list_apps(
             "url": app_serve_url(owner, slug),
             "icon": app.icon,
             "db_app_id": app.id,
+            "is_system": True,
         })
         seen_ids.add(project_id)
 
@@ -1573,13 +1620,26 @@ def _load_project_for_any_user(project_id: str, current_user: UserAuthDetails):
         except HTTPException:
             pass
 
-    owner = _resolve_share_owner(project_id, current_user.username)
+    # Shared (friend-granted) apps stay reachable for every user; zoo (system)
+    # apps do not — see the admin gate below.
+    owner = _lookup_shared_owner_in_db(project_id, current_user.username)
+    if owner:
+        discussion = get_user_discussion(owner, project_id, create_if_missing=False)
+        if discussion and (discussion.metadata or {}).get(PROJECT_KIND_KEY) == "app":
+            return discussion
+
+    # A system (zoo) app's source is admin-only: the studio exposes code, and
+    # non-admins run these apps from the "Running Apps" menu instead.
+    if not bool(getattr(current_user, "is_admin", False)):
+        raise HTTPException(status_code=404, detail="App project not found.")
+
+    owner = _lookup_owner_in_db(project_id)
     if not owner:
         raise HTTPException(status_code=404, detail="App project not found.")
-    discussion = get_user_discussion(owner, project_id, create_if_missing=False)
-    if not discussion or (discussion.metadata or {}).get(PROJECT_KIND_KEY) != "app":
+    zoo_disc = get_user_discussion(owner, project_id, create_if_missing=False)
+    if not zoo_disc:
         raise HTTPException(status_code=404, detail="App project not found.")
-    return discussion
+    return zoo_disc
 
 
 def _load_project_editable(project_id: str, current_user: UserAuthDetails):

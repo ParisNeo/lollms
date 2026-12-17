@@ -115,6 +115,16 @@ function triggerImageUpload() {
     imageInput.value?.click();
 }
 
+/**
+ * Allow a parent composer (e.g. the apps companion) to route pasted/blurted
+ * files through the same upload pipeline as the file picker.
+ */
+function attachFiles(files) {
+    return handleFilesInput(files);
+}
+
+defineExpose({ attachFiles });
+
 async function handleFilesInput(files) {
     if (!files || files.length === 0) return;
     if (!activeDiscussion.value) {

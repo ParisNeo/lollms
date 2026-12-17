@@ -1,10 +1,8 @@
-﻿
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
 import apiClient from '../services/api';
 import { useUiStore } from './ui';
 import { useDataStore } from './data';
-
 /**
  * Apps Studio state.
  *
@@ -23,12 +21,16 @@ import { useDataStore } from './data';
  */
 export const useAppsStore = defineStore('apps', () => {
     const uiStore = useUiStore();
-
-    // â”€â”€ Project list â”€â”€
+    // ── Project list ──
     const apps = ref([]);
     const isLoadingApps = ref(false);
     const activeAppId = ref(null);
 
+    /** Projects the caller can edit (their own user apps). */
+    const ownedApps = computed(() => apps.value.filter(app => (app.source || 'user') !== 'zoo'));
+
+    /** Admin-installed zoo apps (read-only for non-admins). */
+    const zooApps = computed(() => apps.value.filter(app => app.source === 'zoo'));
     // â”€â”€ Active app content â”€â”€
     const activeApp = ref(null);
     const files = ref({});           // path -> content (text files)
@@ -41,7 +43,6 @@ export const useAppsStore = defineStore('apps', () => {
     function _notify(message, type = 'info') {
         uiStore.addNotification(message, type);
     }
-
     /**
      * Encode a relative app path for use inside a `:path` URL segment.
      *
@@ -72,7 +73,6 @@ function _encodePath(path) {
             .map(segment => encodeURIComponent(segment))
             .join('/');
     }
-
     /**
      * Absolute URL of a served app file. Returns the base app URL when no file
      * is given, so callers can build iframe/preview sources easily.
@@ -84,7 +84,6 @@ function _encodePath(path) {
         const cleanPath = path.replace(/^\/+/, '');
         return `${base.replace(/\/+$/, '')}/${cleanPath}`;
     }
-
     /** Best-effort entry document of the active app. */
     function entryUrl(app) {
         if (!app) return '';
@@ -98,8 +97,8 @@ function _encodePath(path) {
         fileList.value = Array.isArray(data.files) ? data.files : [];
         dirtyPaths.value = new Set();
     }
-
     // â”€â”€ Project list â”€â”€
+
     async function fetchApps() {
         isLoadingApps.value = true;
         try {
@@ -161,7 +160,6 @@ function _encodePath(path) {
             throw e;
         }
     }
-
     /**
      * Rename an app in place (the slug is derived by the server unless given).
      *
@@ -192,7 +190,6 @@ function _encodePath(path) {
             throw e;
         }
     }
-
     /**
      * Fork an app into a new project owned by the caller.
      *
@@ -245,8 +242,8 @@ function _encodePath(path) {
             throw e;
         }
     }
-
     // â”€â”€ Active app â”€â”€
+
     async function loadApp(appId) {
         if (!appId) return null;
         activeAppId.value = appId;
@@ -256,6 +253,16 @@ function _encodePath(path) {
             _applyBundle(data);
             return data;
         } catch (e) {
+            // A non-admin opening a system (zoo) app gets 403 from the code
+            // endpoint: that is not an error to shout about, it is the normal
+            // "you may USE this app but not read its source" path.
+            if (e?.response?.status === 403) {
+                activeApp.value = null;
+                files.value = {};
+                fileList.value = [];
+                canEdit.value = false;
+                return 'forbidden';
+            }
             _notify('Could not load the app.', 'error');
             activeApp.value = null;
             return null;
@@ -263,6 +270,16 @@ function _encodePath(path) {
             isLoadingApp.value = false;
         }
     }
+
+    /**
+     * True when the selected project is a system (zoo) app whose code the
+     * caller may not inspect. The backend returns 403 for non-admin code
+     * reads; the list uses this to route to the "Use app" preview instead.
+     */
+    function isSystemApp(app) {
+        return Boolean(app && (app.is_system || app.source === 'zoo'));
+    }
+
 
     function updateFileContent(path, content) {
         if (!path) return;
@@ -394,7 +411,6 @@ function _encodePath(path) {
         if (!activeApp.value) return;
         _mergeListSummary(activeApp.value.id, activeApp.value);
     }
-
     /**
      * Copy the mutable summary fields of an app payload onto its row.
      *
@@ -413,6 +429,7 @@ function _encodePath(path) {
         summary.url = source.url;
     }
     // â”€â”€ Sharing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
     async function fetchShares(appId) {
         const { data } = await apiClient.get(`/api/apps-studio/apps/${appId}/shares`);
         return data;
@@ -449,7 +466,6 @@ function _encodePath(path) {
             throw e;
         }
     }
-
     // ── File versions ───────────────────────────────────────────────────────
     /**
      * Version history of one app file.
@@ -463,7 +479,6 @@ function _encodePath(path) {
         );
         return data;
     }
-
     /** Content of one file version (`version` omitted = the live version). */
     async function fetchFileVersion(appId, path, version = null) {
         const query = version === null || version === undefined ? '' : `?version=${version}`;
@@ -472,7 +487,6 @@ function _encodePath(path) {
         );
         return data;
     }
-
     /** Restore a previous version of one file (recorded as a new version). */
     async function revertFile(appId, path, version) {
         try {
@@ -489,7 +503,6 @@ function _encodePath(path) {
             throw e;
         }
     }
-
     /**
      * Re-read the project from the server.
      *
@@ -503,7 +516,6 @@ function _encodePath(path) {
         if (!target) return null;
         return loadApp(target);
     }
-
     // ── Pre-flight checks ───────────────────────────────────────────────────
     // ── Runtime console ─────────────────────────────────────────────────────
     /**
@@ -527,7 +539,6 @@ function _encodePath(path) {
             return null;
         }
     }
-
     /** Erase the captured console buffer for this app. */
     async function clearConsole(appId = null) {
         const app = appId ? apps.value.find(a => a.id === appId) : activeApp.value;
@@ -543,11 +554,9 @@ function _encodePath(path) {
             return null;
         }
     }
-
     // ── Full-page asset audit ───────────────────────────────────────────────
     const assetReport = ref(null);
     const isAuditingAssets = ref(false);
-
     /**
      * Verify every asset the app would request when opened full-page.
      *
@@ -562,13 +571,10 @@ function _encodePath(path) {
     const companionConfig = ref(null);
     const isLoadingDesign = ref(false);
     const isApplyingTemplate = ref(false);
-
     /** Curated preset combinations offered by the new-app wizard gallery. */
     const templatePresets = computed(() => designCatalog.value?.presets || []);
-
     /** Multi-select build features offered by the new-app wizard. */
     const templateFeatures = computed(() => designCatalog.value?.features || []);
-
     /** Themes, blueprints and device strategies (cached for the session). */
     async function fetchDesignCatalog(force = false) {
         if (designCatalog.value && !force) return designCatalog.value;
@@ -581,7 +587,6 @@ function _encodePath(path) {
             return null;
         }
     }
-
     /** The app's stored design choice plus its companion configuration. */
     async function fetchAppConfig(appId = null) {
         const target = appId || activeAppId.value;
@@ -599,7 +604,6 @@ function _encodePath(path) {
             isLoadingDesign.value = false;
         }
     }
-
     /** Record a design choice without writing any file. */
     async function saveDesignChoice(choice, appId = null) {
         const target = appId || activeAppId.value;
@@ -616,7 +620,6 @@ function _encodePath(path) {
             throw e;
         }
     }
-
     /**
      * Materialise the chosen template into the project.
      *
@@ -648,7 +651,6 @@ function _encodePath(path) {
             isApplyingTemplate.value = false;
         }
     }
-
     /** Update the companion's capabilities, effort level or attached skills. */
     /**
      * Restyle the EXISTING app through the companion, not by overwriting files.
@@ -668,7 +670,6 @@ function _encodePath(path) {
             ? choice.features.filter(Boolean)
             : null;
         if (!target) return null;
-
         // Only the aspects the user actually changed are restated, so the model
         // does not rewrite structure when the intent was "just change colours".
         const parts = [];
@@ -679,11 +680,9 @@ function _encodePath(path) {
             parts.push(`also implement these build features: ${features.join(', ')}`);
         }
         if (parts.length === 0) return null;
-
         const payload = { blueprint, theme, device };
         if (features !== null) payload.features = features;
         await saveDesignChoice(payload, target);
-
         return (
             `Restyle this app without changing what it does: ${parts.join('; ')}. `
             + 'Reuse the design tokens already defined at the top of the stylesheet '
@@ -736,11 +735,9 @@ function _encodePath(path) {
             isAuditingAssets.value = false;
         }
     }
-
     // ── Pre-flight checks ───────────────────────────────────────────────────
     const testReport = ref(null);
     const isTesting = ref(false);
-
     /** Run the server's static validation pass over the app bundle. */
     async function testApp(appId = null) {
         const target = appId || activeAppId.value;
@@ -763,7 +760,6 @@ function _encodePath(path) {
             isTesting.value = false;
         }
     }
-
     // ── Publishing ──────────────────────────────────────────────────────────
     const publishState = ref({ published: false, public: false, can_publish: false, db_app_id: null });
     const isPublishing = ref(false);
@@ -780,7 +776,6 @@ function _encodePath(path) {
             return null;
         }
     }
-
     /**
      * Publish (or re-publish) the app into the platform registry.
      *
@@ -834,7 +829,6 @@ function _encodePath(path) {
             isPublishing.value = false;
         }
     }
-
     /**
      * Download the app as a self-contained FastAPI project.
      * The server streams a ZIP; save it through an object URL so the download
@@ -849,7 +843,6 @@ function _encodePath(path) {
             const disposition = response.headers['content-disposition'] || '';
             const match = disposition.match(/filename="?([^";]+)"?/);
             const filename = match ? match[1] : 'app-standalone.zip';
-
             const url = URL.createObjectURL(new Blob([response.data], { type: 'application/zip' }));
             const link = document.createElement('a');
             link.href = url;
@@ -864,11 +857,10 @@ function _encodePath(path) {
             throw e;
         }
     }
-
     return {
-        apps, isLoadingApps, activeAppId,
+        apps, ownedApps, zooApps, isLoadingApps, activeAppId,
         activeApp, files, fileList, canEdit, isLoadingApp, dirtyPaths, isSaving,
-        serveUrl, entryUrl,
+        serveUrl, entryUrl, isSystemApp,
         fetchApps, createApp, deleteApp, renameApp, duplicateApp,
         loadApp, refreshFiles, updateFileContent, isDirty,
         saveFile, saveAllDirty, createFile, deleteFile, uploadAsset,
