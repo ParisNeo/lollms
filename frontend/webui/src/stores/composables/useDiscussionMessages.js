@@ -257,14 +257,36 @@ export function useDiscussionMessages(state, stores, getActions) {
         try {
             const formData = new FormData();
             formData.append('file', file);
-            const response = await apiClient.post(`/api/discussions/${currentDiscussionId.value}/images`, formData);
+            // `apiClient` defaults to `Content-Type: application/json`; that
+            // default survives a per-request `undefined`, which serializes the
+            // FormData as JSON and makes FastAPI answer 422. Deleting the header
+            // lets axios detect the FormData body and write the multipart
+            // Content-Type *with its boundary*.
+            const response = await apiClient.post(
+                `/api/discussions/${currentDiscussionId.value}/images`,
+                formData,
+                {
+                    headers: { 'Content-Type': undefined },
+                    transformRequest: [(data, headers) => {
+                        delete headers['Content-Type'];
+                        return data;
+                    }],
+                }
+            );
             if (state.discussions.value[currentDiscussionId.value]) {
                 Object.assign(state.discussions.value[currentDiscussionId.value], response.data);
             }
             await getActions().fetchContextStatus(currentDiscussionId.value);
             const message = file.type === 'application/pdf' ? 'PDF pages added as images.' : 'Image added.';
             uiStore.addNotification(message, 'success');
-        } catch(error) { uiStore.addNotification('Failed to add file.', 'error'); }
+        } catch(error) {
+            const detail = error?.response?.data?.detail;
+            const reason = typeof detail === 'string' ? detail : '';
+            uiStore.addNotification(
+                reason ? `Failed to add file: ${reason}` : 'Failed to add file.',
+                'error'
+            );
+        }
     }
 
     async function deleteAllDiscussionImages() {

@@ -55,7 +55,7 @@ const { skills } = storeToRefs(skillsStore);
 const activeDiscussion = computed(() => dStoreRefs.activeDiscussion?.value || null);
 const activeDiscussionArtefacts = computed(() => dStoreRefs.activeDiscussionArtefacts?.value || []);
 
-// ── Menu state ──────────────────────────────────────────────────────────────
+// -- Menu state --------------------------------------------------------------
 const isOpen = ref(false);
 const menuRef = ref(null);
 const rootRef = ref(null);
@@ -100,7 +100,7 @@ function refreshLists() {
     }
 }
 
-// ── Uploads (same path as ChatInput.handleFilesInput) ───────────────────────
+// -- Uploads (same path as ChatInput.handleFilesInput) -----------------------
 const fileInput = ref(null);
 const imageInput = ref(null);
 // ChatInput's default ingestion mode for the generic document file-input.
@@ -168,7 +168,7 @@ async function handleImageUpload(event) {
     await handleFilesInput(files);
 }
 
-// ── Internet / manual artefact (same modals as ChatInput) ───────────────────
+// -- Internet / manual artefact (same modals as ChatInput) -------------------
 function handleImportFromInternet() {
     if (!props.discussionId) {
         uiStore.addNotification('Please start a discussion first.', 'warning');
@@ -187,7 +187,7 @@ function handleCreateManualArtefact() {
     closeMenu();
 }
 
-// ── RAG datastores (mirrors ChatInput.ragStoreSelection / toggleRagStore) ───
+// -- RAG datastores (mirrors ChatInput.ragStoreSelection / toggleRagStore) ---
 const ragStoreSelection = computed({
     get: () => activeDiscussion.value?.rag_datastore_ids || [],
     set: (newIds) => {
@@ -230,7 +230,7 @@ async function handleOpenCreateDatastoreModal() {
     closeMenu();
 }
 
-// ── Skills (mirrors ChatInput.handleToggleSkillInDiscussion) ────────────────
+// -- Skills (mirrors ChatInput.handleToggleSkillInDiscussion) ----------------
 function isSkillActiveInContext(skill) {
     if (!skill) return false;
     const inArtefacts = (activeDiscussionArtefacts.value || []).some(
@@ -276,7 +276,7 @@ async function handleToggleSkillInDiscussion(skill) {
     emit('attached');
 }
 
-// ── Notes (mirrors ChatInput.handleToggleNoteInDiscussion) ──────────────────
+// -- Notes (mirrors ChatInput.handleToggleNoteInDiscussion) ------------------
 function isNoteActiveInContext(note) {
     if (!note || !activeDiscussionArtefacts.value) return false;
     return activeDiscussionArtefacts.value.some(
@@ -315,7 +315,7 @@ async function handleToggleNoteInDiscussion(note) {
     emit('attached');
 }
 
-// ── MCP tools (mirrors ChatInput.selectedMcps / toggleMcpSelection) ─────────
+// -- MCP tools (mirrors ChatInput.selectedMcps / toggleMcpSelection) ---------
 const allAvailableMcps = computed(() => [
     ...(userMcps.value || []),
     ...(systemMcps.value || []),
@@ -353,7 +353,7 @@ function isMcpSelected(mcp) {
     );
 }
 
-// ── Search filters ──────────────────────────────────────────────────────────
+// -- Search filters ----------------------------------------------------------
 const noteSearchTerm = ref('');
 const skillSearchTerm = ref('');
 const mcpSearchTerm = ref('');
@@ -405,7 +405,7 @@ const filteredSystemMcps = computed(() => {
     );
 });
 
-// ── Outside click / Escape ──────────────────────────────────────────────────
+// -- Outside click / Escape --------------------------------------------------
 function handleOutsideClick(event) {
     if (!isOpen.value) return;
     if (rootRef.value && !rootRef.value.contains(event.target)) {
@@ -493,7 +493,7 @@ onUnmounted(() => {
                     @click="selectTab('attach')"
                     class="attach-tab"
                     :class="activeTab === 'attach' ? 'attach-tab--active' : ''"
-                >📎 Attach</button>
+                > Attach</button>
                 <button
                     type="button"
                     @click="selectTab('context')"
@@ -556,7 +556,7 @@ onUnmounted(() => {
                     </div>
                     <p v-if="isUploading" class="attach-muted flex items-center gap-1.5">
                         <span class="attach-spinner"></span>
-                        Uploading…
+                        Uploading...
                     </p>
                 </template>
 
@@ -591,7 +591,7 @@ onUnmounted(() => {
                 <!-- Tab: Skills -->
                 <template v-else-if="activeTab === 'skills'">
                     <div class="attach-search">
-                        <input v-model="skillSearchTerm" type="text" placeholder="Filter skills…" class="input-field !py-1 !text-[10px] w-full" />
+                        <input v-model="skillSearchTerm" type="text" placeholder="Filter skills..." class="input-field !py-1 !text-[10px] w-full" />
                     </div>
                     <button
                         v-for="skill in filteredSkills"
@@ -616,7 +616,7 @@ onUnmounted(() => {
                 <!-- Tab: Notes -->
                 <template v-else-if="activeTab === 'notes'">
                     <div class="attach-search">
-                        <input v-model="noteSearchTerm" type="text" placeholder="Filter notes…" class="input-field !py-1 !text-[10px] w-full" />
+                        <input v-model="noteSearchTerm" type="text" placeholder="Filter notes..." class="input-field !py-1 !text-[10px] w-full" />
                     </div>
                     <button
                         v-for="note in filteredNotes"
@@ -642,7 +642,7 @@ onUnmounted(() => {
                 <!-- Tab: MCP tools -->
                 <template v-else-if="activeTab === 'tools'">
                     <div class="attach-search">
-                        <input v-model="mcpSearchTerm" type="text" placeholder="Filter MCPs…" class="input-field !py-1 !text-[10px] w-full" />
+                        <input v-model="mcpSearchTerm" type="text" placeholder="Filter MCPs..." class="input-field !py-1 !text-[10px] w-full" />
                     </div>
 
                     <div v-if="filteredPersonalMcps.length > 0" class="space-y-1">

@@ -32,6 +32,8 @@ import IconThinking from '../../assets/icons/IconThinking.vue';
 import IconChevronRight from '../../assets/icons/IconChevronRight.vue';
 import IconCopy from '../../assets/icons/IconCopy.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
+import IconPencil from '../../assets/icons/IconPencil.vue';
+import IconPhoto from '../../assets/icons/IconPhoto.vue';
 import CompanionAttachMenu from './CompanionAttachMenu.vue';
 
 // Assistant content arrives interleaved with Lollms protocol tags. The parser
@@ -58,7 +60,17 @@ const skillsStore = useSkillsStore();
 const uiStore = useUiStore();
 
 const { activeAppId, activeApp, files, fileList, canEdit } = storeToRefs(appsStore);
-const { messages, generationInProgress } = storeToRefs(discussionsStore);
+const { messages: storeMessages, generationInProgress, currentDiscussionId } = storeToRefs(discussionsStore);
+/**
+ * Render-safe view of the discussion.
+ *
+ * The store array is hydrated from the server and can briefly hold holes /
+ * `undefined` entries (optimistic appends, aborted streams, branch pruning).
+ * The template must never dereference those, so non-objects are dropped here.
+ */
+const messages = computed(() => (storeMessages.value || []).filter(
+    msg => msg && typeof msg === 'object',
+));
 const {
     designCatalog, designChoice, companionConfig,
     isLoadingDesign, isApplyingTemplate,
@@ -72,9 +84,10 @@ const isOpen = computed({
 
 const activeTab = ref('chat');
 
-// ── Chat ────────────────────────────────────────────────────────────────────
+// -- Chat --------------------------------------------------------------------
 const prompt = ref('');
 const isSending = ref(false);
+const isPastingImage = ref(false);
 const chatScroll = ref(null);
 const changedPaths = ref([]);
 
@@ -112,18 +125,15 @@ function thoughtPreview(text) {
         .split('\n')
         .map(entry => entry.trim())
         .find(Boolean) || '';
-    return line.length > 70 ? `${line.slice(0, 70)}…` : line;
+    return line.length > 70 ? `${line.slice(0, 70)}...` : line;
 }
 
-// ── Attachments ─────────────────────────────────────────────────────────────
+// -- Attachments -------------------------------------------------------------
 // Attaching files, images, datastores, skills, notes and MCP tools is delegated
 // to `CompanionAttachMenu`, which mirrors the main composer's ingest popover
 // against the app's own discussion. The composer therefore ships no per-message
 // effort control: the companion effort saved in the Design tab is applied
 // server-side on every app turn, so a second control here could only fight it.
-function handleAttached() {
-    emit('refresh');
-}
 
 /**
  * What the mascot is doing right now, which drives its animation:
@@ -135,20 +145,229 @@ const mascotMood = computed(() => {
     return 'idle';
 });
 
+const hasActiveApp = computed(() => Boolean(activeAppId.value));
+
 const MASCOT_HINTS = {
     idle: 'Ask me for a change',
-    thinking: 'Thinking it through…',
+    thinking: 'Thinking it through...',
     reading: 'Browsing the timeline',
 };
 
 const mascotHint = computed(() => MASCOT_HINTS[mascotMood.value]);
 
-// ── Clipboard ───────────────────────────────────────────────────────────────
+// -- Clipboard ---------------------------------------------------------------
 /** Message id that was most recently copied, so its button can confirm. */
 const copiedMessageId = ref(null);
 const isCopyingDiscussion = ref(false);
 const isClearingDiscussion = ref(false);
 let copiedTimer = null;
+
+// ?-? Message actions: edit / delete / regenerate ?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?
+/** Id of the message currently being edited in place (null = editor closed). */
+const editingMessageId = ref(null);
+const editingDraft = ref('');
+const isDeletingMessage = ref(false);
+const regeneratingMessageId = ref(null);
+/** Image pasted into the composer, waiting to be sent with the next turn. */
+const pastedImage = ref(null);
+/** True while a pasted image is being uploaded into the discussion. */
+const isUploadingPastedImage = ref(false);
+
+function clearPastedImage() {
+    pastedImage.value = null;
+}
+const composerEl = ref(null);
+
+const canMutateDiscussion = computed(() => Boolean(props.canChat - true));
+
+/** Ceiling for a pasted image; the discussion upload endpoint enforces its own. */
+const MAX_PASTED_IMAGE_BYTES = 8_000_000;
+function startEditing(message) {
+    if (!canMutateDiscussion.value || !message || message.sender_type !== 'user') return;
+    editingMessageId.value = message.id;
+    editingDraft.value = message.content || '';
+    nextTick(() => {
+        const node = document.querySelector(`[data-edit-input="${message.id}"]`);
+        if (node && typeof node.focus === 'function') node.focus();
+    });
+}
+
+function cancelEditing() {
+    editingMessageId.value = null;
+    editingDraft.value = '';
+}
+
+/** Persist an edited user turn, then rebuild the local list. */
+async function saveEdit(message) {
+    const appId = activeAppId.value;
+    const content = editingDraft.value.trim();
+    if (!appId || !message || !content || isSending.value) return;
+
+    isSending.value = true;
+    try {
+        await discussionsStore.saveMessageChanges({
+            messageId: message.id,
+            newContent: content,
+        });
+        editingMessageId.value = null;
+        editingDraft.value = '';
+        await reloadMessages();
+        emit('refresh');
+    } catch (e) {
+        uiStore.addNotification('Could not save this message.', 'error');
+    } finally {
+        isSending.value = false;
+    }
+}
+
+/** Delete a single turn (the backend removes its descendants too). */
+async function deleteMessage(message) {
+    const appId = activeAppId.value;
+    if (!appId || !message || isDeletingMessage.value) return;
+    const result = await uiStore.showConfirmation({
+        title: 'Delete this message?',
+        message: 'This message and every reply that follows it will be removed. Your app files are untouched.',
+        confirmText: 'Delete',
+    });
+    const confirmed = typeof result === 'boolean' ? result : Boolean(result?.confirmed);
+    if (!confirmed) return;
+
+    isDeletingMessage.value = true;
+    try {
+        // The store deletes against `currentDiscussionId`, which a foreign chat
+        // may still own. Re-bind the app's own discussion before mutating.
+        if (discussionsStore.currentDiscussionId !== appId) {
+            await discussionsStore.selectDiscussion(appId, null, true);
+        }
+        await discussionsStore.deleteMessage({ messageId: message.id });
+        await reloadMessages();
+    } catch (e) {
+        uiStore.addNotification(
+            e?.message ? `Could not delete this message: ${e.message}` : 'Could not delete this message.',
+            'error'
+        );
+    } finally {
+        isDeletingMessage.value = false;
+    }
+}
+
+/**
+ * Re-run generation from a user turn: the assistant replies below that turn
+ * are dropped server-side, then the turn is re-sent through the normal pipeline.
+ */
+async function regenerateFrom(message) {
+    const appId = activeAppId.value;
+    if (!appId || !message || isGenerating.value || regeneratingMessageId.value) return;
+    if (message.sender_type !== 'user') return;
+
+    regeneratingMessageId.value = message.id;
+    try {
+        if (discussionsStore.currentDiscussionId !== appId) {
+            await discussionsStore.selectDiscussion(appId, null, true);
+        }
+        await discussionsStore.deleteMessage({ messageId: message.id });
+        await reloadMessages();
+        await sendPrompt(message.content || '', { skipClear: true });
+    } catch (e) {
+        uiStore.addNotification('Could not regenerate from this message.', 'error');
+    } finally {
+        regeneratingMessageId.value = null;
+    }
+}
+
+/** Snapshot the app files right after a generation, so the diff can be shown. */
+/** True while the app's discussion is being fetched from the server. */
+const isLoadingDiscussion = ref(false);
+
+/** Guards against a double-invocation (rapid click, re-render) resending twice. */
+const isResending = ref(false);
+
+
+/**
+ * Answer one of the user's own messages again.
+ *
+ * This is a RESEND, not a new turn: the store's `is_resend` + `parent_message_id`
+ * contract re-runs generation under the existing user bubble without appending
+ * a second copy (the duplicate-bubble bug) and without inserting another row
+ * server-side. Passing the anchor is what makes the assistant reply land under
+ * the right message; without it the turn is orphaned and the model silently
+ * never answers.
+ */
+async function resendMessage(message) {
+    if (!message || isGenerating.value || isResending.value) return;
+    if (message.sender_type !== 'user') return;
+    const text = String(message.content || '').trim();
+    if (!text) return;
+    isResending.value = true;
+    try {
+        await ensureDiscussion();
+        await sendPrompt(text, { skipClear: true, isResend: true, anchorId: message.id });
+    } finally {
+        isResending.value = false;
+    }
+}
+
+
+async function reloadMessages() {
+    const appId = activeAppId.value;
+    if (!appId) return;
+    isLoadingDiscussion.value = true;
+    try {
+        await discussionsStore.loadDiscussion(appId);
+    } catch (e) {
+        // The store already surfaced the failure.
+    } finally {
+        isLoadingDiscussion.value = false;
+    }
+}
+
+// ?-? Pasted images ?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?
+
+function _readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read the pasted image.'));
+        reader.readAsDataURL(file);
+    });
+}
+
+/**
+ * Accept an image file (paste, drop or picker) as a pending composer attachment.
+ *
+ * The file is uploaded into the app's discussion through the SAME call the
+ * attach menu uses, so the turn references an attachment the discussion owns
+ * instead of an inline data: URL the backend would reject.
+ */
+async function acceptImageFile(file) {
+    if (!file || !String(file.type || '').startsWith('image/')) return;
+    if (file.size > MAX_PASTED_IMAGE_BYTES) {
+        uiStore.addNotification('That image is too large.', 'error');
+        return;
+    }
+    if (isUploadingPastedImage.value) return;
+    isUploadingPastedImage.value = true;
+    try {
+        const record = await discussionsStore.uploadDiscussionImage(file);
+        // The discussion now owns the image: the turn only references its id, so
+        // the data URL is used for the local thumbnail and NEVER sent to the LLM.
+        pastedImage.value = {
+            name: record?.filename || file.name || 'pasted-image.png',
+            type: file.type,
+            dataUrl: await _readFileAsDataUrl(file),
+            uploaded: record,
+        };
+        uiStore.addNotification('Image attached to the next message.', 'success');
+    } catch (e) {
+        pastedImage.value = null;
+        uiStore.addNotification(
+            e?.message ? `Could not attach that image: ${e.message}` : 'Could not attach that image.',
+            'error'
+        );
+    } finally {
+        isUploadingPastedImage.value = false;
+    }
+}
 
 /**
  * Copy text, preferring the async Clipboard API.
@@ -157,7 +376,7 @@ let copiedTimer = null;
  * fallback is what keeps this working over plain http (a real deployment case).
  */
 async function copyToClipboard(text) {
-    const value = String(text ?? '');
+    const value = String(text - '');
     if (!value) return false;
     try {
         if (navigator.clipboard?.writeText) {
@@ -270,7 +489,12 @@ async function ensureDiscussion() {
     if (!id) return;
     // The app's discussion is tagged `app_project_kind`, so it never appears in
     // the normal chat list while the full generation pipeline stays available.
-    await discussionsStore.selectDiscussion(id, null, true);
+    isLoadingDiscussion.value = true;
+    try {
+        await discussionsStore.selectDiscussion(id, null, true);
+    } finally {
+        isLoadingDiscussion.value = false;
+    }
 }
 
 function _versionSnapshot() {
@@ -281,12 +505,80 @@ function _versionSnapshot() {
     return snapshot;
 }
 
-async function sendPrompt() {
-    const text = prompt.value.trim();
+/**
+ * Clipboard paste on the composer.
+ *
+ * A pasted image is uploaded through the discussion-images endpoint (the same
+ * one the attach menu uses) so it becomes a real attachment on the app's own
+ * discussion. Inlining it as a `data:` markdown URL does not work: the server
+ * refuses that payload ("This build cannot accept a pasted image.").
+ */
+/** The attach menu added an attachment to the discussion: refresh the app. */
+function handleAttached() {
+    emit('refresh');
+}
+
+async function handleComposerPaste(event) {
+    const items = event?.clipboardData?.items || [];
+    for (const item of items) {
+        if (item.kind !== 'file' || !String(item.type || '').startsWith('image/')) continue;
+        const file = item.getAsFile();
+        if (!file) continue;
+        event.preventDefault();
+        await _uploadPastedImage(file);
+        return;
+    }
+}
+
+/** Upload a pasted image into the active app discussion. */
+async function _uploadPastedImage(file) {
+    if (file.size > MAX_PASTED_IMAGE_BYTES) {
+        uiStore.addNotification('That image is too large (max ~1.5 MB).', 'error');
+        return;
+    }
+    const appId = activeAppId.value;
+    if (!appId) return;
+    isUploadingPastedImage.value = true;
+    try {
+        // Show the pending thumbnail immediately: the data URL is local, so the
+        // user gets instant feedback while the upload runs in the background.
+        pastedImage.value = {
+            name: file.name || 'pasted-image.png',
+            dataUrl: await _readFileAsDataUrl(file),
+        };
+        // Do NOT force-reload the discussion here: `ensureDiscussion()` calls
+        // `selectDiscussion(..., true)` which rebinds and wipes the rendered
+        // messages. Only bind it when the store has none yet.
+        if (!discussionsStore.currentDiscussionId) await ensureDiscussion();
+        await discussionsStore.uploadDiscussionImage(file);
+        uiStore.addNotification('Image attached - it will be sent with your next message.', 'success');
+    } catch (e) {
+        pastedImage.value = null;
+        uiStore.addNotification(
+            e?.message ? `Could not attach that image: ${e.message}` : 'Could not attach that image.',
+            'error',
+        );
+    } finally {
+        isUploadingPastedImage.value = false;
+    }
+}
+
+async function sendPrompt(forcedText = null, options = {}) {
+    const rawText = forcedText === null ? prompt.value : String(forcedText - '');
+    const text = rawText.trim();
     const appId = activeAppId.value;
     if (!text || !appId || isGenerating.value) return;
 
+    // The store resolves the target discussion from `currentDiscussionId`, which
+    // a foreign chat may still own (the panel stays mounted across navigation).
+    // Without this rebind the prompt is delivered to that other chat: the app's
+    // companion shows no reply and the model appears to never answer.
+    if (discussionsStore.currentDiscussionId !== appId) {
+        await ensureDiscussion();
+    }
+
     prompt.value = '';
+    pastedImage.value = null;
     isSending.value = true;
     changedPaths.value = [];
     await scrollChatToBottom();
@@ -296,12 +588,18 @@ async function sendPrompt() {
         // No thinking override is sent: `sendMessage()` then falls back to the
         // user's global thinking settings, and the companion effort level saved
         // in the Design tab is applied by the backend on every app turn.
-        const payload = { prompt: text };
+        // `is_resend` tells the store NOT to append a second local user bubble:
+        // the turn being resent already exists in the transcript, so only the
+        // assistant reply is new. Without it the panel shows the same prompt
+        // twice and both copies get persisted server-side.
+        const payload = options.isResend
+            ? { prompt: text, is_resend: true, parent_message_id: options.anchorId || null }
+            : { prompt: text };
         await discussionsStore.sendMessage(payload);
         // `sendMessage()` resolves when the request has been accepted, not when
         // the assistant finished writing: generation usually continues as a
         // background task. Every completion therefore goes through the
-        // `isGenerating` falling-edge watcher below — this call only covers the
+        // `isGenerating` falling-edge watcher below - this call only covers the
         // case where the request produced no background task at all.
         if (!generationInProgress?.value) await syncAfterGeneration(appId);
     } catch (e) {
@@ -320,7 +618,7 @@ const generationSnapshot = ref(null);
  * Re-read the project once the assistant has written to it.
  *
  * The assistant edits through the artefact system, so the store's snapshot is
- * stale until the bundle is fetched again — that single reload is what makes
+ * stale until the bundle is fetched again - that single reload is what makes
  * the editor, the file list and the preview reflect the new code.
  */
 async function syncAfterGeneration(appId = activeAppId.value) {
@@ -345,7 +643,7 @@ async function stopGeneration() {
     }
 }
 
-// ── Versions ────────────────────────────────────────────────────────────────
+// -- Versions ----------------------------------------------------------------
 const versionPath = ref('');
 const versions = ref([]);
 const isLoadingVersions = ref(false);
@@ -354,7 +652,7 @@ const versionContent = ref('');
 const isLoadingVersionContent = ref(false);
 const isReverting = ref(false);
 
-const currentContent = computed(() => files.value[versionPath.value] ?? '');
+const currentContent = computed(() => files.value[versionPath.value] - '');
 
 /** What restoring the selected version would change in the live file. */
 const diff = computed(() => {
@@ -368,8 +666,8 @@ const diff = computed(() => {
  * to be a full LCS alignment.
  */
 function computeDiff(before, after) {
-    const oldLines = String(before ?? '').split('\n');
-    const newLines = String(after ?? '').split('\n');
+    const oldLines = String(before - '').split('\n');
+    const newLines = String(after - '').split('\n');
 
     let start = 0;
     while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) {
@@ -405,7 +703,7 @@ async function loadVersions(path = versionPath.value) {
         versions.value = Array.isArray(data?.versions) ? data.versions : [];
     } catch (e) {
         versions.value = [];
-        uiStore.addNotification('Could not load this file’s versions.', 'error');
+        uiStore.addNotification('Could not load this file's versions.', 'error');
     } finally {
         isLoadingVersions.value = false;
     }
@@ -418,7 +716,7 @@ async function previewVersion(entry) {
     isLoadingVersionContent.value = true;
     try {
         const data = await appsStore.fetchFileVersion(appId, versionPath.value, entry.version);
-        versionContent.value = data?.content ?? '';
+        versionContent.value = data?.content - '';
     } catch (e) {
         versionContent.value = '';
         uiStore.addNotification(`Could not load version ${entry.version}.`, 'error');
@@ -464,15 +762,15 @@ function _defaultVersionPath() {
 const versionableFiles = computed(() => (fileList.value || []).filter(item => !item.binary));
 
 function _formatVersionDate(value) {
-    if (!value) return '—';
+    if (!value) return '-';
     const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return '—';
+    if (Number.isNaN(date.getTime())) return '-';
     return date.toLocaleString(undefined, {
         month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
     });
 }
 
-// ── Design template + companion configuration ───────────────────────────────
+// -- Design template + companion configuration -------------------------------
 const CAPABILITY_LABELS = {
     backend: { label: 'Backend', hint: 'Give the app a real SQLite database.' },
     multi_file: { label: 'Multi-file', hint: 'Split code into logical files.' },
@@ -507,7 +805,7 @@ const selectedTheme = computed(
 );
 
 const capabilities = computed(() => companionConfig.value?.capabilities || {});
-const companionEffort = computed(() => companionConfig.value?.effort ?? null);
+const companionEffort = computed(() => companionConfig.value?.effort - null);
 const attachedSkillNames = computed(() => companionConfig.value?.skills || []);
 
 const attachedSkills = computed(() =>
@@ -543,7 +841,7 @@ async function loadDesignPanel() {
 async function saveDesign() {
     try {
         await appsStore.saveDesignChoice({ ...draftDesign.value });
-        uiStore.addNotification('Design saved — it applies from the next message.', 'success');
+        uiStore.addNotification('Design saved - it applies from the next message.', 'success');
     } catch (e) {
         // The store already surfaced the failure.
     }
@@ -609,7 +907,7 @@ async function toggleSkill(skillName) {
     }
 }
 
-// ── Lifecycle ───────────────────────────────────────────────────────────────
+// -- Lifecycle ---------------------------------------------------------------
 watch(
     () => props.open,
     async (open) => {
@@ -675,9 +973,9 @@ function openVersionsFor(path) {
 </script>
 
 <template>
-    <!-- ── LAUNCHER: animated mascot ── -->
+    <!-- -- LAUNCHER: animated mascot -- -->
     <button
-        v-if="!props.open"
+        v-if="!props.open && hasActiveApp"
         @click="isOpen = true"
         class="companion-launcher group"
         :class="`is-${mascotMood}`"
@@ -745,10 +1043,10 @@ function openVersionsFor(path) {
         <span class="companion-badge" v-if="changedPaths.length">{{ changedPaths.length }}</span>
     </button>
 
-    <!-- ── OVERLAY ── -->
+    <!-- -- OVERLAY -- -->
     <div
-        v-else
-        class="companion-panel fixed bottom-3 right-3 z-40 w-[min(94vw,470px)] h-[min(80vh,660px)] flex flex-col rounded-2xl border border-border-main bg-bg-card shadow-2xl overflow-hidden"
+        v-else-if="hasActiveApp"
+        class="companion-panel fixed bottom-3 right-3 z-40 w-[min(94vw,470px)] h-[min(80vh,660px)] flex flex-col rounded-2xl border border-border-main bg-bg-card shadow-2xl overflow-visible"
     >
         <!-- Header -->
         <div class="shrink-0 flex items-center justify-between gap-2 px-2.5 py-2 border-b border-border-main bg-gradient-to-r from-blue-500/10 via-indigo-500/10 to-transparent">
@@ -820,12 +1118,19 @@ function openVersionsFor(path) {
                     <IconXMark class="w-4 h-4" />
                 </button>
             </div>
+
         </div>
 
-        <!-- Chat tab -->
+        <!-- Composer -->
         <div v-if="activeTab === 'chat'" class="grow flex flex-col min-h-0">
             <div ref="chatScroll" class="grow overflow-y-auto p-3 space-y-2 custom-scrollbar">
-                <div v-if="messages.length === 0" class="text-center py-8 space-y-2">
+                <!-- Loading the app's discussion: spinner instead of a flash of empty state. -->
+    <div v-if="isLoadingDiscussion" class="flex flex-col items-center justify-center gap-2 py-10 text-gray-400">
+        <IconAnimateSpin class="w-5 h-5 animate-spin text-blue-500" />
+        <span class="text-[11px] italic">Loading the conversation...</span>
+    </div>
+
+    <div v-else-if="messages.length === 0" class="text-center py-8 space-y-2">
                     <svg class="w-10 h-10 mx-auto opacity-30" viewBox="0 0 64 64" aria-hidden="true">
                         <rect x="12" y="16" width="40" height="34" rx="13" fill="currentColor" />
                         <rect x="18" y="24" width="28" height="17" rx="8.5" fill="#0b1220" opacity="0.85" />
@@ -833,7 +1138,7 @@ function openVersionsFor(path) {
                         <rect x="35.5" y="29" width="4" height="7" rx="2" fill="#7dd3fc" />
                     </svg>
                     <p class="text-[11px] text-gray-400 italic leading-relaxed px-6">
-                        Hi! I'm your companion. Ask me to build or change this app — every edit
+                        Hi! I'm your companion. Ask me to build or change this app - every edit
                         I make lands in the <strong>Versions</strong> tab.
                     </p>
                 </div>
@@ -850,8 +1155,31 @@ function openVersionsFor(path) {
                             ? 'bg-blue-600 text-white rounded-br-sm'
                             : 'bg-gray-100 dark:bg-gray-800 text-gray-800 dark:text-gray-200 rounded-bl-sm'"
                     >
-                        <!-- User turn: verbatim text, never parsed -->
-                        <p v-if="msg.sender_type === 'user'" class="whitespace-pre-wrap">{{ msg.content }}</p>
+                        <!-- User turn: verbatim text, never parsed. While edited
+                             the bubble becomes a textarea with Save / Cancel. -->
+                        <template v-if="msg.sender_type === 'user'">
+                            <div v-if="editingMessageId === msg.id" class="space-y-1">
+                                <textarea
+                                    v-model="editingDraft"
+                                    rows="3"
+                                    class="w-full rounded-lg bg-white/95 text-gray-800 text-[11px] leading-relaxed p-1.5 resize-none focus:outline-none focus:ring-2 focus:ring-blue-400"
+                                    @keydown.enter.exact.prevent="commitEditing(msg)"
+                                    @keydown.esc.prevent="cancelEditing"
+                                ></textarea>
+                                <div class="flex items-center gap-1 justify-end">
+                                    <button
+                                        @click="cancelEditing"
+                                        class="px-1.5 py-0.5 rounded text-[8px] font-black uppercase tracking-wider text-gray-500 hover:text-gray-800 dark:hover:text-gray-200"
+                                    >Cancel</button>
+                                    <button
+                                        @click="commitEditing(msg)"
+                                        :disabled="!editingDraft.trim()"
+                                        class="px-1.5 py-0.5 rounded bg-white text-blue-700 text-[8px] font-black uppercase tracking-wider disabled:opacity-40"
+                                    >Save</button>
+                                </div>
+                            </div>
+                            <p v-else class="whitespace-pre-wrap">{{ msg.content }}</p>
+                        </template>
 
                         <!-- Assistant turn: reasoning + protocol tags collapsed, rounds as dividers -->
                         <template v-else>
@@ -905,16 +1233,67 @@ function openVersionsFor(path) {
                         </template>
                     </div>
 
-                    <!-- Copy this turn. Kept outside the bubble so it never lands
-                         in the copied text and stays reachable on user turns too. -->
-                    <button
-                        @click="copyMessage(msg)"
-                        class="mt-0.5 px-1 py-0.5 rounded text-[8px] font-black uppercase tracking-wider text-gray-400 hover:text-blue-600 dark:hover:text-blue-300 transition-colors inline-flex items-center gap-1"
-                        :title="copiedMessageId === msg.id ? 'Copied' : 'Copy this message'"
-                    >
-                        <IconCopy class="w-2.5 h-2.5" />
-                        <span>{{ copiedMessageId === msg.id ? 'Copied' : 'Copy' }}</span>
-                    </button>
+                    <!-- Per-turn actions. Kept outside the bubble so they never
+                         land in the copied text and stay reachable on both roles. -->
+                    <div class="mt-0.5 flex items-center gap-0.5 flex-wrap">
+                        <button
+                            @click="copyMessage(msg)"
+                            class="px-1 py-0.5 rounded text-[8px] font-black uppercase tracking-wider text-gray-400 hover:text-blue-600 dark:hover:text-blue-300 transition-colors inline-flex items-center gap-1"
+                            :title="copiedMessageId === msg.id ? 'Copied' : 'Copy this message'"
+                        >
+                            <IconCopy class="w-2.5 h-2.5" />
+                            <span>{{ copiedMessageId === msg.id ? 'Copied' : 'Copy' }}</span>
+                        </button>
+
+                        <!-- Edit the prompt in place: the composer stays free
+                             and the bubble turns into a textarea. -->
+                        <button
+                            v-if="msg.sender_type === 'user' && editingMessageId !== msg.id"
+                            @click="startEditing(msg)"
+                            :disabled="isGenerating"
+                            class="px-1 py-0.5 rounded text-[8px] font-black uppercase tracking-wider text-gray-400 hover:text-amber-600 dark:hover:text-amber-400 transition-colors disabled:opacity-30 inline-flex items-center gap-1"
+                            title="Edit this message"
+                        >
+                            <IconPencil class="w-2.5 h-2.5" />
+                            <span>Edit</span>
+                        </button>
+
+                        <!-- Send this user prompt again as a new turn. -->
+                        <button
+                            v-if="msg.sender_type === 'user'"
+                            @click="resendMessage(msg)"
+                            :disabled="isGenerating || isResending"
+                            class="px-1 py-0.5 rounded text-[8px] font-black uppercase tracking-wider text-gray-400 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors disabled:opacity-30 inline-flex items-center gap-1"
+                            title="Send this message again"
+                        >
+                            <IconArrowPath class="w-2.5 h-2.5" />
+                            <span>Resend</span>
+                        </button>
+
+                        <!-- Redo an assistant turn: the old answer is removed
+                             and the prompt right before it is sent again. -->
+                        <button
+                            v-if="msg.sender_type !== 'user'"
+                            @click="regenerateFrom(msg)"
+                            :disabled="isGenerating || Boolean(regeneratingMessageId)"
+                            class="px-1 py-0.5 rounded text-[8px] font-black uppercase tracking-wider text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors disabled:opacity-30 inline-flex items-center gap-1"
+                            title="Answer this prompt again"
+                        >
+                            <IconAnimateSpin v-if="regeneratingMessageId === msg.id" class="w-2.5 h-2.5 animate-spin" />
+                            <IconArrowPath v-else class="w-2.5 h-2.5" />
+                            <span>Regenerate</span>
+                        </button>
+
+                        <button
+                            @click="deleteMessage(msg)"
+                            :disabled="isDeletingMessage || isGenerating"
+                            class="px-1 py-0.5 rounded text-[8px] font-black uppercase tracking-wider text-gray-400 hover:text-red-600 dark:hover:text-red-400 transition-colors disabled:opacity-30 inline-flex items-center gap-1"
+                            title="Delete this message and everything after it"
+                        >
+                            <IconTrash class="w-2.5 h-2.5" />
+                            <span>Delete</span>
+                        </button>
+                    </div>
                 </div>
 
                 <div v-if="isGenerating" class="flex items-center gap-1.5 text-[10px] text-gray-500 font-bold uppercase tracking-wider">
@@ -923,7 +1302,7 @@ function openVersionsFor(path) {
                         <span class="thinking-pip" style="animation-delay:120ms"></span>
                         <span class="thinking-pip" style="animation-delay:240ms"></span>
                     </span>
-                    Working…
+                    Working...
                 </div>
 
                 <!-- Files touched by the last assistant turn -->
@@ -946,36 +1325,54 @@ function openVersionsFor(path) {
                 </div>
             </div>
 
-            <div class="shrink-0 p-2 border-t border-border-main flex items-end gap-1.5">
-                <textarea
-                    v-model="prompt"
-                    rows="2"
-                    class="input-field !text-[11px] grow resize-none"
-                    placeholder="Describe the change you want… (Enter to send, Shift+Enter for a new line)"
-                    @keydown.enter.exact.prevent="sendPrompt"
-                ></textarea>
+            <div class="shrink-0 p-2 border-t border-border-main">
+                <!-- Pasted image waiting for the next turn. -->
+                <div v-if="pastedImage" class="mb-1.5 flex items-center gap-2 rounded-lg border border-border-main bg-bg-main p-1.5">
+                    <img :src="pastedImage.dataUrl" alt="" class="w-10 h-10 rounded object-cover shrink-0" />
+                    <span class="text-[10px] text-gray-500 truncate grow">{{ pastedImage.name }}</span>
+                    <IconAnimateSpin v-if="isUploadingPastedImage" class="w-3 h-3 shrink-0 animate-spin text-blue-500" />
+                    <button
+                        v-else
+                        @click="clearPastedImage"
+                        class="p-0.5 rounded text-gray-400 hover:text-red-600 dark:hover:text-red-400 shrink-0"
+                        title="Remove this image"
+                    >
+                        <IconXMark class="w-3 h-3" />
+                    </button>
+                </div>
 
-                <!-- Attach: uploads, internet import, RAG, skills, notes, tools.
-                     Opens upward from this bottom-anchored composer. -->
-                <CompanionAttachMenu
-                    :discussion-id="activeAppId"
-                    :disabled="isGenerating"
-                    @attached="handleAttached"
-                    class="shrink-0"
-                />
+                <div class="flex items-end gap-1.5">
+                    <textarea
+                        v-model="prompt"
+                        rows="2"
+                        class="input-field !text-[11px] grow resize-none"
+                        placeholder="Describe the change you want- (Enter to send, Shift+Enter for a new line, Ctrl+V to paste an image)"
+                        @keydown.enter.exact.prevent="sendPrompt()"
+                        @paste="handleComposerPaste"
+                    ></textarea>
 
-                <button
-                    v-if="isGenerating"
-                    @click="stopGeneration"
-                    class="btn btn-secondary h-9 px-2.5 text-[10px] font-black uppercase tracking-wider shrink-0"
-                    title="Stop the current generation"
-                >Stop</button>
-                <button
-                    v-else
-                    @click="sendPrompt"
-                    :disabled="!canSend"
-                    class="btn btn-primary h-9 px-3 text-[10px] font-black uppercase tracking-wider shrink-0"
-                >Send</button>
+                    <!-- Attach: uploads, internet import, RAG, skills, notes, tools.
+                         Opens upward from this bottom-anchored composer. -->
+                    <CompanionAttachMenu
+                        :discussion-id="currentDiscussionId"
+                        :disabled="isGenerating"
+                        @attached="handleAttached"
+                        class="shrink-0"
+                    />
+
+                    <button
+                        v-if="isGenerating"
+                        @click="stopGeneration"
+                        class="btn btn-secondary h-9 px-2.5 text-[10px] font-black uppercase tracking-wider shrink-0"
+                        title="Stop the current generation"
+                    >Stop</button>
+                    <button
+                        v-else
+                        @click="sendPrompt()"
+                        :disabled="!canSend"
+                        class="btn btn-primary h-9 px-3 text-[10px] font-black uppercase tracking-wider shrink-0"
+                    >Send</button>
+                </div>
             </div>
         </div>
 
@@ -983,7 +1380,7 @@ function openVersionsFor(path) {
         <div v-else-if="activeTab === 'versions'" class="grow flex flex-col min-h-0">
             <div class="shrink-0 p-2 border-b border-border-main">
                 <select v-model="versionPath" class="input-field !text-[11px] w-full font-mono">
-                    <option value="">Select a file…</option>
+                    <option value="">Select a file...</option>
                     <option v-for="entry in versionableFiles" :key="entry.path" :value="entry.path">
                         {{ entry.path }}
                     </option>
@@ -1041,7 +1438,7 @@ function openVersionsFor(path) {
                     <template v-else>
                         <div class="shrink-0 px-2 py-1 border-b border-border-main flex items-center justify-between gap-2">
                             <span class="text-[9px] font-mono text-gray-500 truncate">
-                                v{{ selectedVersion }} → current
+                                v{{ selectedVersion }} -> current
                             </span>
                             <button
                                 v-if="canEdit"
@@ -1214,7 +1611,7 @@ function openVersionsFor(path) {
                                 @click="toggleSkill(skill.name)"
                                 class="skill-chip__remove"
                                 :aria-label="`Detach ${skill.name}`"
-                            >×</button>
+                            >x</button>
                         </span>
                     </div>
                     <p v-else-if="!isSkillPickerOpen" class="design-note">
@@ -1255,7 +1652,7 @@ function openVersionsFor(path) {
 .custom-scrollbar::-webkit-scrollbar { width: 4px; height: 4px; }
 .custom-scrollbar::-webkit-scrollbar-thumb { background-color: rgb(203 213 225); border-radius: 9999px; }
 
-/* ── Launcher ── */
+/* -- Launcher -- */
 .companion-launcher {
     position: fixed;
     bottom: 1rem;
@@ -1396,7 +1793,7 @@ function openVersionsFor(path) {
     to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-/* ── Collapsed protocol tags (processing / tool / artifact / note / skill …) ── */
+/* -- Collapsed protocol tags (processing / tool / artifact / note / skill ...) -- */
 .tag-card {
     --tag-accent: #64748b;
     margin: 4px 0;
@@ -1507,7 +1904,7 @@ function openVersionsFor(path) {
     word-break: break-word;
 }
 
-/* ── Markdown body (assistant prose) ── */
+/* -- Markdown body (assistant prose) -- */
 .md-body {
     font-size: 11px;
     line-height: 1.55;
@@ -1625,7 +2022,7 @@ function openVersionsFor(path) {
     background: rgb(148 163 184 / 0.16);
 }
 
-/* ── Design tab ── */
+/* -- Design tab -- */
 .design-section-title {
     margin: 0 0 5px;
     font-size: 9px;
@@ -1729,7 +2126,7 @@ function openVersionsFor(path) {
 }
 .skill-chip__remove:hover { opacity: 1; color: #dc2626; }
 
-/* ── Round dividers (<round id="…"/> markers) ── */
+/* -- Round dividers (<round id="..."/> markers) -- */
 .round-divider {
     display: flex;
     align-items: center;
