@@ -29,16 +29,33 @@ const selectAll = ref(true);
 const canUndo = computed(() => historyIndex.value > 0);
 const canRedo = computed(() => historyIndex.value < history.value.length - 1);
 
+// When the table sends a full-filter selection we target the WHOLE server user
+// set instead of the paginated snapshot the caller could afford to pass.
+const sendToAll = ref(false);
+
 const eligibleUsers = computed(() => {
     return (allUsersProp.value || []).filter(u => u.is_active && u.email);
 });
 
+// Default selection is only users who can actually receive an email
+// (active + non-empty address). Selecting raw prop users silently included
+// email-less accounts that the server then skipped, so the delivered count
+// looked randomly low.
 watch(modalProps, (newProps) => {
-    if (newProps && newProps.users) {
-        allUsersProp.value = newProps.users;
-        selectedUserIds.value = newProps.users.map(u => u.id);
+    if (newProps && (newProps.users || newProps.allUsers)) {
+        allUsersProp.value = newProps.allUsers || newProps.users || [];
+        sendToAll.value = !!newProps.sendToAll;
+        selectedUserIds.value = eligibleUsers.value.map(u => u.id);
+        selectAll.value = true;
     }
 }, { immediate: true, deep: true });
+
+watch(eligibleUsers, (list) => {
+    if (selectAll.value) {
+        selectedUserIds.value = list.map(u => u.id);
+    }
+});
+
 
 onMounted(() => {
     recordHistory(); 
@@ -112,14 +129,14 @@ async function handleSubmit() {
         uiStore.addNotification('Subject and body are required.', 'error');
         return;
     }
-    if (selectedUserIds.value.length === 0) {
+    if (!sendToAll.value && selectedUserIds.value.length === 0) {
         uiStore.addNotification('Please select at least one user to email.', 'error');
         return;
     }
 
     isLoading.value = true;
     try {
-        await adminStore.sendEmailToUsers(subject.value, body.value, selectedUserIds.value, backgroundColor.value, sendAsText.value);
+        await adminStore.sendEmailToUsers(subject.value, body.value, selectedUserIds.value, backgroundColor.value, sendAsText.value, sendToAll.value);
         uiStore.closeModal('emailAllUsers');
         uiStore.initEmailModalState();
         history.value = [];

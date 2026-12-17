@@ -59,6 +59,9 @@ social_router = APIRouter(
 )
 social_router.include_router(mentions_router, prefix="/mentions")
 
+from backend.routers.social.dm_meetings import dm_meetings_router
+social_router.include_router(dm_meetings_router)
+
 import datetime
 
 def notify_mentioned_users(db: Session, text_content: str, author_user: Any, item_type: str, item_id: int):

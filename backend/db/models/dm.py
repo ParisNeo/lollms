@@ -28,10 +28,26 @@ class Conversation(Base):
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, nullable=True)
     is_group = Column(Boolean, default=False)
+    is_meeting = Column(Boolean, default=False, nullable=False)
+    meeting_meta = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
-    
+
     messages = relationship("DirectMessage", back_populates="conversation", cascade="all, delete-orphan")
     members = relationship("ConversationMember", back_populates="conversation", cascade="all, delete-orphan")
+    reports = relationship("MeetingReport", back_populates="conversation", cascade="all, delete-orphan")
+
+
+class MeetingReport(Base):
+    __tablename__ = "meeting_reports"
+    id = Column(Integer, primary_key=True, index=True)
+    conversation_id = Column(Integer, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    title = Column(String, nullable=True)
+    content = Column(String, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    conversation = relationship("Conversation", back_populates="reports")
+    author = relationship("User", foreign_keys=[created_by])
 
 class ConversationMember(Base):
     __tablename__ = "conversation_members"

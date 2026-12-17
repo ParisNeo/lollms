@@ -80,12 +80,15 @@ def _respond_to_dm_task(task: Task, conversation_id: Optional[int], partner_user
         context_prompt = "\n".join(dialogue_lines)
 
         system_prompt = (
-            "You are @lollms, a friendly, intelligent, and natural conversational AI companion in a direct chat. "
-            "Respond helpfully, concisely, and naturally as if texting. Support markdown formatting for code and emphasis."
+            "You are #lollms, an intelligent and natural AI companion taking part in a conversation "
+            "(direct message or group meeting). Address and refer to every human participant by "
+            "writing #username (for example #alice, #bob): use their exact username prefixed with #. "
+            "When you refer to yourself, write #lollms. Respond helpfully, concisely and naturally "
+            "as if chatting. Support markdown formatting for code and emphasis."
         )
 
         lc = build_lollms_client_from_params(username='lollms')
-        full_prompt = f"Chat History:\n{context_prompt}\n\nRespond as @lollms directly to the last message:"
+        full_prompt = f"Chat History (participants are referenced as #username):\n{context_prompt}\n\nRespond as #lollms directly to the last message:"
         reply_content = lc.generate_text(full_prompt, system_prompt=system_prompt, max_new_tokens=1024)
 
         clean_reply = sanitize_content(reply_content.strip())
@@ -432,13 +435,15 @@ async def send_direct_message(
         manager.send_personal_message_sync(payload, uid)
     manager.send_personal_message_sync(payload, current_user.id)
 
-    # Trigger AI bot response if communicating with @lollms or mentioned
-    if is_bot_recipient or (conversation_id and re.search(r'\B@lollms\b', clean_content, re.IGNORECASE)):
+    # Trigger AI bot response when talking to @lollms directly or when the
+    # conversation mentions the assistant via `@lollms` / `#lollms`.
+    mentions_lollms = bool(re.search(r'(?:^|\s)[@#]lollms\b', clean_content, re.IGNORECASE))
+    if is_bot_recipient or (conversation_id and mentions_lollms):
         task_manager.submit_task(
             name=f"AI DM Reply to {current_user.username}",
             target=_respond_to_dm_task,
             args=(conversation_id, current_user.id, new_message.id),
-            description=f"AI synthesizing direct message reply",
+            description="AI synthesizing direct message reply",
             owner_username='lollms'
         )
 

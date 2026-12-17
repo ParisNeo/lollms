@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, nextTick, onMounted, watch } from 'vue';
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue';
 import { useSocialStore } from '../../stores/social';
 import { useAuthStore } from '../../stores/auth';
 import { useUiStore } from '../../stores/ui';
@@ -46,6 +46,17 @@ const isSearchOpen = ref(false);
 const isSelectionMode = ref(false);
 const selectedMessageIds = ref(new Set());
 const isCleanDrawerOpen = ref(false);
+
+// Meeting tools state
+const isReportOpen = ref(false);
+const isReportLoading = ref(false);
+const meetingReport = ref(null);
+const isInviteOpen = ref(false);
+const inviteSearch = ref('');
+const inviteCandidates = ref([]);
+const isInviteSearching = ref(false);
+const invitingUserId = ref(null);
+
 
 // Voice Recorder State
 const isRecordingVoice = ref(false);
@@ -247,6 +258,85 @@ async function handleExport() {
     await socialStore.exportConversation(props.conversation.id, props.conversation.isGroup, title.value);
 }
 
+// --- Meeting Intelligence: AI report + invitations ---
+async function openMeetingReport() {
+    isReportOpen.value = true;
+    if (isReportLoading.value) return;
+    if (meetingReport.value) return;
+    await generateMeetingReport();
+}
+
+async function copyMeetingReport() {
+    const text = meetingReport.value?.report_markdown || '';
+    if (!text) return;
+    try {
+        await navigator.clipboard.writeText(text);
+        uiStore.addNotification('Report copied to clipboard.', 'success');
+    } catch (e) {
+        uiStore.addNotification('Clipboard unavailable.', 'error');
+    }
+}
+
+async function generateMeetingReport() {
+    isReportLoading.value = true;
+    meetingReport.value = null;
+    try {
+        const res = await socialStore.generateMeetingReport(props.conversation.id);
+        meetingReport.value = res;
+    } catch (e) {
+        console.error('Meeting report failed:', e);
+        meetingReport.value = { report_markdown: '', error: e?.response?.data?.detail || 'Could not generate the report.' };
+    } finally {
+        isReportLoading.value = false;
+    }
+}
+
+function openInviteModal() {
+    inviteSearch.value = '';
+    inviteCandidates.value = [];
+    isInviteOpen.value = true;
+}
+
+let inviteSearchTimer = null;
+function handleInviteSearch() {
+    if (inviteSearchTimer) clearTimeout(inviteSearchTimer);
+    const q = inviteSearch.value.trim();
+    if (q.length < 2) { inviteCandidates.value = []; return; }
+    inviteSearchTimer = setTimeout(async () => {
+        isInviteSearching.value = true;
+        try {
+            inviteCandidates.value = await socialStore.searchUsers(q);
+        } catch (e) {
+            inviteCandidates.value = [];
+        } finally {
+            isInviteSearching.value = false;
+        }
+    }, 280);
+}
+
+function isAlreadyMember(userId) {
+    return (props.conversation.members || []).some(m => m.user_id === userId);
+}
+
+async function inviteUser(user) {
+    if (!user || invitingUserId.value) return;
+    invitingUserId.value = user.id;
+    try {
+        await socialStore.addMemberToGroup(props.conversation.id, user.id);
+        if (!props.conversation.members) props.conversation.members = [];
+        if (!isAlreadyMember(user.id)) {
+            props.conversation.members.push({ user_id: user.id, username: user.username, icon: user.icon });
+        }
+        inviteCandidates.value = inviteCandidates.value.filter(c => c.id !== user.id);
+        uiStore.addNotification(`${user.username} was added to the meeting.`, 'success');
+    } catch (e) {
+        uiStore.addNotification('Could not add this user.', 'error');
+    } finally {
+        invitingUserId.value = null;
+    }
+}
+
+
 function triggerImport() { importInput.value?.click(); }
 async function handleImport(e) {
     const file = e.target.files[0];
@@ -291,7 +381,26 @@ async function handleImport(e) {
                 </button>
 
                 <button @click="isCleanDrawerOpen = !isCleanDrawerOpen" class="btn-icon p-1.5 text-gray-500 hover:text-amber-500" title="Clean Up Options">
-                    <span class="text-sm">🧹</span>
+                    <span class="text-sm">�Y��</span>
+                </button>
+
+                <button
+                    @click="openMeetingReport"
+                    class="btn-icon p-1.5 text-gray-500 hover:text-indigo-500"
+                    :class="{ 'text-indigo-600 bg-indigo-50 dark:bg-indigo-900/30': isReportOpen }"
+                    title="Meeting Report"
+                >
+                    <span class="text-sm" v-if="!isReportLoading">&#128203;</span>
+                    <IconAnimateSpin v-else class="w-4 h-4 text-indigo-500" />
+                </button>
+
+                <button
+                    v-if="conversation.isGroup"
+                    @click="openInviteModal"
+                    class="btn-icon p-1.5 text-gray-500 hover:text-emerald-500"
+                    title="Invite members"
+                >
+                    <span class="text-sm">&#10133;</span>
                 </button>
 
                 <DropdownMenu title="Conversation Options" icon="ellipsis-vertical" buttonClass="btn-icon p-1.5 text-gray-500">
@@ -510,6 +619,71 @@ async function handleImport(e) {
                     <IconAnimateSpin v-if="isUploading" class="w-4 h-4 animate-spin" />
                     <IconSend v-else class="w-4 h-4"/>
                 </button>
+            </div>
+        </div>
+
+        <!-- ══ MEETING REPORT MODAL ══ -->
+        <div v-if="isReportOpen" class="absolute inset-0 z-40 flex items-center justify-center bg-black/40 backdrop-blur-[2px] p-4" @click.self="isReportOpen = false">
+            <div class="w-full max-w-lg max-h-[85vh] flex flex-col rounded-2xl bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 shadow-xl overflow-hidden">
+                <div class="flex items-center justify-between gap-2 px-4 py-3 border-b border-gray-200 dark:border-gray-800 shrink-0">
+                    <div class="min-w-0">
+                        <h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100 truncate">Meeting Report</h3>
+                        <p class="text-[11px] text-gray-500 dark:text-gray-400 truncate">{{ meetingReport?.title || title }}</p>
+                    </div>
+                    <button @click="isReportOpen = false" class="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-600 dark:hover:text-gray-300">
+                        <IconXMark class="w-4 h-4" />
+                    </button>
+                </div>
+
+                <div class="flex-1 overflow-y-auto custom-scrollbar px-4 py-4">
+                    <div v-if="isReportLoading" class="flex flex-col items-center justify-center gap-2 py-10 text-gray-400">
+                        <IconAnimateSpin class="w-6 h-6 animate-spin" />
+                        <span class="text-xs">Lollms is writing the report...</span>
+                    </div>
+                    <div v-else-if="meetingReport" class="prose prose-sm dark:prose-invert max-w-none text-gray-800 dark:text-gray-200 whitespace-pre-wrap text-[13px] leading-relaxed">{{ meetingReport.report_markdown }}</div>
+                    <p v-else class="text-xs text-gray-400 text-center py-10">No report available.</p>
+                </div>
+
+                <div class="flex items-center justify-end gap-2 px-4 py-3 border-t border-gray-200 dark:border-gray-800 shrink-0">
+                    <button @click="openMeetingReport" :disabled="isReportLoading" class="px-3 py-1.5 rounded-lg text-xs font-medium border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-50">Regenerate</button>
+                    <button @click="copyMeetingReport" :disabled="!meetingReport" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">Copy Report</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ══ INVITE USERS MODAL ══ -->
+        <div v-if="isInviteOpen" class="absolute inset-0 z-40 flex items-center justify-center bg-black/40 backdrop-blur-[2px] p-4" @click.self="isInviteOpen = false">
+            <div class="w-full max-w-md flex flex-col rounded-2xl bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 shadow-xl overflow-hidden">
+                <div class="flex items-center justify-between gap-2 px-4 py-3 border-b border-gray-200 dark:border-gray-800 shrink-0">
+                    <h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100">Invite to Meeting</h3>
+                    <button @click="isInviteOpen = false" class="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-gray-600 dark:hover:text-gray-300">
+                        <IconXMark class="w-4 h-4" />
+                    </button>
+                </div>
+
+                <div class="p-4 space-y-3">
+                    <div class="flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800">
+                        <IconMagnifyingGlass class="w-4 h-4 text-gray-400 shrink-0" />
+                        <input v-model="inviteSearch" @input="handleInviteSearch" type="text" placeholder="Search users to invite..." class="flex-1 bg-transparent outline-none text-xs text-gray-800 dark:text-gray-200 placeholder-gray-400" />
+                        <IconAnimateSpin v-if="isInviteSearching" class="w-4 h-4 animate-spin text-gray-400" />
+                    </div>
+
+                    <div class="max-h-56 overflow-y-auto custom-scrollbar space-y-1">
+                        <div v-if="!inviteSearch.trim()" class="text-xs text-gray-400 text-center py-6">Type at least 2 characters to search.</div>
+                        <div v-else-if="!isInviteSearching && inviteCandidates.length === 0" class="text-xs text-gray-400 text-center py-6">No users found.</div>
+                        <div v-for="u in inviteCandidates" :key="u.id" class="flex items-center gap-2.5 px-2 py-1.5 rounded-xl hover:bg-gray-100 dark:hover:bg-gray-800">
+                            <UserAvatar :icon="u.icon" :username="u.username" size-class="w-8 h-8" />
+                            <span class="flex-1 min-w-0 text-xs font-medium text-gray-800 dark:text-gray-200 truncate">{{ u.username }}</span>
+                            <span v-if="isAlreadyMember(u.id)" class="text-[10px] text-gray-400">In meeting</span>
+                            <button v-else @click="inviteUser(u)" :disabled="invitingUserId === u.id" class="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">
+                                <IconAnimateSpin v-if="invitingUserId === u.id" class="w-3 h-3 inline animate-spin" />
+                                <span v-else>Invite</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <p class="text-[10px] text-gray-400">Current members ({{ (conversation.members || []).length }}): {{ (conversation.members || []).map(m => '@' + m.username).join(', ') || 'none' }}</p>
+                </div>
             </div>
         </div>
     </div>

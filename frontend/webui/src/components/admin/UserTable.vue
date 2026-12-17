@@ -121,29 +121,44 @@ const filteredUsers = computed(() => {
     );
 });
 
+// The header "select all" checkbox toggles the ENTIRE user list (not just the
+// current page/filter) so bulk actions like emailing actually reach everyone.
 const areAllSelected = computed({
     get: () => {
-        const filteredUserIds = filteredUsers.value.map(u => u.id);
-        if (filteredUserIds.length === 0) return false;
-        return selectedUserIds.value.length === filteredUserIds.length && filteredUserIds.every(id => selectedUserIds.value.includes(id));
+        const allIds = allUsers.value.map(u => u.id);
+        if (allIds.length === 0) return false;
+        return allIds.every(id => selectedUserIds.value.includes(id));
     },
     set: (value) => {
-        const filteredUserIds = filteredUsers.value.map(u => u.id);
+        const allIds = allUsers.value.map(u => u.id);
         if (value) {
-            selectedUserIds.value = [...new Set([...selectedUserIds.value, ...filteredUserIds])];
+            selectedUserIds.value = [...new Set([...selectedUserIds.value, ...allIds])];
         } else {
-            selectedUserIds.value = selectedUserIds.value.filter(id => !filteredUserIds.includes(id));
+            selectedUserIds.value = selectedUserIds.value.filter(id => !allIds.includes(id));
         }
     }
 });
 
 function openEmailModal() {
-    const selectedUsers = allUsers.value.filter(u => selectedUserIds.value.includes(u.id));
+    const allLoadedUsers = allUsers.value || [];
+    const selectedUsers = allLoadedUsers.filter(u => selectedUserIds.value.includes(u.id));
     if (selectedUsers.length === 0) {
         uiStore.addNotification('Please select at least one user.', 'warning');
         return;
     }
-    uiStore.openModal('emailAllUsers', { users: selectedUsers });
+    // "Select all" on the table only ticks the CURRENTLY FILTERED/PAGINATED rows, so
+    // selectedUsers alone would silently truncate a bulk campaign to one page. When every
+    // row of the current filter is selected we tell the modal to target the whole server
+    // user set (send_to_all); the modal then resolves recipients against the live list.
+    const filteredUserIds = filteredUsers.value.map(u => u.id);
+    const isFullFilterSelection =
+        filteredUserIds.length > 0 &&
+        filteredUserIds.every(id => selectedUserIds.value.includes(id));
+    uiStore.openModal('emailAllUsers', {
+        users: selectedUsers,
+        allUsers: allLoadedUsers,
+        sendToAll: isFullFilterSelection,
+    });
 }
 
 // Opens the surgical "force settings" modal. It stages NOTHING by default: the

@@ -616,6 +616,58 @@ export const useSocialStore = defineStore('social', () => {
          } catch(e) { console.error(e); }
     }
 
+    // --- Meeting intelligence -------------------------------------------
+    const isGeneratingReport = ref(false);
+    const isOrganizingMeeting = ref(false);
+
+    async function generateMeetingReport(conversationId, messageIds = null) {
+        if (!conversationId) return null;
+        isGeneratingReport.value = true;
+        try {
+            const payload = messageIds && messageIds.length ? { message_ids: messageIds } : {};
+            const res = await apiClient.post(`/api/dm/conversations/${conversationId}/report`, payload);
+            return res.data;
+        } catch (e) {
+            console.error("Meeting report failed:", e);
+            useUiStore().addNotification(
+                e?.response?.data?.detail || "Failed to generate the meeting report.", "error"
+            );
+            return null;
+        } finally {
+            isGeneratingReport.value = false;
+        }
+    }
+
+    async function organizeMeeting(conversationId, meeting) {
+        if (!conversationId) return null;
+        isOrganizingMeeting.value = true;
+        try {
+            const res = await apiClient.post(`/api/dm/conversations/${conversationId}/meeting`, meeting);
+            useUiStore().addNotification("Meeting organized and invitations sent.", "success");
+            await fetchMessages(conversationId, true);
+            return res.data;
+        } catch (e) {
+            console.error("Organize meeting failed:", e);
+            useUiStore().addNotification(
+                e?.response?.data?.detail || "Failed to organize the meeting.", "error"
+            );
+            return null;
+        } finally {
+            isOrganizingMeeting.value = false;
+        }
+    }
+
+
+    async function searchDmUsers(query) {
+        try {
+            const res = await apiClient.get('/api/dm/users/search', { params: { q: query || '' } });
+            return res.data || [];
+        } catch (e) {
+            console.error('User search failed:', e);
+            return [];
+        }
+    }
+
     // Logic to open a conversation from list or friend
     function openConversation(item) {
         let convoId = null;
@@ -1065,6 +1117,7 @@ export const useSocialStore = defineStore('social', () => {
         toggleDmReaction, sendTypingSignal, bulkDeleteDmMessages, cleanConversationHistory,
         handleDmReaction, handleDmTyping, handleDmBulkDeleted, handleDmCleaned,
         deleteMessage, deleteConversation, exportConversation, importConversation, createGroupConversation, addMemberToGroup,
+    organizeMeeting, generateMeetingReport, isGeneratingReport, isOrganizingMeeting,
         fetchPendingRequests, fetchBlockedUsers, fetchUserProfile, sendFriendRequest, acceptFriendRequest, rejectFriendRequest, removeFriend, blockUser, unblockUser,
         handleNewDm, handleNewComment, handleIncomingFriendRequest, markConversationAsRead,
         fetchFeed, fetchUserPosts, uploadPostMedia, fetchLinkPreview, createPost, updatePost, togglePinPost, deletePost, fetchComments, createComment, deleteComment,

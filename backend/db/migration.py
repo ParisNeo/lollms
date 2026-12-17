@@ -540,6 +540,24 @@ def run_schema_migrations_and_bootstrap(connection, inspector):
                 connection.rollback()
                 raise e
             
+    if inspector.has_table("conversations"):
+        conversations_columns_db = [col['name'] for col in inspector.get_columns('conversations')]
+        new_conversations_cols_defs = {
+            "scheduled_at": "DATETIME",
+            "topic": "VARCHAR",
+            "meeting_duration_minutes": "INTEGER",
+            "meeting_status": "VARCHAR",
+            "meeting_description": "TEXT"
+        }
+        for col_name, col_sql_def in new_conversations_cols_defs.items():
+            if col_name not in conversations_columns_db:
+                try:
+                    connection.execute(text(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_sql_def}"))
+                    connection.commit()
+                except Exception:
+                    connection.rollback()
+        connection.commit()
+
     if inspector.has_table("direct_messages"):
         direct_messages_columns_db = [col['name'] for col in inspector.get_columns('direct_messages')]
         new_direct_messages_cols_defs = {

@@ -907,7 +907,21 @@ export const useAdminStore = defineStore('admin', () => {
         const res = await apiClient.get(`/api/admin/users/${userId}/config`);
         return res.data;
     }
-    async function sendEmailToUsers(subject, body, user_ids, backgroundColor, sendAsText) { const r = await apiClient.post('/api/admin/email-users', { subject, body, user_ids, background_color: backgroundColor, send_as_text: sendAsText }); tasksStore.addTask(r.data); return true; }
+    // Bulk campaign entry point. ``sendToAll`` asks the backend to resolve the
+    // recipient list server-side (every active user with an email), which is the
+    // only way to reach ALL users without shipping the whole user table to the
+    // browser (the user table is filtered/paginated, so a client-side id list
+    // silently truncated the campaign to the visible slice).
+    async function sendEmailToUsers(subject, body, user_ids, backgroundColor, sendAsText, sendToAll = false) {
+        const r = await apiClient.post('/api/admin/email-users', {
+            subject, body, user_ids,
+            background_color: backgroundColor,
+            send_as_text: sendAsText,
+            send_to_all: !!sendToAll,
+        });
+        tasksStore.addTask(r.data);
+        return true;
+    }
     // Single-recipient convenience path — hits /users/{id}/email so callers do not
     // need to build a user_ids array. Preserves the same EmailProposal audit trail.
     async function sendEmailToUser(userId, subject, body, backgroundColor = null, sendAsText = false) {

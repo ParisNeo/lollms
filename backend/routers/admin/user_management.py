@@ -197,23 +197,36 @@ def _resolve_server_base_url(request: Optional[Request]) -> str:
     return "/"
 
 
-def _email_users_task(task: Task, user_ids: List[int], subject: str, body: str, background_color: str, send_as_text: bool, proposal_id: Optional[int] = None):
+def _email_users_task(task: Task, user_ids: List[int], subject: str, body: str, background_color: str, send_as_text: bool, proposal_id: Optional[int] = None, respect_opt_out: bool = False):
     db_session_local = next(get_db())
     try:
         users = db_session_local.query(DBUser).filter(DBUser.id.in_(user_ids)).all()
         sent_count = 0
+        skipped = []
+        failed = []
         actual_recipients = []
         for i, user in enumerate(users):
             if task.cancellation_event.is_set():
                 task.log("Cancellation requested.", level="WARNING")
                 break
-            if user.email and user.receive_notification_emails:
+            if not user.email:
+                reason = "no email address"
+            elif respect_opt_out and not user.receive_notification_emails:
+                reason = "opted out of notification emails"
+            else:
+                reason = None
+
+            if reason:
+                skipped.append({"user_id": user.id, "username": user.username, "reason": reason})
+                task.log(f"Skipped {user.username}: {reason}", level="WARNING")
+            else:
                 try:
                     send_generic_email(user.email, subject, body, background_color, send_as_text)
                     sent_count += 1
                     actual_recipients.append(user.id)
                     task.log(f"Email sent to {user.username}.")
                 except Exception as e:
+                    failed.append({"user_id": user.id, "username": user.username, "email": user.email, "error": str(e)})
                     task.log(f"Failed to send to {user.username}: {e}", level="ERROR")
             task.set_progress(5 + int(90 * (i + 1) / max(len(users), 1)))
 
@@ -227,7 +240,19 @@ def _email_users_task(task: Task, user_ids: List[int], subject: str, body: str, 
                 db_session_local.commit()
 
         task.set_progress(100)
-        return {"message": f"Emails sent to {sent_count} of {len(users)} users.", "proposal_id": proposal_id}
+        summary = f"Emails sent to {sent_count} of {len(users)} selected users."
+        if skipped:
+            summary += f" Skipped {len(skipped)}."
+        if failed:
+            summary += f" Failed {len(failed)}."
+        return {
+            "message": summary,
+            "proposal_id": proposal_id,
+            "sent_count": sent_count,
+            "total_selected": len(users),
+            "skipped": skipped,
+            "failed": failed,
+        }
     finally:
         db_session_local.close()
 
@@ -1914,26 +1939,46 @@ async def email_users(
 ):
     if settings.get("password_recovery_mode") not in ["automatic", "gmail", "system_mail", "outlook"]:
         raise HTTPException(status_code=412, detail="Email dispatch is not configured. Please configure SMTP or system mail in Admin Settings.")
-    if not payload.user_ids:
-        raise HTTPException(status_code=400, detail="No users selected.")
-    
-    # Auto-create an EmailProposal (Campaign) in DB to archive this targeted campaign
+    if payload.send_to_all:
+        # Broadcast: resolve EVERY active user with an email server-side. This is
+        # intentionally independent of ``user_ids`` because the admin UI only ever
+        # knows the currently loaded/paginated page of users and would otherwise
+        # silently drop everyone else.
+        recipient_ids = [
+            u.id for u in db.query(DBUser).filter(
+                DBUser.is_active == True,
+                DBUser.email.isnot(None),
+                DBUser.email != "",
+            ).all()
+        ]
+        if not recipient_ids:
+            raise HTTPException(status_code=400, detail="No eligible recipients (active users with an email address).")
+    else:
+        if not payload.user_ids:
+            raise HTTPException(status_code=400, detail="No users selected.")
+        recipient_ids = payload.user_ids
+
+    # Auto-create an EmailProposal (Campaign) in DB to archive this campaign.
+    # ``recipients`` is left empty here: the email task records the ACCURATE list
+    # of users actually reached (as opposed to the ids requested) once delivery
+    # completes.
+    scope_label = "All users" if payload.send_to_all else f"{len(recipient_ids)} recipients"
     proposal = EmailProposal(
         title=payload.subject,
         content=payload.body,
-        source_topic=f"Targeted Campaign ({len(payload.user_ids)} recipients)",
+        source_topic=f"Targeted Campaign ({scope_label})",
         status=EmailStatus.APPROVED,
-        recipients=payload.user_ids,
+        recipients=[],
         generated_by=current_admin.username
     )
     db.add(proposal)
     db.commit()
     db.refresh(proposal)
-    
+
     db_task = task_manager.submit_task(
         name=f"Targeted Campaign: {payload.subject[:30]}",
         target=_email_users_task,
-        args=(payload.user_ids, payload.subject, payload.body, payload.background_color, payload.send_as_text, proposal.id),
+        args=(recipient_ids, payload.subject, payload.body, payload.background_color, payload.send_as_text, proposal.id),
         owner_username=current_admin.username
     )
     return db_task

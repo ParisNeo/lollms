@@ -10,7 +10,7 @@ from .personality_share import PersonalityShareLink, UserPersonalityPreference
 from .config import GlobalConfig, LLMBinding, TTIBinding, TTSBinding, STTBinding, DatabaseVersion, RAGBinding
 from .service import App, MCP, AppZooRepository, MCPZooRepository, PromptZooRepository, PersonalityZooRepository
 from .social import Post, Comment
-from .dm import Conversation, DirectMessage, ConversationMember
+from .dm import Conversation, DirectMessage, ConversationMember, MeetingReport
 from .discussion import SharedDiscussionLink
 from .discussion_group import DiscussionGroup
 from .memory import UserMemory
@@ -25,7 +25,7 @@ from .api_key import OpenAIAPIKey
 from .connections import WebSocketConnection
 from .datastore import DataStore, SharedDataStoreLink
 from .db_task import DBTask
-from .email_marketing import EmailProposal, EmailTopic
+from .email_marketing import EmailProposal, EmailTopic, EmailHistory
 
 from .prompt import SavedPrompt
 # Flow Studio Integration
