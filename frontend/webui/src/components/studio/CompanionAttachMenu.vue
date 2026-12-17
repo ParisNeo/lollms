@@ -62,7 +62,13 @@ const rootRef = ref(null);
 // 'attach' | 'context' | 'skills' | 'notes' | 'tools'
 const activeTab = ref('attach');
 
-const isDisabled = computed(() => props.disabled || !props.discussionId || !activeDiscussion.value);
+const 
+// The contract is the `discussionId` prop: the companion always passes the app
+// discussion it owns, and `activeDiscussion` is the store's GLOBAL selection
+// (which may still be another chat, or briefly null while the app discussion
+// loads). Gating on the store ref made the "+" permanently disabled there.
+const isDisabled = computed(() => props.disabled || !props.discussionId);
+;
 
 // True when at least one non-ingest selection is active, so the toggle can show
 // a dot even while the panel is closed.

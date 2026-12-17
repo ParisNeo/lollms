@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-17 07:28]
+
+- fix(webui): gate companion attach menu on discussionId prop only
+
 ## [2026-12-17 06:22]
 
 - chore(studio): update companion overlay and discussion messages composable
