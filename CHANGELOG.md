@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-19 06:35]
+
+- fix: Import syntax cleanup & scrollbar styling enhancements
+
 ## [2026-12-19 06:12]
 
 - feat(apps-studio): enhance app creation, templates, and companion workflows
