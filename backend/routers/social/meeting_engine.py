@@ -213,16 +213,21 @@ def generate_meeting_report_text(
     participants = participant_names(db, conversation)
     transcript = build_transcript_text(db, conversation)
     date = meta.get("scheduled_at") or _fmt_timestamp(conversation.created_at)
-    return MEETING_REPORT_TEMPLATE.format(
-        title=title,
-        date=date,
-        participants=", ".join("@" + p for p in participants) or "(unknown)",
-    ).replace("(summary_placeholder)", "Automatic draft: no LLM available for summarisation.")
-      .replace("(agenda_placeholder)", meta.get("agenda") or "Not discussed")
-      .replace("(points_placeholder)", "See transcript below.")
-      .replace("(decisions_placeholder)", "Not discussed")
-      .replace("(action_placeholder)", "Not discussed")
-      .replace("(open_questions_placeholder)", "Not discussed") + "\n\n### Transcript\n" + transcript
+    return (
+        MEETING_REPORT_TEMPLATE.format(
+            title=title,
+            date=date,
+            participants=", ".join("@" + p for p in participants) or "(unknown)",
+        )
+        .replace("(summary_placeholder)", "Automatic draft: no LLM available for summarisation.")
+        .replace("(agenda_placeholder)", meta.get("agenda") or "Not discussed")
+        .replace("(points_placeholder)", "See transcript below.")
+        .replace("(decisions_placeholder)", "Not discussed")
+        .replace("(action_placeholder)", "Not discussed")
+        .replace("(open_questions_placeholder)", "Not discussed")
+        + "\n\n### Transcript\n"
+        + transcript
+    )
 
 
 def meeting_state(conversation: DBConversation) -> Dict[str, Any]:

@@ -3,7 +3,7 @@ import json
 import io
 import base64
 import inspect
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from PIL import Image
 from pydantic import BaseModel
 
@@ -171,6 +171,52 @@ def _filter_models_by_modality(models: List[str], modality: str) -> List[str]:
 
     return models
 
+# Commands that must never be handed a progress hook even when their method
+# accepts **kwargs (they are pure diagnostics and would ignore/misuse it).
+_NO_PROGRESS_COMMANDS = frozenset({
+    "status", "ps", "binary_info", "list_models", "list_binary_versions",
+    "list_tuned_models", "get_active_model_info", "test_connection",
+    "get_user_balance", "get_credits", "validate_key", "info", "check_installation",
+    "get_zoo",
+})
+
+
+def _resolve_binding_command_methods(name: str, binding_type: str) -> Optional[set]:
+    """Return the set of method names exposed by a binding's implementing class.
+
+    Imported lazily and defensively: a binding whose optional dependencies are
+    missing must not break manifest discovery. Returns ``None`` when the class
+    cannot be resolved (callers then treat no command as invocable rather than
+    claiming every declared command is runnable).
+    """
+    if binding_type not in ("llm", "tti", "tts", "stt", "ttm", "ttv", "rag"):
+        return None
+    module_name = f"lollms_client.{binding_type}_bindings.{name}"
+    try:
+        import importlib
+        module = importlib.import_module(module_name)
+    except Exception:
+        return None
+    binding_cls = None
+    for attr in dir(module):
+        obj = getattr(module, attr)
+        if isinstance(obj, type) and attr != "LollmsBaseBinding" and "Binding" in attr:
+            binding_cls = obj
+            break
+    if binding_cls is None:
+        return None
+    method_names = set()
+    for cmd_name in dir(binding_cls):
+        if cmd_name.startswith("_"):
+            continue
+        try:
+            if callable(getattr(binding_cls, cmd_name)):
+                method_names.add(cmd_name)
+        except Exception:
+            continue
+    return method_names
+
+
 def _normalize_binding_desc(name: str, desc: Dict[str, Any], binding_type: str = "llm") -> Dict[str, Any]:
     base_info = {
         "name": name,
@@ -263,10 +309,18 @@ def _normalize_binding_desc(name: str, desc: Dict[str, Any], binding_type: str =
         }
 
     normalized_commands = []
+    # ``invocable`` must be True only when the binding actually exposes the
+    # command's method - exactly like ``LollmsBaseBinding.get_command_help()``
+    # on the client side (``callable(getattr(self, name))``). Discovery happens
+    # without instantiating the binding, so we reflect on the binding CLASS:
+    # declared-but-unimplemented commands then surface as greyed-out in the UI
+    # instead of failing at run time.
+    command_methods = _resolve_binding_command_methods(name, binding_type)
     for cmd in (desc.get('commands') or []):
         if not isinstance(cmd, dict):
             continue
         cname = cmd.get("name", "")
+        invocable = bool(cname) and (cname in command_methods if command_methods is not None else False)
         normalized_commands.append({
             "name": cname,
             "title": cmd.get("title") or cname.replace('_', ' ').title(),
@@ -275,9 +329,10 @@ def _normalize_binding_desc(name: str, desc: Dict[str, Any], binding_type: str =
             "output": [_norm_param(p) for p in cmd["output"]] if cmd.get("output") else None,
             "callback": [_norm_param(p) for p in cmd["callback"]] if cmd.get("callback") else None,
             "templates": cmd.get("templates") or [],
-            "invocable": bool(cname),
+            "invocable": invocable,
         })
     desc['commands'] = normalized_commands
+
 
     return desc
 
@@ -302,17 +357,19 @@ def _process_binding_config(binding_name: str, config: Dict[str, Any], binding_t
             processed_config[key] = value
             continue
 
+        normalised_type = str(target_type).lower()
         try:
-            if target_type == 'int':
+            if normalised_type in ('int', 'integer'):
                 processed_config[key] = int(value)
-            elif target_type == 'float':
+            elif normalised_type in ('float', 'double', 'number'):
                 processed_config[key] = float(value)
-            elif target_type == 'bool':
+            elif normalised_type in ('bool', 'boolean'):
                 processed_config[key] = str(value).lower() in ('true', '1', 'yes', 'on')
             else:
                 processed_config[key] = value
         except (ValueError, TypeError):
             processed_config[key] = value
+
 
     return processed_config
 
@@ -469,15 +526,43 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
              method = getattr(service, command_name)
              if callable(method):
                  sig = inspect.signature(method)
-                 if 'callback' in sig.parameters:
-                     def progress_callback(data: dict):
-                         status = data.get('status', 'Processing...')
-                         task.log(status)
-                         total = data.get('total', 100)
-                         completed = data.get('completed', 0)
-                         if total > 0:
-                             task.set_progress((completed / total) * 100)
-                     parameters['callback'] = progress_callback
+
+                 # Progress hook. lollms_client bindings are NOT consistent about
+                 # the kwarg name: the commands contract documents ``callback``,
+                 # while several real bindings (llama_cpp_server.pull_model,
+                 # ttv/ttm diffusers.pull_model, acestep_cpp.*) declare
+                 # ``progress_callback`` instead. Inject whichever name the method
+                 # accepts (both when it accepts both - acestep_cpp does).
+                 _has_var_kw = any(
+                     p.kind is inspect.Parameter.VAR_KEYWORD
+                     for p in sig.parameters.values()
+                 )
+                 _declares_callback = 'callback' in sig.parameters
+                 _declares_progress_callback = 'progress_callback' in sig.parameters
+
+                 def _progress_reporter(data: dict):
+                     payload = data if isinstance(data, dict) else {"message": str(data)}
+                     status = (
+                         payload.get('status')
+                         or payload.get('stage')
+                         or payload.get('message')
+                         or 'Processing...'
+                     )
+                     task.log(str(status))
+                     total = payload.get('total', 100) or 100
+                     completed = payload.get('completed', payload.get('downloaded', 0)) or 0
+                     if total and total > 0:
+                         task.set_progress(min(100.0, (completed / total) * 100))
+
+                 if _declares_callback or _declares_progress_callback:
+                     if _declares_callback:
+                         parameters['callback'] = _progress_reporter
+                     if _declares_progress_callback:
+                         parameters['progress_callback'] = _progress_reporter
+                 elif _has_var_kw and command_name not in _NO_PROGRESS_COMMANDS:
+                     # Method accepts **kwargs - advertise progress under the
+                     # documented name so bindings that read it from kwargs work.
+                     parameters['callback'] = _progress_reporter
 
                  # Interactive commands: a method may declare ``request_input``
                  # to ask the user for structured input mid-run (e.g. pick a
@@ -485,15 +570,13 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
                  # task thread until the frontend answers via
                  # POST /api/tasks/{task_id}/input.
                  if 'request_input' in sig.parameters:
-                     task.log(f"[interactive] command '{command_name}' exposes request_input; injecting prompt hook.")
                      def _request_input(spec, timeout: float = 600.0):
                          task.log(f"[interactive] request_input emitted (fields: {[f.get('name') for f in (spec.get('fields') or [])]}); awaiting user answer...")
                          answer = task.request_input(spec, timeout=timeout)
                          task.log("[interactive] user answered." if answer is not None else "[interactive] no answer (cancelled/timeout).")
                          return answer
                      parameters['request_input'] = _request_input
-                 elif command_name in ("bind_multimodal_model",):
-                     task.log("[interactive] WARNING: this command does not declare request_input - the installed lollms_client is likely STALE (no interactive support). Update lollms_client.", "WARNING")
+
 
                  # Coerce incoming values against annotated types so admin-panel
                  # string fields become ints/bools/floats as the binding expects.
@@ -520,7 +603,7 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
                  # Python TypeError.
                  missing: list[str] = []
                  for p_name, p_obj in sig.parameters.items():
-                     if p_name in ("self", "callback", "request_input"):
+                     if p_name in ("self", "callback", "progress_callback", "request_input"):
                          continue
                      if p_obj.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                          continue
@@ -534,15 +617,61 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
                      )
 
                  result = method(**coerced)
+
+                 # Interpret the command return contract (mirrors lollms_client's
+                 # ``_run_command_capture_output``): commands report failure as
+                 # ``{"status": False, "message": ...}`` or a truthy ``error``
+                 # key, and return a plain bool for simple outcomes. Anything
+                 # else (dict without a failure flag, or a non-dict payload) is
+                 # treated as success. Commands must never raise for expected
+                 # failures - so honouring the dict here is what turns a
+                 # reported failure into a FAILED task instead of a false
+                 # "completed successfully".
+                 ok, failure_message = _interpret_command_result(command_name, result)
+                 if not ok:
+                     raise Exception(failure_message)
+
                  task.log(f"Command '{command_name}' completed successfully.")
                  task.set_progress(100)
                  return result
-        
+
         raise Exception(f"Command '{command_name}' not supported by binding '{binding_data['name']}'.")
     except Exception as e:
         task.log(f"Command execution failed: {e}", "ERROR")
         trace_exception(e)
         raise e
+
+
+def _interpret_command_result(command_name: str, result: Any) -> Tuple[bool, str]:
+    """Decide whether a command's return value signals success.
+
+    Returns ``(ok, failure_message)``. ``failure_message`` is empty when ``ok``
+    is True. Semantics match ``lollms_client``'s command runner:
+
+      * ``dict``  - failed when ``status is False``, when ``success is False``,
+        or when a truthy ``error`` key is present and no explicit success flag.
+      * ``bool``  - used directly as the outcome.
+      * anything else - success.
+    """
+    if isinstance(result, dict):
+        status = result.get("status", result.get("success"))
+        message = (
+            result.get("message")
+            or result.get("error")
+            or result.get("result")
+            or ""
+        )
+        if status is False or (status is None and result.get("error")):
+            return False, str(message or f"Command '{command_name}' reported failure.")
+        return True, ""
+
+    if isinstance(result, bool):
+        if result:
+            return True, ""
+        return False, f"Command '{command_name}' returned False."
+
+    return True, ""
+
 
 def _zoo_from_live_models(obj) -> List[Dict[str, Any]]:
     """Synthesizes a zoo-shaped catalogue from a binding's *live* model list.
@@ -1049,8 +1178,11 @@ async def get_all_universal_profiles(
                 "binding_name": binding.name,
                 "original_model_name": orig_name,
                 "model_name": target_model,
+                # Display labels: prefer the explicit human title, then the
+                # profile key. NEVER fall back to the engine model file because
+                # clients read these as the advertised model name.
                 "title": cfg.get("title") or cfg.get("name") or orig_name,
-                "name": cfg.get("name") or cfg.get("title") or orig_name,
+                "name": cfg.get("title") or cfg.get("name") or orig_name,
                 "description": cfg.get("description", ""),
                 "icon": cfg.get("icon"),
                 "vision_enabled": bool(cfg.get("vision_enabled", cfg.get("has_vision", False))),
@@ -1529,11 +1661,15 @@ def _normalize_model_profile_fields(desc: Dict[str, Any]) -> List[Dict[str, Any]
                 "group": group_name,
             })
 
-    # ``model_input_parameters`` is the single tier carrying per-model knobs now
-    # that ``model_profiles_input_parameters`` is deprecated. It also carries the
-    # ``model_name`` selection field, which ``_emit`` filters out.
+    # ``model_input_parameters`` is the canonical per-model tier, but
+    # lollms_client's configuration engine still merges the deprecated
+    # ``model_profiles_input_parameters`` block and deduplicates by name so
+    # third-party bindings that split their knobs are honoured. Mirror that:
+    # emit the canonical tier first, then any legacy-only parameters.
     _emit(desc.get("model_input_parameters"), "profile")
+    _emit(desc.get("model_profiles_input_parameters"), "profile")
     return merged
+
 
 
 @bindings_management_router.get("/bindings/{binding_id}/model-profile-schema", response_model=Dict[str, Any])
@@ -1645,6 +1781,10 @@ async def update_model_alias(binding_id: int, payload: ModelAliasUpdate, db: Ses
                 status_code=409,
                 detail=f"A profile named '{profile_key}' already exists on binding '{target_binding.alias}'.",
             )
+        # Keep the single-identity invariant: the profile key is also its display
+        # title/name mirror.
+        merged["title"] = merged.get("title") or profile_key
+        merged["name"] = merged.get("name") or profile_key
         dest_aliases[profile_key] = merged
         # Remove the old key from the source binding. If the model name is
         # unchanged the key is identical on the target only, so the source copy
@@ -1683,6 +1823,13 @@ async def update_model_alias(binding_id: int, payload: ModelAliasUpdate, db: Ses
     target_key = payload.new_model_name or payload.original_model_name
     if not alias_dict.get("model_name"):
         alias_dict["model_name"] = alias_dict.get("original_model_name") or target_key
+    # One profile identity: the dict key (target_key). The title is a display
+    # mirror of that name, so default it when an API caller leaves it blank —
+    # the UI never shows a second competing name.
+    if not alias_dict.get("title"):
+        alias_dict["title"] = target_key
+    if not alias_dict.get("name"):
+        alias_dict["name"] = target_key
 
     # Write the new entry FIRST, then prune the old key only on a genuine rename
     # to a *different* identity. Writing before deleting guarantees the new

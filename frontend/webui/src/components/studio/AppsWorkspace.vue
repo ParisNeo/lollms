@@ -46,7 +46,7 @@
 
                 <div class="flex items-center gap-1.5 shrink-0">
                     <button
-                        @click="companionOpen = true"
+                        @click="openCompanion"
                         class="btn btn-secondary btn-xs h-7 flex items-center gap-1"
                         title="Open the project companion: chat about the code and browse file versions"
                     >
@@ -70,15 +70,37 @@
                         <IconUserGroup class="w-3 h-3" />
                         <span class="hidden md:inline text-[10px] font-bold">Share</span>
                     </button>
-                    <button
-                        @click="downloadExport"
-                        class="btn btn-secondary btn-xs h-7 flex items-center gap-1"
-                        :disabled="isExporting"
-                        title="Download a self-contained FastAPI project"
-                    >
-                        <IconArrowDownTray class="w-3 h-3" :class="{ 'animate-pulse': isExporting }" />
-                        <span class="hidden md:inline text-[10px] font-bold">Export</span>
-                    </button>
+                    <div class="relative">
+                        <button
+                            @click.stop="toggleExportMenu"
+                            class="btn btn-secondary btn-xs h-7 flex items-center gap-1"
+                            :disabled="isExporting"
+                            title="Download a self-contained project (pick a server stack)"
+                        >
+                            <IconArrowDownTray class="w-3 h-3" :class="{ 'animate-pulse': isExporting }" />
+                            <span class="hidden md:inline text-[10px] font-bold">Export</span>
+                            <IconChevronDown class="w-2.5 h-2.5 opacity-70" />
+                        </button>
+                        <div
+                            v-if="exportMenuOpen"
+                            class="absolute right-0 mt-1 z-50 w-56 rounded-xl border border-border-main bg-bg-card shadow-xl p-1"
+                        >
+                            <button
+                                v-for="target in exportTargets"
+                                :key="target.id"
+                                @click="downloadExport(target.id)"
+                                class="w-full text-left px-2 py-1.5 rounded-lg text-[11px] hover:bg-gray-100 dark:hover:bg-gray-800 flex flex-col"
+                            >
+                                <span class="font-bold text-gray-700 dark:text-gray-200">{{ target.label }}</span>
+                                <span class="text-[9.5px] text-gray-500">
+                                    {{ target.default ? 'FastAPI + SQLite (default)' : `Standalone ${target.id} project` }}
+                                </span>
+                            </button>
+                            <div v-if="!exportTargets.length" class="px-2 py-1.5 text-[10px] text-gray-400 italic">
+                                No targets available.
+                            </div>
+                        </div>
+                    </div>
                     <button
                         @click="refreshAll"
                         class="btn btn-secondary btn-xs h-7 flex items-center gap-1"
@@ -222,6 +244,24 @@
                             {{ selectedPath || 'No file selected' }}
                         </span>
                         <div class="flex items-center gap-1 shrink-0">
+                            <!-- Pane tabs: one full-width pane at a time (Editor /
+                                 Preview / Companion) so the common case does not
+                                 squeeze three columns into one row. -->
+                            <div class="flex items-center gap-0.5 p-0.5 rounded-lg bg-gray-100 dark:bg-gray-800">
+                                <button
+                                    v-for="tab in paneTabs"
+                                    :key="tab.id"
+                                    @click="selectPaneTab(tab.id)"
+                                    class="px-2 py-1 rounded-md text-[10px] font-bold uppercase tracking-wider transition-colors flex items-center gap-1"
+                                    :class="paneTab === tab.id
+                                        ? 'bg-blue-500 text-white shadow-sm'
+                                        : 'text-gray-600 dark:text-gray-300 hover:text-gray-800 dark:hover:text-gray-100'"
+                                    :title="tab.title"
+                                >
+                                    <component :is="tab.icon" class="w-3 h-3" />
+                                    <span>{{ tab.label }}</span>
+                                </button>
+                            </div>
                             <button
                                 v-if="selectedPath"
                                 @click="openCompanionVersions(selectedPath)"
@@ -230,16 +270,6 @@
                             >
                                 <IconClock class="w-3 h-3" />
                                 History
-                            </button>
-                            <button
-                                @click="showPreview = !showPreview"
-                                class="px-2 py-1 rounded text-[10px] font-bold uppercase tracking-wider transition-colors"
-                                :class="showPreview
-                                    ? 'bg-blue-500 text-white'
-                                    : 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300'"
-                                :title="showPreview ? 'Hide the live preview' : 'Show the live preview'"
-                            >
-                                {{ showPreview ? 'Split' : 'Editor' }}
                             </button>
                             <button
                                 v-if="canEdit && selectedPath && !isBinarySelected"
@@ -251,10 +281,10 @@
                     </div>
 
                     <div class="grow flex min-h-0 overflow-hidden">
-                        <!-- Code editor -->
+                        <!-- Code editor (kept mounted so tab switches are instant) -->
                         <div
-                            class="flex flex-col min-h-0 overflow-hidden"
-                            :class="showPreview ? 'w-1/2 border-r border-border-main' : 'w-full'"
+                            v-show="paneTab === 'editor'"
+                            class="flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden"
                         >
                             <div v-if="isBinarySelected" class="h-full flex flex-col items-center justify-center text-gray-400 gap-2 p-6 text-center">
                                 <IconPhoto class="w-10 h-10 opacity-30" />
@@ -279,18 +309,42 @@
                             </div>
                         </div>
 
-                        <!-- Live preview -->
-                        <div v-if="showPreview" class="w-1/2 flex flex-col min-h-0 overflow-hidden bg-white dark:bg-gray-950">
+                        <!-- Live preview (v-show keeps the iframe alive across tabs).
+                             Also visible in the Companion + UI ("build") mode,
+                             where it shares the row with the companion pane. -->
+                        <div
+                            v-show="paneTab === 'preview' || paneTab === 'build'"
+                            class="min-w-0 flex flex-col min-h-0 overflow-hidden bg-white dark:bg-gray-950"
+                            :class="paneTab === 'build' ? 'w-1/2 border-r border-border-main' : 'flex-1'"
+                        >
                             <div class="shrink-0 px-2 py-1 border-b border-border-main bg-gray-50 dark:bg-gray-900 text-[9px] font-mono text-gray-500 truncate">
                                 {{ previewUrl }}
                             </div>
                             <iframe
+                                ref="previewFrame"
                                 :key="previewKey"
                                 :src="previewUrl"
                                 class="grow w-full border-0 bg-white"
                                 sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups"
                                 title="App preview"
                             ></iframe>
+                        </div>
+
+                        <!-- Companion pane: a full-width tab, or half the row in
+                             Companion + UI mode. Undocking still moves it to the
+                             root floating mount. -->
+                        <div
+                            v-if="paneTab === 'companion' || (paneTab === 'build' && companionDocked)"
+                            class="min-w-0 min-h-0 flex flex-col overflow-hidden"
+                            :class="paneTab === 'build' ? 'w-1/2' : 'flex-1'"
+                        >
+                            <AppsCompanionOverlay
+                                v-model:open="companionOpen"
+                                v-model:docked="companionDocked"
+                                :initial-file="companionFile"
+                                :initial-tab="companionTab"
+                                @refresh="refreshPreview"
+                            />
                         </div>
                     </div>
                 </section>
@@ -696,12 +750,15 @@
             label="Open app companion"
             glyph="🧩"
             accent="#6d5efc"
-            @open="companionOpen = true"
+            @open="openCompanion"
         />
 
-        <!-- â”€â”€ COMPANION OVERLAY (chat + file versions) â”€â”€ -->
+        <!-- Companion overlay in FLOATING mode only (docked mode renders inline
+             beside the preview above so it never covers the running app). -->
         <AppsCompanionOverlay
+            v-if="companionOpen && !companionDocked"
             v-model:open="companionOpen"
+            v-model:docked="companionDocked"
             :initial-file="companionFile"
             :initial-tab="companionTab"
             @refresh="refreshPreview"
@@ -746,6 +803,7 @@ import IconUserGroup from '../../assets/icons/IconUserGroup.vue';
 import IconXMark from '../../assets/icons/IconXMark.vue';
 import IconClock from '../../assets/icons/IconClock.vue';
 import IconShare from '../../assets/icons/IconShare.vue';
+import IconPlayCircle from '../../assets/icons/IconPlayCircle.vue';
 
 const appsStore = useAppsStore();
 const uiStore = useUiStore();
@@ -760,11 +818,50 @@ const {
 const appStore = appsStore;
 
 const selectedPath = ref('');
-const showPreview = ref(true);
 const previewKey = ref(0);
+const previewFrame = ref(null);
 const assetInput = ref(null);
 const settingsOpen = ref(false);
-const companionOpen = ref(false);
+/**
+ * The companion opens by default in the side-by-side "Companion + UI" pane so
+ * an app is always shown next to the chat that is building it.
+ */
+const companionOpen = ref(true);
+/** Docked in the tab row by default; floating mode uses the root overlay mount. */
+const companionDocked = ref(true);
+/**
+ * Active main pane. Defaults to the side-by-side `build` view (companion + live
+ * app preview); the other tabs show a single full-width surface.
+ */
+const paneTab = ref('build');
+/**
+ * Set once the user picks a pane (or closes/undocks the companion). Cleared
+ * app activation must not fight an explicit choice, so auto-defaulting only
+ * happens while this is false.
+ */
+const paneTouched = ref(false);
+const paneTabs = computed(() => {
+    const tabs = [
+        { id: 'editor', label: 'Editor', title: 'Edit the selected file', icon: IconFileText },
+        { id: 'preview', label: 'Preview', title: 'Run the app live', icon: IconPlayCircle },
+    ];
+    if (activeAppId.value) {
+        tabs.push({ id: 'companion', label: 'Companion', title: 'Chat with the app companion', icon: IconChatBubbleLeftRight });
+        tabs.push({ id: 'build', label: 'Companion + UI', title: 'Chat with the companion beside the running app', icon: IconAdjustmentsHorizontal });
+    }
+    return tabs;
+});
+
+function selectPaneTab(id) {
+    paneTouched.value = true;
+    if (id === 'companion' || id === 'build') {
+        companionDocked.value = true;
+        companionOpen.value = true;
+        paneTab.value = id;
+        return;
+    }
+    paneTab.value = id;
+}
 const companionFile = ref('');
 const companionTab = ref('chat');
 const backendOpen = ref(false);
@@ -784,6 +881,28 @@ const dataUrl = computed(() => activeApp.value?.data_url || '');
 // adapter in useResourceSharing.js drives appsStore.fetchShares/saveShares/
 // revokeShare, so no local share modal is needed here.
 const isExporting = ref(false);
+/** Export target picker (FastAPI / Node.js / PHP / Desktop). */
+const exportMenuOpen = ref(false);
+const exportTargets = ref([]);
+
+async function loadExportTargets() {
+    if (exportTargets.value.length) return;
+    try {
+        exportTargets.value = await appStore.fetchExportTargets();
+    } catch (e) {
+        exportTargets.value = [];
+    }
+}
+
+async function toggleExportMenu() {
+    exportMenuOpen.value = !exportMenuOpen.value;
+    if (exportMenuOpen.value) await loadExportTargets();
+}
+
+function clampExportMenu() {
+    // Close the picker when the user clicks elsewhere.
+    if (exportMenuOpen.value) exportMenuOpen.value = false;
+}
 
 function openShareDialog() {
     if (!activeAppId.value) return;
@@ -794,11 +913,12 @@ function openShareDialog() {
     });
 }
 
-async function downloadExport() {
+async function downloadExport(target = 'fastapi') {
+    exportMenuOpen.value = false;
     if (!activeAppId.value || isExporting.value) return;
     isExporting.value = true;
     try {
-        await appStore.exportApp(activeAppId.value);
+        await appStore.exportApp(activeAppId.value, target);
     } finally {
         isExporting.value = false;
     }
@@ -1052,12 +1172,54 @@ function refreshPreview() {
     previewKey.value += 1;
 }
 
+/**
+ * Open the companion in the Companion tab (one full-width pane). The preview
+ * keeps running in its own tab, so building never hides the app.
+ */
+function openCompanion() {
+    companionDocked.value = true;
+    companionOpen.value = true;
+    // Keep the side-by-side build mode if it is already active.
+    if (paneTab.value !== 'build') paneTab.value = 'companion';
+}
+
 /** Open the companion straight on one file's version history. */
 function openCompanionVersions(path) {
     companionFile.value = path;
     companionTab.value = 'versions';
-    companionOpen.value = true;
+    openCompanion();
 }
+
+// Closing the companion (X) while its tab is active returns to the Editor, and
+// floating the panel (undock) frees the tab so the pane falls back to Editor.
+watch(companionOpen, (open) => {
+    if (open) return;
+    paneTouched.value = true;
+    if (paneTab.value === 'companion') paneTab.value = 'editor';
+    // Closing the companion in side-by-side mode leaves the app preview.
+    if (paneTab.value === 'build') paneTab.value = 'preview';
+});
+
+watch(companionDocked, (docked) => {
+    if (docked) return;
+    paneTouched.value = true;
+    // Floating the panel frees the tab slot: drop back to a single pane.
+    if (paneTab.value === 'companion' || paneTab.value === 'build') paneTab.value = 'editor';
+});
+
+// Switching apps can drop the companion tabs (no active app) -> fall back, and
+// when an app is opened for the first time land on the side-by-side build view.
+watch(activeAppId, (id) => {
+    if (!id) {
+        if (paneTab.value === 'companion' || paneTab.value === 'build') paneTab.value = 'editor';
+        return;
+    }
+    if (!paneTouched.value) {
+        companionDocked.value = true;
+        companionOpen.value = true;
+        paneTab.value = 'build';
+    }
+});
 
 function openAppInNewTab() {
     if (!activeApp.value) return;
@@ -1167,12 +1329,169 @@ function onCreateAppEvent() {
     isNewAppWizardOpen.value = true;
 }
 
+/**
+ * The companion asked to (re)load the running preview (its start_app_and_check
+ * tool): re-read the file list from the server, then bump the iframe key so the
+ * app boots fresh and reports its console back to the platform.
+ */
+async function onPreviewReloadRequest() {
+    if (activeAppId.value) {
+        try {
+            await appsStore.refreshFiles(activeAppId.value);
+        } catch (e) {
+            // A refresh failure must not block the reload: still bump the key.
+        }
+    }
+    refreshPreview();
+}
+
 function onAppCreated(created) {
     if (created?.id) appsStore.activeAppId = created.id;
 }
 
+/**
+ * Rasterize an element tree into a PNG data URL without any external library.
+ *
+ * Serializes the node to an SVG <foreignObject>, inlines every <canvas> as an
+ * <img data:...> (foreignObject does not render canvases, which matters for
+ * game apps), rasterizes the SVG into a canvas and returns a PNG data URL.
+ * Same-origin preview documents make this readable; cross-origin images would
+ * taint the canvas, which is why the caller always degrades to an error POST.
+ */
+async function rasterizeElementToPngDataUrl(root) {
+    const DOMParserCtor = window.DOMParser;
+    const XMLSerializerCtor = window.XMLSerializer;
+    const width = Math.max(1, Math.round(root.scrollWidth || root.clientWidth || 800));
+    const height = Math.max(1, Math.round(root.scrollHeight || root.clientHeight || 600));
+
+    const clone = root.cloneNode(true);
+    const sourceCanvases = Array.from(root.querySelectorAll('canvas'));
+    const cloneCanvases = Array.from(clone.querySelectorAll('canvas'));
+    cloneCanvases.forEach((canvasClone, index) => {
+        const source = sourceCanvases[index];
+        let dataUrl = '';
+        try {
+            dataUrl = source && source.toDataURL ? source.toDataURL('image/png') : '';
+        } catch (e) {
+            dataUrl = '';
+        }
+        const img = document.createElement('img');
+        img.setAttribute('src', dataUrl);
+        img.setAttribute('width', String(source?.width || canvasClone.width || 0));
+        img.setAttribute('height', String(source?.height || canvasClone.height || 0));
+        if (canvasClone.parentNode) canvasClone.parentNode.replaceChild(img, canvasClone);
+    });
+
+    // Strip scripts, event handlers and external references the serializer
+    // and SVG renderer must not execute or fetch.
+    clone.querySelectorAll('script, link, noscript').forEach(node => node.remove());
+    clone.querySelectorAll('*').forEach(node => {
+        Array.from(node.attributes || []).forEach(attr => {
+            if (/^on/i.test(attr.name)) node.removeAttribute(attr.name);
+        });
+    });
+
+    const serializer = new XMLSerializerCtor();
+    const markup = serializer.serializeToString(clone);
+    const css = [];
+    try {
+        Array.from(root.ownerDocument.styleSheets || []).forEach(sheet => {
+            try {
+                Array.from(sheet.cssRules || []).forEach(rule => css.push(rule.cssText));
+            } catch (e) {
+                // Cross-origin stylesheet: skipped (rare for same-origin previews).
+            }
+        });
+    } catch (e) {
+        // No accessible stylesheets: still render unstyled markup.
+    }
+    const docType = '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">';
+    const svg = `${docType}<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">` +
+        `<foreignObject x="0" y="0" width="100%" height="100%">` +
+        `<div xmlns="http://www.w3.org/1999/xhtml" style="width:${width}px;height:${height}px;overflow:hidden">` +
+        `<style>${css.join('\n')}</style>${markup}</div>` +
+        `</foreignObject></svg>`;
+
+    const parsed = new DOMParserCtor().parseFromString(svg, 'image/svg+xml');
+    const svgBlob = new Blob([new XMLSerializerCtor().serializeToString(parsed.documentElement)], {
+        type: 'image/svg+xml;charset=utf-8',
+    });
+    const url = URL.createObjectURL(svgBlob);
+    try {
+        const image = await new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = () => reject(new Error('The preview could not be rasterized.'));
+            img.src = url;
+        });
+        const canvas = document.createElement('canvas');
+        // Cap the capture so a huge page cannot exhaust the canvas or the wire.
+        const scale = Math.min(1, 1600 / Math.max(width, height), 1400 / width);
+        canvas.width = Math.max(1, Math.round(width * (scale > 0 ? scale : 1)));
+        canvas.height = Math.max(1, Math.round(height * (scale > 0 ? scale : 1)));
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+        return {
+            dataUrl: canvas.toDataURL('image/png'),
+            width: canvas.width,
+            height: canvas.height,
+        };
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+/**
+ * Handle the companion's screenshot request: rasterize the live preview and
+ * POST the PNG to the server, which unblocks the waiting tool call.
+ */
+async function onPreviewScreenshotRequest(event) {
+    const request = event?.detail || {};
+    const requestId = request.request_id || '';
+    const owner = request.owner || activeApp.value?.owner || '';
+    const slug = request.slug || activeApp.value?.slug || '';
+    if (!owner || !slug) return;
+
+    let payload = { png_base64: '', width: 0, height: 0, error: '' };
+    try {
+        const host = previewFrame.value;
+        const doc = host?.contentDocument;
+        const root = doc?.documentElement;
+        if (!root) {
+            payload.error = 'The app preview is not available.';
+        } else {
+            const shot = await rasterizeElementToPngDataUrl(root);
+            payload = {
+                png_base64: shot.dataUrl,
+                width: shot.width,
+                height: shot.height,
+                error: '',
+            };
+        }
+    } catch (e) {
+        payload.error = (e && e.message) ? e.message : 'The preview could not be rasterized.';
+    }
+
+    try {
+        const query = requestId ? `?request_id=${encodeURIComponent(requestId)}` : '';
+        await fetch(`/api/apps-studio/console/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}/screenshot${query}`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+    } catch (e) {
+        // Nothing else to do: the backend tool waits out its timeout and reports.
+    }
+}
+
 onMounted(async () => {
     window.addEventListener('lollms:new-app', onCreateAppEvent);
+    window.addEventListener('lollms:apps-preview-reload', onPreviewReloadRequest);
+    window.addEventListener('lollms:apps-preview-screenshot', onPreviewScreenshotRequest);
+    document.addEventListener('click', clampExportMenu);
     if (!appsStore.apps.length) await appsStore.fetchApps();
     if (activeAppId.value) {
         await appsStore.loadApp(activeAppId.value);
@@ -1186,6 +1505,9 @@ onMounted(async () => {
 
 onUnmounted(() => {
     window.removeEventListener('lollms:new-app', onCreateAppEvent);
+    window.removeEventListener('lollms:apps-preview-reload', onPreviewReloadRequest);
+    window.removeEventListener('lollms:apps-preview-screenshot', onPreviewScreenshotRequest);
+    document.removeEventListener('click', clampExportMenu);
 });
 </script>
 

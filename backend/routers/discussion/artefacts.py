@@ -391,13 +391,53 @@ async def _resolve_asset_user(request: Request) -> UserAuthDetails:
     if not token:
         raise HTTPException(status_code=401, detail="Not authenticated", headers={"WWW-Authenticate": "Bearer"})
 
+    # An app-scoped capability token is accepted here (this resolver serves
+    # app documents + their sub-resources) but NOT as a full session. Validate
+    # the underlying user directly, then record the scope on request.state so
+    # each app-facing endpoint can confirm the token is scoped to *its* app.
+    from backend.security import (
+        APP_SCOPE_CLAIM,
+        decode_main_access_token,
+        is_app_scoped_payload,
+    )
+
+    decoded = decode_main_access_token(token)
+    app_scope = decoded.get(APP_SCOPE_CLAIM) if is_app_scoped_payload(decoded) else None
+
+    if app_scope:
+        # An app-scoped token may only reach the app it was minted for. The
+        # app-facing route family carries `{owner_username}/{slug}` in the path,
+        # so match the scope against that pair — one check covers serve, data,
+        # powers and console. A mismatch is a hard 403.
+        _path = str(getattr(request.url, "path", "") or "")
+        _expected = f"/{app_scope}/"
+        _suffix = f"/{app_scope}"
+        if _expected not in _path and not _path.endswith(_suffix):
+            raise HTTPException(
+                status_code=403,
+                detail="This app credential is not valid for this app.",
+            )
+
     db = next(get_db())
     try:
-        db_user = get_current_db_user_from_token(token=token, db=db)
-        # Build the detached pydantic user while the session is still open so
-        # attribute access in get_current_active_user never touches a closed
-        # connection.
-        user = get_current_active_user(db_user=db_user)
+        if app_scope:
+            # Do NOT route app-scoped tokens through the interactive session
+            # validator (it rejects them). Validate the user without the session
+            # cache/side effects instead.
+            username = (decoded or {}).get("sub")
+            if not username:
+                raise HTTPException(status_code=401, detail="Not authenticated")
+            from backend.db.models.user import User as DBUser
+            db_user = db.query(DBUser).filter(DBUser.username == username).first()
+            if not db_user or not db_user.is_active:
+                raise HTTPException(status_code=401, detail="Not authenticated")
+            user = get_current_active_user(db_user=db_user)
+        else:
+            db_user = get_current_db_user_from_token(token=token, db=db)
+            # Build the detached pydantic user while the session is still open so
+            # attribute access in get_current_active_user never touches a closed
+            # connection.
+            user = get_current_active_user(db_user=db_user)
     finally:
         db.close()
     # Stash the raw token so HTML-serving endpoints can mint a short-lived
@@ -405,6 +445,7 @@ async def _resolve_asset_user(request: Request) -> UserAuthDetails:
     # images, css, js) which cannot carry an Authorization header.
     try:
         request.state.asset_token = token
+        request.state.app_scope = app_scope
     except Exception:
         pass
     return user

@@ -19,7 +19,9 @@ import { storeToRefs } from 'pinia';
 import { useAppsStore } from '../../stores/apps';
 import { useDiscussionsStore } from '../../stores/discussions';
 import { useSkillsStore } from '../../stores/skills';
+import { useDataStore } from '../../stores/data';
 import { useUiStore } from '../../stores/ui';
+import useEventBus from '../../services/eventBus';
 
 import IconChatBubbleLeftRight from '../../assets/icons/IconChatBubbleLeftRight.vue';
 import IconClock from '../../assets/icons/IconClock.vue';
@@ -27,6 +29,8 @@ import IconXMark from '../../assets/icons/IconXMark.vue';
 import IconArrowPath from '../../assets/icons/IconArrowPath.vue';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 import IconCode from '../../assets/icons/IconCode.vue';
+import IconSettings from '../../assets/icons/IconSettings.vue';
+import IconMcp from '../../assets/icons/IconMcp.vue';
 import IconMinus from '../../assets/icons/IconMinus.vue';
 import IconThinking from '../../assets/icons/IconThinking.vue';
 import IconChevronRight from '../../assets/icons/IconChevronRight.vue';
@@ -51,12 +55,19 @@ const props = defineProps({
     initialFile: { type: String, default: '' },
     /** 'chat' | 'versions' */
     initialTab: { type: String, default: 'chat' },
+    /**
+     * When true the panel renders in-flow (fills its container) instead of
+     * floating over the app preview. Default true so building never hides the
+     * running app; the user can still undock to a floating panel from the header.
+     */
+    docked: { type: Boolean, default: true },
 });
-const emit = defineEmits(['update:open', 'refresh']);
+const emit = defineEmits(['update:open', 'update:docked', 'refresh']);
 
 const appsStore = useAppsStore();
 const discussionsStore = useDiscussionsStore();
 const skillsStore = useSkillsStore();
+const dataStore = useDataStore();
 const uiStore = useUiStore();
 
 const { activeAppId, activeApp, files, fileList, canEdit } = storeToRefs(appsStore);
@@ -71,11 +82,20 @@ const { messages: storeMessages, generationInProgress, currentDiscussionId } = s
 const messages = computed(() => (storeMessages.value || []).filter(
     msg => msg && typeof msg === 'object',
 ));
-const {
-    designCatalog, designChoice, companionConfig,
-    isLoadingDesign, isApplyingTemplate,
-} = storeToRefs(appsStore);
+const { companionConfig, isLoadingDesign } = storeToRefs(appsStore);
 const { skills: availableSkills } = storeToRefs(skillsStore);
+
+// Generation on an app discussion is announced through the event bus instead of
+// a full transcript reload (see `handleGenerationStatus` in the discussions
+// store). This overlay owns the light refresh: code bundle + preview only.
+const { on: onBus, off: offBus } = useEventBus();
+const { userMcps, systemMcps } = storeToRefs(dataStore);
+const activeDiscussion = computed(() => discussionsStore.activeDiscussion || null);
+const availableMcps = computed(() => [
+    ...(userMcps.value || []),
+    ...(systemMcps.value || []),
+]);
+const selectedMcpTools = computed(() => activeDiscussion.value?.active_tools || []);
 
 const isOpen = computed({
     get: () => props.open,
@@ -119,6 +139,90 @@ function partsFor(message) {
     return parts;
 }
 
+/**
+ * Structured callback events (lollms_client EventMode contract, section 2.2).
+ *
+ * Callback events are telemetry: they never enter the message content, so the
+ * tag parser cannot see them. In a pure tag stream most of this already rides
+ * inline as <processing>/<tool> blocks; we therefore skip the event types the
+ * parser already renders (`info`, whose payload is mirrored by processing
+ * blocks) to avoid showing the same step twice in MIXED streams.
+ */
+const CALLBACK_EVENT_META = {
+    tool_call: { label: 'Tool call', tone: 'tool' },
+    tool_output: { label: 'Tool output', tone: 'tool' },
+    step_start: { label: 'Step start', tone: 'processing' },
+    step_end: { label: 'Step end', tone: 'processing' },
+    warning: { label: 'Warning', tone: 'warn' },
+    error: { label: 'Error', tone: 'error' },
+    exception: { label: 'Error', tone: 'error' },
+    form_submitted: { label: 'Form submitted', tone: 'form' },
+};
+
+function eventBody(event) {
+    const content = event?.content ?? event?.message ?? event?.detail;
+    if (content == null) return '';
+    if (typeof content === 'string') return content;
+    try {
+        return JSON.stringify(content, null, 2);
+    } catch {
+        return String(content);
+    }
+}
+
+function eventLabel(event, descriptor) {
+    const meta = event?.meta || event?.content || {};
+    const name = meta.tool_name || meta.name || (typeof meta === 'object' ? meta.id : '');
+    return name ? `${descriptor.label}: ${name}` : descriptor.label;
+}
+
+/** Callback telemetry worth showing in the transcript, in arrival order. */
+function structuredEventsFor(message) {
+    const events = Array.isArray(message?.events) ? message.events : [];
+    return events
+        .filter(event => event && typeof event === 'object')
+        .filter(event => Object.prototype.hasOwnProperty.call(CALLBACK_EVENT_META, event.type))
+        .map((event, index) => {
+            const descriptor = CALLBACK_EVENT_META[event.type];
+            const body = eventBody(event);
+            const meta = event?.meta || {};
+            return {
+                key: `${message?.id || 'msg'}-ev-${index}`,
+                label: eventLabel(event, descriptor),
+                tone: descriptor.tone,
+                meta: event?.type || '',
+                status: meta.success === false || meta.status === 'error' ? 'error' : (meta.status || ''),
+                body,
+                lines: countLines(body),
+                closed: true,
+            };
+        });
+}
+
+/** Forms declared by the turn (form_ready callback or recovered from tags). */
+function formsFor(message) {
+    const forms = Array.isArray(message?.forms) ? message.forms : [];
+    return forms.filter(form => form && typeof form === 'object').map((form, index) => {
+        const fields = Array.isArray(form.fields) ? form.fields : [];
+        return {
+            key: `${message?.id || 'msg'}-form-${index}`,
+            label: form.title || form.id || 'Form',
+            fields: fields.map(field => field?.label || field?.name || field?.type || '').filter(Boolean),
+        };
+    });
+}
+
+/** Sources & references attached to the turn (RAG / web). */
+function sourcesFor(message) {
+    const sources = message?.sources || message?.metadata?.sources || [];
+    return (Array.isArray(sources) ? sources : []).filter(source => source && typeof source === 'object');
+}
+
+function sourceHref(source) {
+    const raw = String(source?.url || source?.source || '').trim();
+    return /^https?:\/\//i.test(raw) ? raw : '';
+}
+
 /** Short, single-line reasoning preview for the collapsed thinking header. */
 function thoughtPreview(text) {
     const line = String(text || '')
@@ -132,7 +236,7 @@ function thoughtPreview(text) {
 // Attaching files, images, datastores, skills, notes and MCP tools is delegated
 // to `CompanionAttachMenu`, which mirrors the main composer's ingest popover
 // against the app's own discussion. The composer therefore ships no per-message
-// effort control: the companion effort saved in the Design tab is applied
+// effort control: the companion effort saved in the Settings tab is applied
 // server-side on every app turn, so a second control here could only fight it.
 
 /**
@@ -301,6 +405,17 @@ async function resendMessage(message) {
     isResending.value = true;
     try {
         await ensureDiscussion();
+        // Resend is a BRANCH from this user message: point the server's active
+        // branch at it and reload the truncated path first, so every stale
+        // sibling branch (the old reply and anything after it) disappears from
+        // the UI instead of the new reply being appended after the old one.
+        if (typeof discussionsStore.switchBranch === 'function') {
+            await discussionsStore.switchBranch(message.id);
+        } else {
+            const list = storeMessages.value || [];
+            const idx = list.findIndex(m => m.id === message.id);
+            if (idx >= 0) storeMessages.value = list.slice(0, idx + 1);
+        }
         await sendPrompt(text, { skipClear: true, isResend: true, anchorId: message.id });
     } finally {
         isResending.value = false;
@@ -478,11 +593,41 @@ async function clearConversation() {
     }
 }
 
-async function scrollChatToBottom() {
+/** True while the chat view is (near) the bottom; scrolling up disables auto-follow. */
+const chatFollowBottom = ref(true);
+
+function updateChatFollowState() {
+    const node = chatScroll.value;
+    if (!node) return;
+    const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
+    chatFollowBottom.value = distance < 80;
+}
+
+async function scrollChatToBottom(force = false) {
     await nextTick();
     const node = chatScroll.value;
-    if (node) node.scrollTop = node.scrollHeight;
+    if (!node) return;
+    if (!force && !chatFollowBottom.value) return;
+    node.scrollTop = node.scrollHeight;
+    chatFollowBottom.value = true;
 }
+
+// Keep the newest content in view while messages grow: new bubbles always
+// jump to the bottom, streamed content follows only when the user is already
+// at the bottom (so reading earlier messages is never interrupted).
+watch(
+    () => {
+        const list = messages.value;
+        const last = list[list.length - 1];
+        const lastLen = last ? (last.content || '').length + (last.thoughts || '').length : 0;
+        return `${list.length}:${last ? last.id : ''}:${lastLen}`;
+    },
+    async () => {
+        const last = messages.value[messages.value.length - 1];
+        if (last && last.isStreaming && !chatFollowBottom.value) return;
+        await scrollChatToBottom();
+    }
+);
 
 async function ensureDiscussion() {
     const id = activeAppId.value;
@@ -581,7 +726,8 @@ async function sendPrompt(forcedText = null, options = {}) {
     pastedImage.value = null;
     isSending.value = true;
     changedPaths.value = [];
-    await scrollChatToBottom();
+    chatFollowBottom.value = true;
+    await scrollChatToBottom(true);
 
     generationSnapshot.value = _versionSnapshot();
     try {
@@ -598,10 +744,14 @@ async function sendPrompt(forcedText = null, options = {}) {
         await discussionsStore.sendMessage(payload);
         // `sendMessage()` resolves when the request has been accepted, not when
         // the assistant finished writing: generation usually continues as a
-        // background task. Every completion therefore goes through the
-        // `isGenerating` falling-edge watcher below - this call only covers the
-        // case where the request produced no background task at all.
-        if (!generationInProgress?.value) await syncAfterGeneration(appId);
+        // background task and the completion is handled by the
+        // `generationInProgress` falling-edge watcher below. Only if no
+        // generation ever starts (instant error / no background task) do we
+        // fall back to syncing - and we give the WS status a moment to arrive
+        // first so a normal turn is not synced twice.
+        setTimeout(async () => {
+            if (!generationInProgress?.value) await syncAfterGeneration(appId);
+        }, 1200);
     } catch (e) {
         generationSnapshot.value = null;
         uiStore.addNotification('The assistant could not answer. Check the task manager.', 'error');
@@ -614,34 +764,59 @@ async function sendPrompt(forcedText = null, options = {}) {
 /** File versions captured when the prompt was sent, to diff the outcome. */
 const generationSnapshot = ref(null);
 
+/** Single-flight guard: the falling edge and the bus signal describe the SAME
+ *  generation end, so only one refresh pass may run. */
+let syncInFlight = null;
+
 /**
  * Re-read the project once the assistant has written to it.
  *
  * The assistant edits through the artefact system, so the store's snapshot is
  * stale until the bundle is fetched again - that single reload is what makes
- * the editor, the file list and the preview reflect the new code.
+ * the editor, the file list and the preview reflect the new code. `refresh`
+ * tells the workspace to reload ONLY the preview iframe; the discussion
+ * transcript is not touched.
  */
 async function syncAfterGeneration(appId = activeAppId.value) {
     if (!appId) return;
-    await appsStore.refreshFiles(appId);
-    const snapshot = generationSnapshot.value;
-    if (snapshot) {
-        changedPaths.value = [..._versionSnapshot().entries()]
-            .filter(([path, version]) => snapshot.get(path) !== version)
-            .map(([path]) => path);
-        generationSnapshot.value = null;
-    }
-    emit('refresh');
+    if (syncInFlight) return syncInFlight;
+    syncInFlight = (async () => {
+        try {
+            await appsStore.refreshFiles(appId);
+            const snapshot = generationSnapshot.value;
+            if (snapshot) {
+                changedPaths.value = [..._versionSnapshot().entries()]
+                    .filter(([path, version]) => snapshot.get(path) !== version)
+                    .map(([path]) => path);
+                generationSnapshot.value = null;
+            }
+            emit('refresh');
+        } finally {
+            syncInFlight = null;
+        }
+    })();
+    return syncInFlight;
 }
 
+const isStopping = ref(false);
+
 async function stopGeneration() {
-    if (typeof discussionsStore.stopGeneration !== 'function') return;
+    if (typeof discussionsStore.stopGeneration !== 'function' || isStopping.value) return;
+    isStopping.value = true;
     try {
         await discussionsStore.stopGeneration();
     } catch (e) {
         // Stopping is best-effort: the generation may already have finished.
+    } finally {
+        // The button only leaves the "stopping" state once generation is truly
+        // over; the watcher below clears the flag if the stop resolves first.
+        if (!generationInProgress?.value) isStopping.value = false;
     }
 }
+
+watch(generationInProgress, (active) => {
+    if (!active) isStopping.value = false;
+});
 
 // -- Versions ----------------------------------------------------------------
 const versionPath = ref('');
@@ -703,7 +878,7 @@ async function loadVersions(path = versionPath.value) {
         versions.value = Array.isArray(data?.versions) ? data.versions : [];
     } catch (e) {
         versions.value = [];
-        uiStore.addNotification('Could not load this file's versions.', 'error');
+        uiStore.addNotification("Could not load this file's versions.", 'error');
     } finally {
         isLoadingVersions.value = false;
     }
@@ -777,6 +952,7 @@ const CAPABILITY_LABELS = {
     a11y: { label: 'Accessible', hint: 'Enforce keyboard + contrast baseline.' },
     self_verify: { label: 'Self-check', hint: 'Re-read and fix its own output.' },
     console: { label: 'Console', hint: 'Read runtime errors when debugging.' },
+    assets: { label: 'Assets', hint: 'Generate and inspect art assets (textures, 3D models).' },
 };
 
 const EFFORT_LEVELS = [
@@ -788,21 +964,8 @@ const EFFORT_LEVELS = [
     { value: 'max', label: 'Max', hint: 'Maximum effort, slowest.' },
 ];
 
-/** Local draft of the picker, so the UI is responsive before it is saved. */
-const draftDesign = ref({ blueprint: '', theme: '', device: '' });
 const isSkillPickerOpen = ref(false);
-
-const themeOptions = computed(() => designCatalog.value?.themes || []);
-const blueprintOptions = computed(() => designCatalog.value?.blueprints || []);
-const deviceOptions = computed(() => designCatalog.value?.devices || []);
-const isDesignReady = computed(() => Boolean(designCatalog.value));
-
-const selectedBlueprint = computed(
-    () => blueprintOptions.value.find(row => row.id === draftDesign.value.blueprint) || null
-);
-const selectedTheme = computed(
-    () => themeOptions.value.find(row => row.id === draftDesign.value.theme) || null
-);
+const isToolPickerOpen = ref(false);
 
 const capabilities = computed(() => companionConfig.value?.capabilities || {});
 const companionEffort = computed(() => companionConfig.value?.effort - null);
@@ -814,68 +977,42 @@ const attachedSkills = computed(() =>
     )
 );
 
-/** Keep the local draft in sync whenever the stored choice changes. */
-watch(
-    designChoice,
-    (choice) => {
-        if (!choice) return;
-        draftDesign.value = {
-            blueprint: choice.blueprint || '',
-            theme: choice.theme || '',
-            device: choice.device || '',
-        };
-    },
-    { immediate: true }
+const attachedMcpTools = computed(() =>
+    availableMcps.value.filter(mcp => isMcpSelected(mcp))
 );
 
-async function loadDesignPanel() {
-    if (!activeAppId.value) return;
-    await appsStore.fetchDesignCatalog();
-    await appsStore.fetchAppConfig(activeAppId.value);
-    if (availableSkills.value.length === 0) {
-        await skillsStore.fetchSkills();
-    }
+function isMcpSelected(mcp) {
+    const selected = selectedMcpTools.value || [];
+    return selected.includes(mcp.name) || selected.includes(mcp.id);
 }
 
-/** Persist the picker without touching any file. */
-async function saveDesign() {
+/** Toggle one MCP toolset on the app's discussion (same path as the attach menu). */
+async function toggleMcpTool(mcp) {
+    const discussionId = discussionsStore.currentDiscussionId || activeAppId.value;
+    if (!discussionId) return;
+    const name = mcp.name || mcp.id;
+    const current = new Set(selectedMcpTools.value || []);
+    if (current.has(name)) current.delete(name);
+    else current.add(name);
     try {
-        await appsStore.saveDesignChoice({ ...draftDesign.value });
-        uiStore.addNotification('Design saved - it applies from the next message.', 'success');
+        await discussionsStore.updateDiscussionMcps({
+            discussionId,
+            mcp_tool_ids: Array.from(current),
+        });
     } catch (e) {
         // The store already surfaced the failure.
     }
 }
 
-/** Persist the picker AND write the template files into the project. */
-/**
- * Restyle the app by ASKING the companion, never by overwriting its files.
- *
- * A template only makes sense before any code exists, which is exactly what the
- * new-app wizard handles. Once the app holds real work, writing template files
- * over it would destroy that work, so the chosen style becomes a concrete
- * instruction and is sent as an ordinary companion turn: the model edits the
- * existing files, and every change still lands in the Versions tab where it can
- * be reverted.
- */
-async function applyDesignTemplate() {
-    if (isApplyingTemplate.value || isGenerating.value) return;
-    if (!activeAppId.value) {
-        uiStore.addNotification('Open an app before restyling it.', 'warning');
-        return;
+async function loadDesignPanel() {
+    if (!activeAppId.value) return;
+    await appsStore.fetchAppConfig(activeAppId.value);
+    if (availableSkills.value.length === 0) {
+        await skillsStore.fetchSkills();
     }
-
-    const instruction = await appsStore.restyleApp({ ...draftDesign.value }, activeAppId.value);
-    if (!instruction) {
-        uiStore.addNotification('Pick a structure, theme or device first.', 'info');
-        return;
+    if (availableMcps.value.length === 0) {
+        await dataStore.fetchMcps();
     }
-
-    // Sent through the normal send pipeline so a restyle is an ordinary,
-    // revertible conversation turn rather than a file-level side effect.
-    activeTab.value = 'chat';
-    prompt.value = instruction;
-    await sendPrompt();
 }
 
 async function toggleCapability(key) {
@@ -921,13 +1058,27 @@ watch(
     }
 );
 
-// Falling edge of generation = the assistant finished writing. Without this the
-// workspace would keep showing the pre-generation tree for background tasks.
-watch(isGenerating, async (generating, wasGenerating) => {
+// Falling edge of generation = the assistant finished writing. Watch the WS
+// generation status itself (not the derived `isSending || generating` combo):
+// the derived flag flaps true->false at the START of a turn (isSending is
+// cleared before the backend's `generation_status: true` arrives), which would
+// fire this once for nothing and reload the preview/files needlessly.
+watch(generationInProgress, async (generating, wasGenerating) => {
     if (!wasGenerating || generating) return;
     await syncAfterGeneration();
     await scrollChatToBottom();
 });
+
+// Same falling edge, announced by the discussions store for app projects where
+// it deliberately skips the whole-discussion reload. Single-flight in
+// `syncAfterGeneration` keeps the two signals from double-refreshing.
+function handleAppGenerationFinished(payload) {
+    if (payload?.discussion_id && payload.discussion_id !== activeAppId.value) return;
+    syncAfterGeneration();
+}
+onBus('app:generation-finished', handleAppGenerationFinished);
+
+
 
 watch(activeAppId, async (id) => {
     partsCache.clear();
@@ -963,6 +1114,7 @@ onMounted(async () => {
 onUnmounted(() => {
     partsCache.clear();
     if (copiedTimer) clearTimeout(copiedTimer);
+    offBus('app:generation-finished', handleAppGenerationFinished);
 });
 
 function openVersionsFor(path) {
@@ -1043,10 +1195,13 @@ function openVersionsFor(path) {
         <span class="companion-badge" v-if="changedPaths.length">{{ changedPaths.length }}</span>
     </button>
 
-    <!-- -- OVERLAY -- -->
+    <!-- -- OVERLAY (docked in-flow beside the preview, or floating) -- -->
     <div
         v-else-if="hasActiveApp"
-        class="companion-panel fixed bottom-3 right-3 z-40 w-[min(94vw,470px)] h-[min(80vh,660px)] flex flex-col rounded-2xl border border-border-main bg-bg-card shadow-2xl overflow-visible"
+        class="companion-panel flex flex-col border border-border-main bg-bg-card overflow-hidden"
+        :class="props.docked
+            ? 'companion-panel--docked w-full h-full rounded-none border-0 border-l'
+            : 'companion-panel--floating fixed bottom-3 right-3 z-40 w-[min(94vw,470px)] h-[min(80vh,660px)] rounded-2xl shadow-2xl overflow-visible'"
     >
         <!-- Header -->
         <div class="shrink-0 flex items-center justify-between gap-2 px-2.5 py-2 border-b border-border-main bg-gradient-to-r from-blue-500/10 via-indigo-500/10 to-transparent">
@@ -1082,14 +1237,14 @@ function openVersionsFor(path) {
                         <span v-if="versions.length" class="ml-0.5 px-1 rounded bg-black/20 text-[9px]">{{ versions.length }}</span>
                     </button>
                     <button
-                        @click="activeTab = 'design'"
+                        @click="activeTab = 'settings'"
                         class="px-2 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 transition-all"
-                        :class="activeTab === 'design'
+                        :class="activeTab === 'settings'
                             ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/40'
                             : 'text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800'"
                     >
-                        <IconCode class="w-3.5 h-3.5" />
-                        Design
+                        <IconSettings class="w-3.5 h-3.5" />
+                        Settings
                     </button>
                 </div>
             </div>
@@ -1111,6 +1266,23 @@ function openVersionsFor(path) {
                     <IconTrash class="w-4 h-4" />
                 </button>
                 <button
+                    @click="emit('update:docked', !props.docked)"
+                    class="p-1 rounded-lg text-gray-400 hover:text-blue-600 dark:hover:text-blue-300 hover:bg-gray-100 dark:hover:bg-gray-800"
+                    :title="props.docked ? 'Float the companion panel' : 'Dock beside the preview'"
+                    :aria-pressed="props.docked"
+                >
+                    <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect v-if="props.docked" x="3" y="4" width="18" height="16" rx="2" />
+                        <path v-if="props.docked" d="M15 4v16" />
+                        <template v-else>
+                            <rect x="7" y="3" width="14" height="14" rx="2" />
+                            <path d="M3 11V8" />
+                            <rect x="3" y="11" width="4" height="4" rx="1" />
+                        </template>
+                    </svg>
+                </button>
+                <button
                     @click="isOpen = false"
                     class="p-1 rounded-lg text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-800"
                     title="Close"
@@ -1123,7 +1295,7 @@ function openVersionsFor(path) {
 
         <!-- Composer -->
         <div v-if="activeTab === 'chat'" class="grow flex flex-col min-h-0">
-            <div ref="chatScroll" class="grow overflow-y-auto p-3 space-y-2 custom-scrollbar">
+            <div ref="chatScroll" @scroll.passive="updateChatFollowState" class="grow overflow-y-auto p-3 space-y-2 custom-scrollbar">
                 <!-- Loading the app's discussion: spinner instead of a flash of empty state. -->
     <div v-if="isLoadingDiscussion" class="flex flex-col items-center justify-center gap-2 py-10 text-gray-400">
         <IconAnimateSpin class="w-5 h-5 animate-spin text-blue-500" />
@@ -1193,6 +1365,20 @@ function openVersionsFor(path) {
                                 <pre class="tag-body">{{ msg.thoughts }}</pre>
                             </details>
 
+                            <!-- Generation failure captured client-side (survives finalize). -->
+                            <details
+                                v-if="msg.metadata?.generation_error?.message"
+                                class="tag-card tag-error"
+                                open
+                            >
+                                <summary>
+                                    <span class="tag-dot" aria-hidden="true"></span>
+                                    <span class="tag-label">Generation error</span>
+                                    <span class="tag-status status-error">error</span>
+                                </summary>
+                                <pre class="tag-body">{{ msg.metadata.generation_error.details || msg.metadata.generation_error.message }}</pre>
+                            </details>
+
                             <template v-for="(part, index) in partsFor(msg)" :key="`${msg.id}-${index}`">
                                 <div v-if="part.kind === 'text'" class="md-body" v-html="part.html"></div>
 
@@ -1230,6 +1416,63 @@ function openVersionsFor(path) {
                                     <span v-if="part.meta" class="tag-meta">{{ part.meta }}</span>
                                 </div>
                             </template>
+
+                            <!-- Callback-mode telemetry (FULL/MIXED EventMode): these
+                                 events never enter the content, so the tag parser
+                                 cannot see them. Hidden when the stream already
+                                 carried the same step as an inline tag block. -->
+                            <template v-for="event in structuredEventsFor(msg)" :key="event.key">
+                                <details v-if="event.body" class="tag-card" :class="`tag-${event.tone}`">
+                                    <summary>
+                                        <span class="tag-dot" aria-hidden="true"></span>
+                                        <span class="tag-label">{{ event.label }}</span>
+                                        <span v-if="event.meta" class="tag-meta">{{ event.meta }}</span>
+                                        <span
+                                            v-if="event.status"
+                                            class="tag-status"
+                                            :class="`status-${event.status}`"
+                                        >{{ event.status }}</span>
+                                        <span v-if="event.lines" class="tag-count">{{ event.lines }} line{{ event.lines === 1 ? '' : 's' }}</span>
+                                        <IconChevronRight class="w-2.5 h-2.5 tag-arrow ml-auto shrink-0" />
+                                    </summary>
+                                    <pre class="tag-body">{{ event.body }}</pre>
+                                </details>
+                                <div v-else class="tag-card tag-chip" :class="`tag-${event.tone}`">
+                                    <span class="tag-dot" aria-hidden="true"></span>
+                                    <span class="tag-label">{{ event.label }}</span>
+                                    <span v-if="event.meta" class="tag-meta">{{ event.meta }}</span>
+                                </div>
+                            </template>
+
+                            <!-- Forms requested by the turn (read-only here). -->
+                            <div
+                                v-for="form in formsFor(msg)"
+                                :key="form.key"
+                                class="tag-card tag-chip tag-form"
+                                :title="form.fields.length ? form.fields.join(', ') : form.label"
+                            >
+                                <span class="tag-dot" aria-hidden="true"></span>
+                                <span class="tag-label">{{ form.label }}</span>
+                                <span v-if="form.fields.length" class="tag-count">
+                                    {{ form.fields.length }} field{{ form.fields.length === 1 ? '' : 's' }}
+                                </span>
+                            </div>
+
+                            <!-- Sources & references returned with the answer. -->
+                            <div v-if="sourcesFor(msg).length" class="mt-1 flex flex-col gap-0.5">
+                                <span class="text-[8px] font-black uppercase tracking-wider text-gray-400">
+                                    Sources ({{ sourcesFor(msg).length }})
+                                </span>
+                                <a
+                                    v-for="(source, sIndex) in sourcesFor(msg)"
+                                    :key="`${msg.id}-src-${sIndex}`"
+                                    :href="sourceHref(source) || undefined"
+                                    :target="sourceHref(source) ? '_blank' : undefined"
+                                    rel="noopener noreferrer"
+                                    class="text-[9.5px] truncate text-blue-600 dark:text-blue-400 hover:underline"
+                                    :title="source.title || source.url || source.source || ''"
+                                >{{ source.title || source.name || source.url || source.source || 'Source' }}</a>
+                            </div>
                         </template>
                     </div>
 
@@ -1363,9 +1606,13 @@ function openVersionsFor(path) {
                     <button
                         v-if="isGenerating"
                         @click="stopGeneration"
-                        class="btn btn-secondary h-9 px-2.5 text-[10px] font-black uppercase tracking-wider shrink-0"
+                        :disabled="isStopping"
+                        class="btn h-9 px-2.5 text-[10px] font-black uppercase tracking-wider shrink-0 flex items-center gap-1 bg-red-600 hover:bg-red-700 text-white border-red-600 disabled:opacity-70"
                         title="Stop the current generation"
-                    >Stop</button>
+                    >
+                        <IconAnimateSpin v-if="isStopping" class="w-3 h-3 animate-spin" />
+                        {{ isStopping ? 'Stopping' : 'Stop' }}
+                    </button>
                     <button
                         v-else
                         @click="sendPrompt()"
@@ -1480,89 +1727,15 @@ function openVersionsFor(path) {
             </div>
         </div>
 
-        <!-- Design + companion tab -->
+        <!-- Settings tab: companion capabilities, effort, skills and extra tools -->
         <div v-else class="grow overflow-y-auto custom-scrollbar p-2.5 space-y-3">
-            <div v-if="!isDesignReady" class="flex items-center justify-center py-10">
+            <div v-if="isLoadingDesign && !companionConfig" class="flex items-center justify-center py-10">
                 <IconAnimateSpin class="w-4 h-4 animate-spin text-blue-500" />
             </div>
-
-            <template v-else>
-                <!-- Blueprint -->
+            <template v-else-if="companionConfig">
+                <!-- Extra capabilities -->
                 <section>
-                    <h4 class="design-section-title">Structure</h4>
-                    <div class="grid grid-cols-2 gap-1.5">
-                        <button
-                            v-for="bp in blueprintOptions"
-                            :key="bp.id"
-                            @click="draftDesign.blueprint = bp.id"
-                            class="design-option"
-                            :class="draftDesign.blueprint === bp.id ? 'is-selected' : ''"
-                            :title="bp.description"
-                        >
-                            <span class="design-option__name">{{ bp.name }}</span>
-                            <span class="design-option__kind">{{ bp.kind === 'app' ? 'App' : 'Web' }}</span>
-                        </button>
-                    </div>
-                    <p v-if="selectedBlueprint" class="design-note">{{ selectedBlueprint.target }}</p>
-                </section>
-
-                <!-- Theme -->
-                <section>
-                    <h4 class="design-section-title">Theme</h4>
-                    <div class="grid grid-cols-2 gap-1.5">
-                        <button
-                            v-for="theme in themeOptions"
-                            :key="theme.id"
-                            @click="draftDesign.theme = theme.id"
-                            class="design-option"
-                            :class="draftDesign.theme === theme.id ? 'is-selected' : ''"
-                            :title="theme.description"
-                        >
-                            <span class="design-option__swatch" :style="{ background: theme.accent }"></span>
-                            <span class="design-option__name">{{ theme.name }}</span>
-                        </button>
-                    </div>
-                    <p v-if="selectedTheme" class="design-note">{{ selectedTheme.mood }}</p>
-                </section>
-
-                <!-- Device strategy -->
-                <section>
-                    <h4 class="design-section-title">Devices</h4>
-                    <div class="flex flex-col gap-1">
-                        <button
-                            v-for="device in deviceOptions"
-                            :key="device.id"
-                            @click="draftDesign.device = device.id"
-                            class="design-option design-option--wide"
-                            :class="draftDesign.device === device.id ? 'is-selected' : ''"
-                        >
-                            <span class="design-option__name">{{ device.name }}</span>
-                            <span class="design-option__desc">{{ device.description }}</span>
-                        </button>
-                    </div>
-                </section>
-
-                <div class="flex gap-1.5">
-                    <button
-                        @click="saveDesign"
-                        :disabled="!canEdit"
-                        class="btn btn-secondary flex-1 !text-[10px] !py-1.5"
-                        title="Remember this style for the next message, without editing your files"
-                    >Save choice</button>
-                    <button
-                        @click="applyDesignTemplate"
-                        :disabled="!canEdit || isGenerating || isApplyingTemplate"
-                        class="btn btn-primary flex-1 !text-[10px] !py-1.5 flex items-center justify-center gap-1"
-                        title="Ask the companion to restyle the app this way"
-                    >
-                        <IconAnimateSpin v-if="isApplyingTemplate" class="w-3 h-3 animate-spin" />
-                        Restyle with AI
-                    </button>
-                </div>
-
-                <!-- Capabilities -->
-                <section>
-                    <h4 class="design-section-title">Companion capabilities</h4>
+                    <h4 class="design-section-title">LLM capabilities</h4>
                     <div class="flex flex-wrap gap-1">
                         <button
                             v-for="(meta, key) in CAPABILITY_LABELS"
@@ -1574,6 +1747,9 @@ function openVersionsFor(path) {
                             :title="meta.hint"
                         >{{ meta.label }}</button>
                     </div>
+                    <p class="design-note">
+                        Extra capabilities shape what the companion may use and build for this app.
+                    </p>
                 </section>
 
                 <!-- Effort -->
@@ -1638,10 +1814,56 @@ function openVersionsFor(path) {
                     </div>
                 </section>
 
+                <!-- Extra tools (MCP toolsets) -->
+                <section>
+                    <div class="flex items-center justify-between gap-2">
+                        <h4 class="design-section-title !mb-0">Extra tools</h4>
+                        <button
+                            @click="isToolPickerOpen = !isToolPickerOpen"
+                            :disabled="!canEdit"
+                            class="text-[9px] font-black uppercase tracking-wider text-blue-600 dark:text-blue-400 hover:underline"
+                        >{{ isToolPickerOpen ? 'Done' : 'Attach' }}</button>
+                    </div>
+
+                    <div v-if="attachedMcpTools.length" class="flex flex-wrap gap-1 mt-1">
+                        <span v-for="mcp in attachedMcpTools" :key="mcp.id || mcp.name" class="skill-chip">
+                            <IconMcp class="w-2.5 h-2.5" />
+                            {{ mcp.name }}
+                            <button
+                                v-if="canEdit"
+                                @click="toggleMcpTool(mcp)"
+                                class="skill-chip__remove"
+                                :aria-label="`Detach ${mcp.name}`"
+                            >x</button>
+                        </span>
+                    </div>
+                    <p v-else-if="!isToolPickerOpen" class="design-note">
+                        No extra tool attached. Attach an MCP toolset to give the companion new abilities.
+                    </p>
+
+                    <div v-if="isToolPickerOpen" class="mt-1 max-h-40 overflow-y-auto custom-scrollbar rounded-lg border border-border-main divide-y divide-border-main">
+                        <p v-if="availableMcps.length === 0" class="px-2 py-2 text-[10px] text-gray-400 italic">
+                            No MCP toolsets are configured.
+                        </p>
+                        <button
+                            v-for="mcp in availableMcps"
+                            :key="mcp.id || mcp.name"
+                            @click="toggleMcpTool(mcp)"
+                            class="w-full text-left px-2 py-1.5 flex items-center gap-1.5 hover:bg-gray-50 dark:hover:bg-gray-800"
+                            :class="isMcpSelected(mcp) ? 'bg-blue-50 dark:bg-blue-950/40' : ''"
+                        >
+                            <IconMcp class="w-3 h-3 shrink-0 text-gray-400" />
+                            <span class="text-[10px] font-semibold truncate flex-1">{{ mcp.name }}</span>
+                            <span class="text-[8px] uppercase tracking-wider text-gray-400">
+                                {{ mcp.is_system ? 'system' : 'mine' }}
+                            </span>
+                        </button>
+                    </div>
+                </section>
+
                 <p class="text-[9px] leading-snug text-gray-400 italic pt-1 border-t border-border-main">
-                    These choices guide every message the companion writes, and the effort level
-                    drives its reasoning. Restyling an app that already has code always goes
-                    through the companion, so your files are edited rather than replaced.
+                    These choices guide every message the companion writes. The effort level drives
+                    its reasoning, and attached skills or extra tools extend what it can do.
                 </p>
             </template>
         </div>
@@ -1820,6 +2042,8 @@ function openVersionsFor(path) {
 .tag-image      { --tag-accent: #ec4899; }
 .tag-memory     { --tag-accent: #818cf8; }
 .tag-plan       { --tag-accent: #10b981; }
+.tag-warn       { --tag-accent: #f59e0b; }
+.tag-error      { --tag-accent: #ef4444; }
 
 .tag-card > summary {
     display: flex;
@@ -2022,7 +2246,7 @@ function openVersionsFor(path) {
     background: rgb(148 163 184 / 0.16);
 }
 
-/* -- Design tab -- */
+/* -- Settings tab -- */
 .design-section-title {
     margin: 0 0 5px;
     font-size: 9px;
@@ -2030,48 +2254,6 @@ function openVersionsFor(path) {
     text-transform: uppercase;
     letter-spacing: 0.08em;
     color: rgb(148 163 184);
-}
-
-.design-option {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    padding: 6px 8px;
-    border-radius: 9px;
-    border: 1px solid var(--border-main, rgb(148 163 184 / 0.35));
-    background: transparent;
-    color: inherit;
-    font: inherit;
-    font-size: 10px;
-    text-align: left;
-    cursor: pointer;
-    transition: background-color 0.15s ease, border-color 0.15s ease;
-}
-.design-option:hover { background: rgb(148 163 184 / 0.12); }
-.design-option.is-selected {
-    border-color: #10b981;
-    background: rgb(16 185 129 / 0.12);
-}
-.design-option:disabled { opacity: 0.5; cursor: not-allowed; }
-
-.design-option--wide { flex-direction: column; align-items: flex-start; gap: 1px; }
-
-.design-option__name { font-weight: 700; }
-.design-option__kind {
-    margin-left: auto;
-    font-size: 8px;
-    font-weight: 800;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    opacity: 0.55;
-}
-.design-option__desc { font-size: 9px; line-height: 1.35; opacity: 0.6; }
-.design-option__swatch {
-    width: 9px;
-    height: 9px;
-    border-radius: 9999px;
-    flex-shrink: 0;
-    box-shadow: 0 0 0 1px rgb(148 163 184 / 0.45);
 }
 
 .design-note {

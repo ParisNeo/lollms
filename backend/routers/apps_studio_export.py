@@ -1,4 +1,4 @@
-﻿
+
 # backend/routers/apps_studio_export.py
 """
 Portable export of an Apps Studio app.
@@ -765,19 +765,35 @@ def build_app_bundle(
     entry: str,
     owner: str,
     schema_text: str,
+    target: str = "fastapi",
 ) -> bytes:
     """
-    Build the ZIP bytes of a standalone FastAPI project.
+    Build the ZIP bytes of a standalone project for ``target``.
 
+    Targets: ``fastapi`` (default), ``nodejs``, ``php`` and ``desktop``.
     ``root`` must already be the app's materialised file tree; the caller owns
     materialisation so this function stays a pure builder (easy to test).
     """
+    from backend.routers.apps_studio_export_targets import (
+        DEFAULT_TARGET,
+        build_target_files,
+    )
+
+    resolved_target = str(target or DEFAULT_TARGET).strip().lower() or DEFAULT_TARGET
+    try:
+        target_files = build_target_files(
+            resolved_target, title=title, slug=slug, entry=entry or "index.html", owner=owner
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     files = _collect_files(root)
     if not files:
         raise HTTPException(status_code=400, detail="This app has no files to export.")
 
     schema = _schema_for_export({}, schema_text)
     folder = _safe_bundle_name(slug or title)
+    is_fastapi = resolved_target == DEFAULT_TARGET
 
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -785,12 +801,16 @@ def build_app_bundle(
         for path in files:
             archive.write(path, prefix + path.relative_to(root).as_posix())
 
-        archive.writestr(prefix + "app.py", _export_app_py(title, slug, entry, owner))
-        archive.writestr(prefix + "requirements.txt", _REQUIREMENTS)
-        archive.writestr(
-            prefix + "README.md",
-            _EXPORT_README.format(title=title, entry=entry or "index.html"),
-        )
+        for name, content in target_files.items():
+            archive.writestr(prefix + name, content)
+
+        if is_fastapi:
+            archive.writestr(prefix + "app.py", _export_app_py(title, slug, entry, owner))
+            archive.writestr(prefix + "requirements.txt", _REQUIREMENTS)
+            archive.writestr(
+                prefix + "README.md",
+                _EXPORT_README.format(title=title, entry=entry or "index.html"),
+            )
         # Ship the declaration verbatim so the bundle stays byte-faithful to the
         # studio, and echo it resolved for anyone reading the archive.
         if schema_text.strip():
@@ -812,15 +832,21 @@ def build_app_export_router(router: APIRouter) -> None:
     @router.get("/apps/{project_id}/export")
     async def export_app(
         project_id: str,
+        target: str = "fastapi",
         current_user: UserAuthDetails = Depends(get_current_active_user),
     ):
         """
-        Download the app as a self-contained FastAPI project.
+        Download the app as a self-contained project for ``target``.
 
+        Targets: ``fastapi`` (default), ``nodejs``, ``php`` and ``desktop``.
         Allowed for anyone who can *use* the app: a friend holding a share grant
         can take a copy of what they were already given access to. Editing rules
-        are unaffected â€” this endpoint never writes to the project.
+        are unaffected — this endpoint never writes to the project.
         """
+        from backend.routers.apps_studio_export_targets import (
+            EXPORT_TARGETS,
+            TARGET_LABELS,
+        )
         from backend.routers.apps_studio import (
             BACKEND_SCHEMA_FILENAME,
             _load_project_for_any_user,
@@ -840,6 +866,16 @@ def build_app_export_router(router: APIRouter) -> None:
             artefact = None
         schema_text = (artefact or {}).get("content") or ""
 
+        resolved_target = str(target or "fastapi").strip().lower()
+        if resolved_target not in EXPORT_TARGETS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unknown export target '{target}'. Supported: "
+                    f"{', '.join(EXPORT_TARGETS)}."
+                ),
+            )
+
         payload = build_app_bundle(
             root=root,
             title=settings["title"],
@@ -847,12 +883,33 @@ def build_app_export_router(router: APIRouter) -> None:
             entry=settings["entry"],
             owner=owner,
             schema_text=schema_text,
+            target=resolved_target,
         )
 
-        filename = f"{_safe_bundle_name(settings['slug'])}-standalone.zip"
+        suffix = "" if resolved_target == "fastapi" else f"-{resolved_target}"
+        filename = f"{_safe_bundle_name(settings['slug'])}{suffix}-standalone.zip"
         return Response(
             content=payload,
             media_type="application/zip",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+
+    @router.get("/export-targets")
+    async def export_targets(
+        current_user: UserAuthDetails = Depends(get_current_active_user),
+    ):
+        """List the supported export targets (for the export picker UI)."""
+        from backend.routers.apps_studio_export_targets import (
+            DEFAULT_TARGET,
+            EXPORT_TARGETS,
+            TARGET_LABELS,
+        )
+
+        return {
+            "default": DEFAULT_TARGET,
+            "targets": [
+                {"id": key, "label": TARGET_LABELS.get(key, key), "default": key == DEFAULT_TARGET}
+                for key in EXPORT_TARGETS
+            ],
+        }
 

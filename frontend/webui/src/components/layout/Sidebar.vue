@@ -203,6 +203,20 @@ const plusButtonTitle = computed(() => {
     }
 });
 
+/**
+ * Opens the new-app wizard. The wizard lives in AppsWorkspace, which listens
+ * for the `lollms:new-app` window event; navigating first gives a freshly
+ * mounted workspace its listener before the event fires.
+ */
+async function openNewApp() {
+    if (route.path !== '/apps-studio') {
+        await router.push('/apps-studio');
+        setTimeout(() => window.dispatchEvent(new CustomEvent('lollms:new-app')), 120);
+    } else {
+        window.dispatchEvent(new CustomEvent('lollms:new-app'));
+    }
+}
+
 async function handlePlusClick() {
     switch (currentContext.value) {
         case 'notebooks':
@@ -248,8 +262,7 @@ async function handlePlusClick() {
             setTimeout(() => window.dispatchEvent(new CustomEvent('lollms:new-comic')), 120);
             break;
         case 'apps':
-            if (route.path !== '/apps-studio') await router.push('/apps-studio');
-            setTimeout(() => window.dispatchEvent(new CustomEvent('lollms:new-app')), 120);
+            openNewApp();
             break;
         case 'chat':
         default:
@@ -257,6 +270,7 @@ async function handlePlusClick() {
             break;
     }
 }
+
 </script>
 
 <template>
@@ -278,7 +292,11 @@ async function handlePlusClick() {
             <VoicesStudioList v-else-if="currentContext === 'voices'" class="h-full" />
             <ComicProjectList v-else-if="currentContext === 'comic'" class="h-full" />
             <CharacterProjectList v-else-if="currentContext === 'character'" class="h-full" />
-            <AppsProjectList v-else-if="currentContext === 'apps'" class="h-full" />
+            <AppsProjectList
+                v-else-if="currentContext === 'apps'"
+                class="h-full"
+                @open-new="openNewApp"
+            />
             <DiscussionList v-else class="h-full" />
           </div>
         </div>

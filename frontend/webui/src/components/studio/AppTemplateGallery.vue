@@ -68,6 +68,17 @@ function isActive(preset) {
     return props.activePreset === preset.id;
 }
 
+/** Human label for an app kind chip on the card. */
+const KIND_LABELS = {
+    app: 'App',
+    web: 'Web',
+    game: 'Game / 3D',
+    motion: 'Animation',
+};
+function kindLabel(kind) {
+    return KIND_LABELS[kind] || (kind === 'web' ? 'Web' : 'App');
+}
+
 /** Presets normally carry a normalised feature list; tolerate a bare one. */
 function featureCount(preset) {
     return Array.isArray(preset?.features) ? preset.features.length : 0;
@@ -103,7 +114,7 @@ function featureCount(preset) {
             <span class="preset-card__meta">
                 <span class="preset-card__head">
                     <span class="preset-card__name">{{ preset.name }}</span>
-                    <span class="preset-card__kind">{{ preset.kind === 'web' ? 'Web' : 'App' }}</span>
+                    <span class="preset-card__kind">{{ kindLabel(preset.kind) }}</span>
                 </span>
                 <span class="preset-card__tagline">{{ preset.tagline }}</span>
                 <span class="preset-card__axes">

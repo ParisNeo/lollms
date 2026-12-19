@@ -773,3 +773,55 @@ def decode_sso_token(token: str, secret_key: str, audience: str) -> Optional[dic
         return payload
     except JWTError:
         return None
+
+
+# --------------------------------------------------------------------------- #
+# App-scoped capability tokens
+#
+# An Apps Studio app document is untrusted code. It is served with a path-scoped
+# `access_token` cookie so its own sub-resources can authenticate, but that
+# cookie must NOT be a full interactive session: otherwise a hostile app could
+# take the cookie and call any platform API as the user.
+#
+# So the serve endpoint mints a *separate*, short-lived token that carries
+# `app_scope = "<owner>/<slug>"`. Session auth (`get_current_db_user_from_token`)
+# refuses any token with `app_scope`, while the app-facing asset resolver
+# accepts it and checks that the scope matches the app being requested.
+# --------------------------------------------------------------------------- #
+APP_SCOPE_CLAIM = "app_scope"
+APP_SCOPED_TOKEN_MINUTES = 20
+
+
+def create_app_scoped_token(base_token: str, owner: str, slug: str) -> Optional[str]:
+    """
+    Mint a short-lived app-scoped token from a validated session token.
+
+    Returns None when `base_token` is not a valid session token (so the caller
+    can fall back to not setting the cookie rather than leak a credential).
+    """
+    payload = decode_main_access_token(base_token)
+    if not payload or payload.get("sub") is None:
+        return None
+    if payload.get(APP_SCOPE_CLAIM):
+        # Already app-scoped: never re-scope (no scope escalation).
+        return None
+    scoped: dict = {
+        "sub": payload.get("sub"),
+        APP_SCOPE_CLAIM: f"{owner}/{slug}",
+    }
+    # Preserve the original issue time so a password change still invalidates it.
+    if payload.get("iat") is not None:
+        scoped["iat"] = payload["iat"]
+    return create_access_token(scoped, expires_delta=timedelta(minutes=APP_SCOPED_TOKEN_MINUTES))
+
+
+def is_app_scoped_payload(payload: Optional[dict]) -> bool:
+    """True when a decoded JWT payload is an app-scoped capability token."""
+    return bool(payload and payload.get(APP_SCOPE_CLAIM))
+
+
+def app_scope_matches(payload: Optional[dict], owner: str, slug: str) -> bool:
+    """True when the token's app scope designates exactly this owner/slug."""
+    if not is_app_scoped_payload(payload):
+        return False
+    return str(payload.get(APP_SCOPE_CLAIM)) == f"{owner}/{slug}"

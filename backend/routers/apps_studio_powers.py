@@ -833,6 +833,25 @@ def build_app_powers_router(router: APIRouter) -> None:
         discussion = _load_project_for_any_user(project_id, current_user)
         return project_id, discussion
 
+    def _guard_power(discussion, owner_username: str, slug: str, current_user, power: str) -> None:
+        """
+        Apply abuse guardrails before an expensive power runs.
+
+        Order matters: the request-burst limiter fires first (cheap, in-memory),
+        then the durable lifetime quota is metered, and finally the call is
+        recorded in the audit ring. A disabled power is already rejected by
+        `_require_power` before this runs.
+        """
+        from backend.routers.apps_studio_security import (
+            audit_app_event,
+            enforce_power_rate_limit,
+            record_power_usage,
+        )
+
+        enforce_power_rate_limit(current_user.username, owner_username, slug, power)
+        record_power_usage(discussion, power)
+        audit_app_event(f"power:{power}", current_user.username, owner_username, slug)
+
     # ------------------------------------------------------------------ #
     # Introspection
     # ------------------------------------------------------------------ #
@@ -886,6 +905,7 @@ def build_app_powers_router(router: APIRouter) -> None:
         """Generate text with the viewer's LLM binding."""
         _project_id, discussion = _authorize_project(owner_username, slug, current_user)
         _require_power(discussion, "text")
+        _guard_power(discussion, owner_username, slug, current_user, "text")
 
         prompt = _clip_text(payload.prompt, MAX_TEXT_PROMPT_CHARS, "prompt")
         system_prompt = payload.system_prompt
@@ -960,6 +980,7 @@ def build_app_powers_router(router: APIRouter) -> None:
         """Generate an image and return it as a base64 data URI."""
         _project_id, discussion = _authorize_project(owner_username, slug, current_user)
         _require_power(discussion, "image")
+        _guard_power(discussion, owner_username, slug, current_user, "image")
 
         prompt = _clip_text(payload.prompt, MAX_TEXT_PROMPT_CHARS, "prompt")
         width = _clamp_dim(payload.width, 512)
@@ -1009,6 +1030,7 @@ def build_app_powers_router(router: APIRouter) -> None:
         """Generate a short video; returns a data URI (or a provider URL)."""
         _project_id, discussion = _authorize_project(owner_username, slug, current_user)
         _require_power(discussion, "video")
+        _guard_power(discussion, owner_username, slug, current_user, "video")
 
         prompt = _clip_text(payload.prompt, MAX_TEXT_PROMPT_CHARS, "prompt")
         duration = payload.duration_seconds
@@ -1064,6 +1086,7 @@ def build_app_powers_router(router: APIRouter) -> None:
         """Generate music and return it as a base64 data URI."""
         _project_id, discussion = _authorize_project(owner_username, slug, current_user)
         _require_power(discussion, "music")
+        _guard_power(discussion, owner_username, slug, current_user, "music")
 
         prompt = _clip_text(payload.prompt, MAX_TEXT_PROMPT_CHARS, "prompt")
         duration = payload.duration_seconds
@@ -1112,6 +1135,7 @@ def build_app_powers_router(router: APIRouter) -> None:
         """Synthesize speech from text and stream the audio bytes back."""
         _project_id, discussion = _authorize_project(owner_username, slug, current_user)
         _require_power(discussion, "speech")
+        _guard_power(discussion, owner_username, slug, current_user, "speech")
 
         raw_text = _clip_text(payload.text, MAX_TTS_CHARS, "text")
         try:
@@ -1175,6 +1199,7 @@ def build_app_powers_router(router: APIRouter) -> None:
         """Transcribe an uploaded audio clip to text."""
         _project_id, discussion = _authorize_project(owner_username, slug, current_user)
         _require_power(discussion, "transcribe")
+        _guard_power(discussion, owner_username, slug, current_user, "transcribe")
 
         try:
             audio_bytes = await audio.read()
@@ -1235,6 +1260,7 @@ def build_app_powers_router(router: APIRouter) -> None:
         """The datastores this viewer may query (permission-filtered)."""
         _project_id, discussion = _authorize_project(owner_username, slug, current_user)
         _require_power(discussion, "rag")
+        _guard_power(discussion, owner_username, slug, current_user, "rag")
 
         # Mirror backend/routers/stores.py::list_my_datastores: owned stores plus
         # stores shared with this user, deduplicated by id.
@@ -1307,6 +1333,7 @@ def build_app_powers_router(router: APIRouter) -> None:
         """Retrieve the most relevant chunks from a datastore the viewer can read."""
         _project_id, discussion = _authorize_project(owner_username, slug, current_user)
         _require_power(discussion, "rag")
+        _guard_power(discussion, owner_username, slug, current_user, "rag")
 
         query_text = _clip_text(payload.query, MAX_RAG_QUERY_CHARS, "query")
         datastore_id = _safe_datastore_id(payload.datastore_id)

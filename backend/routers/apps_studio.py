@@ -70,6 +70,7 @@ from backend.routers.apps_studio_sharing import build_app_sharing_router  # noqa
 from backend.routers.apps_studio_publish import build_app_publish_router  # noqa: E402
 from backend.routers.apps_studio_test import build_app_test_router  # noqa: E402
 from backend.routers.apps_studio_console import build_app_console_router  # noqa: E402
+from backend.routers.apps_studio_screenshot import build_app_screenshot_router  # noqa: E402
 from backend.routers.apps_studio_assets import build_app_assets_router  # noqa: E402
 from backend.routers.apps_studio_templates import build_app_templates_router  # noqa: E402
 from backend.routers.apps_studio_powers import (  # noqa: E402
@@ -81,6 +82,7 @@ build_app_sharing_router(apps_studio_router)
 build_app_publish_router(apps_studio_router)
 build_app_test_router(apps_studio_router)
 build_app_console_router(apps_studio_router)
+build_app_screenshot_router(apps_studio_router)
 build_app_assets_router(apps_studio_router)
 build_app_templates_router(apps_studio_router)
 build_app_powers_router(apps_studio_router)
@@ -1819,6 +1821,7 @@ async def serve_app(
     cannot carry an Authorization header.
     """
     project_id = _resolve_served_app(owner_username, slug)
+    enforce_app_scope(request, owner_username, slug)
     # Authorize before touching any file: serving is a USE operation, so the
     # caller must own the app, hold a share grant, or be reaching a zoo app.
     discussion = _load_project_for_any_user(project_id, current_user)
@@ -1854,7 +1857,7 @@ async def serve_app(
             slug,
         )
         response = HTMLResponse(content=document, headers=headers)
-        _attach_app_cookie(response, request)
+        _attach_app_cookie(response, request, owner_username, slug)
         return response
 
     # SVG is text and frequently inlined by apps; serve it as an image without
@@ -1866,28 +1869,57 @@ async def serve_app(
         or "application/octet-stream"
     )
     response = FileResponse(str(candidate), media_type=media_type, headers=headers)
-    _attach_app_cookie(response, request)
+    _attach_app_cookie(response, request, owner_username, slug)
     return response
 
 
-def _attach_app_cookie(response, request: Optional[Request]) -> None:
-    """Scope the caller's JWT to the app-serving path so child assets authenticate."""
+def _attach_app_cookie(response, request: Optional[Request], owner: str = "", slug: str = "") -> None:
+    """
+    Mint a path-scoped, app-scoped cookie so the app's child requests authenticate.
+
+    The cookie carries a SHORT-LIVED APP-SCOPED capability token, never the full
+    interactive session JWT: a hostile app document that reads the cookie still
+    cannot use it to call any platform API. `enforce_app_scope` on every
+    app-facing route rejects a token scoped to a different app.
+    """
     if request is None:
         return
     token = getattr(request.state, "asset_token", None)
     if not token:
         return
     try:
+        from backend.routers.apps_studio_security import app_cookie_flags
+        from backend.security import create_app_scoped_token
+
+        scoped = create_app_scoped_token(token, owner, slug) if owner and slug else None
+        cookie_value = scoped or token
         response.set_cookie(
             key="access_token",
-            value=token,
-            max_age=3600,
-            path="/api/apps-studio/",
-            httponly=True,
-            samesite="lax",
+            value=cookie_value,
+            **app_cookie_flags(request),
         )
     except Exception:
         pass
+
+
+def enforce_app_scope(request: Optional[Request], owner: str, slug: str) -> None:
+    """
+    Reject an app-scoped capability token that does not match this app.
+
+    Interactive session tokens (no `app_scope`) pass through untouched: the
+    owner/admin using the Studio UI authenticates with a normal JWT. An
+    app-scoped token may only reach the exact app it was minted for.
+    """
+    if request is None:
+        return
+    scope = getattr(request.state, "app_scope", None)
+    if not scope:
+        return
+    if str(scope) != f"{owner}/{slug}":
+        raise HTTPException(
+            status_code=403,
+            detail="This app credential is not valid for this app.",
+        )
 
 
 # --------------------------------------------------------------------------- #

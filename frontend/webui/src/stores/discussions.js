@@ -5,6 +5,7 @@ import { useUiStore } from './ui';
 import { useAuthStore } from './auth';
 import { useDataStore } from './data';
 import { useTasksStore } from './tasks';
+import { useAppsStore } from './apps';
 import useEventBus from '../services/eventBus';
 
 // Import Composables
@@ -792,13 +793,38 @@ export const useDiscussionsStore = defineStore('discussions', () => {
             if (!statusData) return;
             const { discussion_id, is_generating } = statusData;
             if (discussion_id === currentDiscussionId.value) {
+                const wasGenerating = Boolean(generationInProgress.value);
                 generationInProgress.value = Boolean(is_generating);
                 if (is_generating) {
                     generationState.value = { status: 'running', details: 'AI is generating response...' };
                 } else {
                     generationState.value = { status: 'idle', details: '' };
-                    if (typeof getActions().refreshActiveDiscussionMessages === 'function') {
-                        getActions().refreshActiveDiscussionMessages();
+                    // Refresh ONCE at the true falling edge (generating -> idle), not
+                    // on every status event that happens to report `false`: redundant
+                    // events would replace the message list mid-view and make the
+                    // conversation flicker (constant "refresh").
+                    if (wasGenerating) {
+                        // Apps Studio discussions ARE the app project: a plain
+                        // `refreshActiveDiscussionMessages()` on a 20-message app
+                        // discussion re-renders (and flickers) the whole transcript
+                        // to fix two things that actually changed: the code bundle and
+                        // the preview output. For app chats we therefore emit a light
+                        // signal and let the companion overlay re-fetch ONLY the app
+                        // files + reload the preview iframe.
+                        const isAppDiscussion = (() => {
+                            try {
+                                if (useAppsStore().activeAppId === discussion_id) return true;
+                            } catch (e) {
+                                // Fall back to the metadata flag below.
+                            }
+                            const entry = discussions.value[discussion_id];
+                            return entry?.discussion_metadata?.app_project_kind === 'app';
+                        })();
+                        if (isAppDiscussion) {
+                            emit('app:generation-finished', { discussion_id });
+                        } else if (typeof getActions().refreshActiveDiscussionMessages === 'function') {
+                            getActions().refreshActiveDiscussionMessages();
+                        }
                     }
                 }
             }

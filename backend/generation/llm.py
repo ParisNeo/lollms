@@ -1508,6 +1508,345 @@ def build_llm_generation_router(router: APIRouter):
                 "callable": tool_read_app_console,
             }
 
+            # Start the app + wait + read its console. `read_app_console` only sees
+            # what the browser already ran; this tool (re)loads the preview, gives
+            # the app time to boot and report, then returns what the browser saw.
+            # It is the loop that closes "I wrote it but cannot see it run".
+            import asyncio as _asyncio
+
+            def _app_serve_info():
+                """Resolve owner/slug/url for the current app project."""
+                from backend.routers.apps_studio import (
+                    _owner_of,
+                    _read_settings,
+                    app_serve_url,
+                )
+
+                app_discussion = get_user_discussion(
+                    current_user.username, discussion_id, create_if_missing=False
+                )
+                if not app_discussion:
+                    raise RuntimeError("This app project is no longer available.")
+                owner = _owner_of(app_discussion)
+                settings = _read_settings(app_discussion)
+                slug = settings.get("slug", "")
+                return owner, slug, app_serve_url(owner, slug), settings
+
+            def _run_async_blocking(coro_factory):
+                """
+                Run an async coroutine factory to completion from SYNC code.
+
+                The agentic tool executor calls tool callables synchronously, so a
+                tool MUST return a real dict, never a coroutine. Any tool that
+                needs an awaited dependency runs it in a dedicated thread with its
+                own event loop (works even when a loop is already running).
+                """
+                import concurrent.futures as _cf
+
+                def _runner():
+                    return _asyncio.run(coro_factory())
+
+                with _cf.ThreadPoolExecutor(max_workers=1) as pool:
+                    return pool.submit(_runner).result()
+
+            def tool_start_app_and_check(
+                wait_seconds: float = 2.0,
+                level: str = "error",
+                limit: int = 40,
+                reload_preview: bool = True,
+            ):
+                """
+                (Re)load the running app preview, wait, then read its console.
+
+                Clears the caller's console buffer first, asks the browser to reload
+                the preview iframe over the user's WebSocket, waits `wait_seconds`
+                for the app to boot and report, then returns the captured console.
+                Use this after writing code OR whenever a fix needs to be verified.
+                """
+                try:
+                    from backend.routers.apps_studio_console import (
+                        clear_console_entries,
+                        describe_for_agent,
+                    )
+                    from backend.ws_manager import manager
+
+                    owner, slug, url, settings = _app_serve_info()
+
+                    # Start from a clean buffer so stale errors never masquerade as
+                    # regressions from the current edit.
+                    try:
+                        clear_console_entries(discussion_id, current_user.username)
+                    except Exception:
+                        pass
+
+                    reloaded = False
+                    if reload_preview:
+                        try:
+                            manager.send_personal_message_sync(
+                                {
+                                    "type": "apps_preview_reload",
+                                    "data": {
+                                        "discussion_id": discussion_id,
+                                        "owner": owner,
+                                        "slug": slug,
+                                        "entry": settings.get("entry", "index.html"),
+                                    },
+                                },
+                                current_user.id,
+                            )
+                            reloaded = True
+                        except Exception:
+                            reloaded = False
+
+                    # Clamp the wait so a runaway argument cannot block the turn.
+                    try:
+                        delay = float(wait_seconds)
+                    except (TypeError, ValueError):
+                        delay = 2.0
+                    delay = max(0.0, min(delay, 15.0))
+                    if reloaded and delay:
+                        import time as _time
+                        _time.sleep(delay)
+
+                    report = describe_for_agent(
+                        discussion_id,
+                        current_user.username,
+                        level=level or "error",
+                        limit=limit or 40,
+                        clear=False,
+                    )
+                    report["app_url"] = url
+                    report["reloaded"] = reloaded
+                    report["waited_seconds"] = delay
+                    if not reloaded:
+                        report["note"] = (
+                            "The preview reload signal could not be delivered (the Apps "
+                            "Studio tab may not be open). Open the app preview and retry, "
+                            "or read the console with read_app_console after reloading."
+                        )
+                    return report
+                except Exception as ex:
+                    return {
+                        "success": False,
+                        "error": f"Could not start and check the app: {ex}",
+                    }
+
+            def tool_wait_app_console(
+                wait_seconds: float = 2.0,
+                level: str = "error",
+                limit: int = 40,
+            ):
+                """Wait `wait_seconds`, then read the app's captured console."""
+                try:
+                    report = tool_start_app_and_check(
+                        wait_seconds=wait_seconds,
+                        level=level,
+                        limit=limit,
+                        reload_preview=False,
+                    )
+                    return report
+                except Exception as ex:
+                    return {"success": False, "error": f"Could not read the app console: {ex}"}
+
+            agentic_tools["start_app_and_check"] = {
+                "name": "start_app_and_check",
+                "description": (
+                    "Reload the running app preview, wait a moment, and read its browser "
+                    "console. This is the fastest way to VERIFY a change: it clears the "
+                    "stale console buffer, asks the preview to reload, waits for the app "
+                    "to boot and report, then returns errors, exceptions and failed "
+                    "requests. Use it after editing code and after applying a fix."
+                ),
+                "parameters": [
+                    {"name": "wait_seconds", "type": "float", "optional": True, "description": "Seconds to wait for the app to boot before reading (default 2, max 15)."},
+                    {"name": "level", "type": "str", "optional": True, "description": "Minimum severity to return: 'error' (default) or 'warn'."},
+                    {"name": "limit", "type": "int", "optional": True, "description": "Maximum number of entries to return (default 40)."},
+                    {"name": "reload_preview", "type": "bool", "optional": True, "description": "Reload the preview iframe before waiting (default true). Set false to just wait and read."},
+                ],
+                "output": [
+                    {"name": "success", "type": "bool"},
+                    {"name": "report", "type": "str"},
+                    {"name": "entries", "type": "list"},
+                    {"name": "app_url", "type": "str"},
+                ],
+                "callable": tool_start_app_and_check,
+            }
+
+            agentic_tools["wait_app_console"] = {
+                "name": "wait_app_console",
+                "description": (
+                    "Wait a few seconds for the app to settle, then read the console "
+                    "WITHOUT reloading. Use it when the app is already running and you "
+                    "only need to give it time to reach a later failure (async load, "
+                    "animation, a delayed network request)."
+                ),
+                "parameters": [
+                    {"name": "wait_seconds", "type": "float", "optional": True, "description": "Seconds to wait before reading (default 2, max 15)."},
+                    {"name": "level", "type": "str", "optional": True, "description": "Minimum severity to return: 'error' (default) or 'warn'."},
+                    {"name": "limit", "type": "int", "optional": True, "description": "Maximum number of entries to return (default 40)."},
+                ],
+                "output": [
+                    {"name": "success", "type": "bool"},
+                    {"name": "report", "type": "str"},
+                    {"name": "entries", "type": "list"},
+                ],
+                "callable": tool_wait_app_console,
+            }
+
+            def tool_capture_app_screenshot(
+                wait_seconds: float = 0.0,
+                reload_preview: bool = False,
+            ):
+                """
+                Capture a screenshot of the running app preview and return it.
+
+                Asks the viewer's browser (over the user WebSocket) to rasterize the
+                preview iframe, waits for the PNG, stores it for the viewer and
+                returns base64 ``images`` so a vision-capable model SEES the UI.
+                """
+                try:
+                    import base64 as _b64
+                    from backend.routers.apps_studio_console import (
+                        clear_console_entries,
+                        describe_for_agent,
+                    )
+                    from backend.routers.apps_studio_screenshot import (
+                        describe_screenshot_for_agent,
+                        request_viewer_screenshot,
+                    )
+                    from backend.ws_manager import manager
+
+                    owner, slug, url, settings = _app_serve_info()
+
+                    if reload_preview:
+                        try:
+                            manager.send_personal_message_sync(
+                                {
+                                    "type": "apps_preview_reload",
+                                    "data": {
+                                        "discussion_id": discussion_id,
+                                        "owner": owner,
+                                        "slug": slug,
+                                        "entry": settings.get("entry", "index.html"),
+                                    },
+                                },
+                                current_user.id,
+                            )
+                        except Exception:
+                            pass
+
+                    try:
+                        delay = float(wait_seconds or 0.0)
+                    except (TypeError, ValueError):
+                        delay = 0.0
+                    delay = max(0.0, min(delay, 15.0))
+                    if delay:
+                        import time as _time
+                        _time.sleep(delay)
+
+                    # request_viewer_screenshot blocks on a threading.Event until the
+                    # browser POSTs the PNG (or the timeout elapses), so it is safe to
+                    # call directly from this synchronous tool.
+                    outcome = request_viewer_screenshot(
+                        user_id=current_user.id,
+                        discussion_id=discussion_id,
+                        owner=owner,
+                        slug=slug,
+                    )
+                    if not outcome.get("captured"):
+                        return {
+                            "success": False,
+                            "captured": False,
+                            "app_url": url,
+                            "report": outcome.get("error") or "The screenshot could not be captured.",
+                            "hint": (
+                                "Keep the Apps Studio tab open in 'Preview' or "
+                                "'Companion + UI' mode so the preview iframe exists, "
+                                "then call capture_app_screenshot again."
+                            ),
+                        }
+
+                    # Persist the PNG beside the user's temp uploads so the
+                    # image-filename injection path also works for non-VLM flows.
+                    screenshot_path = ""
+                    try:
+                        from backend.routers.apps_studio_screenshot import read_screenshot
+                        entry = read_screenshot(discussion_id, current_user.username)
+                        if entry and entry.get("png"):
+                            from backend.db.helpers import get_user_temp_uploads_path
+                            folder = get_user_temp_uploads_path(current_user.username)
+                            folder.mkdir(parents=True, exist_ok=True)
+                            out = folder / f"app_screenshot_{slug or 'app'}.png"
+                            out.write_bytes(entry["png"])
+                            screenshot_path = str(out)
+                    except Exception:
+                        screenshot_path = ""
+
+                    result = describe_screenshot_for_agent(
+                        discussion_id,
+                        current_user.username,
+                        screenshot_path=screenshot_path or None,
+                    )
+                    result["app_url"] = url
+                    if not (getattr(getattr(lc, "llm", None), "supports_vision", True)):
+                        # A text-only model cannot see the attached PNG. Say so
+                        # explicitly instead of handing back a base64 blob it
+                        # will never decode, so it falls back to the console.
+                        result["vision_note"] = (
+                            "This model has no vision input: you cannot SEE this "
+                            "image. Diagnose with read_app_console (errors), "
+                            "list_app_assets (missing art) and by re-reading the "
+                            "source code instead of guessing from the picture."
+                        )
+
+                    # Also include the console summary in the same answer: visual
+                    # state plus runtime errors is what actually debugs a UI.
+                    try:
+                        console = describe_for_agent(
+                            discussion_id,
+                            current_user.username,
+                            level="error",
+                            limit=20,
+                            clear=False,
+                        )
+                        result["console_errors"] = console.get("errors", 0)
+                        result["console_report"] = console.get("report", "")
+                    except Exception:
+                        pass
+                    return result
+                except Exception as ex:
+                    return {
+                        "success": False,
+                        "captured": False,
+                        "error": f"Could not capture the app screenshot: {ex}",
+                    }
+
+            agentic_tools["capture_app_screenshot"] = {
+                "name": "capture_app_screenshot",
+                "description": (
+                    "Capture a screenshot of the RUNNING app preview and return it as "
+                    "an image the model can SEE (vision models receive it directly). "
+                    "Use it to diagnose layout, styling, blank-screen, overlap or "
+                    "wrong-render problems that the console cannot show. Pairs with "
+                    "read_app_console: the screenshot shows WHAT is wrong, the console "
+                    "shows WHY. The Apps Studio tab must be open on the live preview."
+                ),
+                "parameters": [
+                    {"name": "wait_seconds", "type": "float", "optional": True, "description": "Extra seconds to wait before capturing (default 0, max 15)."},
+                    {"name": "reload_preview", "type": "bool", "optional": True, "description": "Reload the preview before capturing so the latest code is shown (default false)."},
+                ],
+                "output": [
+                    {"name": "success", "type": "bool"},
+                    {"name": "captured", "type": "bool"},
+                    {"name": "report", "type": "str"},
+                    {"name": "images", "type": "list"},
+                    {"name": "width", "type": "int"},
+                    {"name": "height", "type": "int"},
+                    {"name": "console_errors", "type": "int"},
+                ],
+                "callable": tool_capture_app_screenshot,
+            }
+
             # Asset tools: a game (or any media app) is built against binary
             # files the model cannot read, so it must be able to produce a
             # texture and then VERIFY what actually landed instead of assuming.
@@ -1551,7 +1890,7 @@ def build_llm_generation_router(router: APIRouter):
                     return {"success": False, "error": "A path is required."}
                 return tool_list_app_assets(path)
 
-            async def tool_generate_app_texture(
+            def tool_generate_app_texture(
                 prompt: str,
                 path: str,
                 kind: str = "tileable",
@@ -1562,17 +1901,19 @@ def build_llm_generation_router(router: APIRouter):
                 """Generate a texture with the image binding and write it into the app."""
                 try:
                     app_discussion, owner, _root, _settings = _app_asset_context()
-                    return await _generate_texture(
-                        app_discussion,
-                        owner,
-                        discussion_id,
-                        current_user,
-                        prompt=prompt,
-                        target_path=path,
-                        kind=kind,
-                        width=width,
-                        height=height,
-                        overwrite=bool(overwrite),
+                    return _run_async_blocking(
+                        lambda: _generate_texture(
+                            app_discussion,
+                            owner,
+                            discussion_id,
+                            current_user,
+                            prompt=prompt,
+                            target_path=path,
+                            kind=kind,
+                            width=width,
+                            height=height,
+                            overwrite=bool(overwrite),
+                        )
                     )
                 except Exception as ex:
                     return {"success": False, "error": f"Texture generation failed: {ex}"}
@@ -2935,6 +3276,26 @@ def build_llm_generation_router(router: APIRouter):
                     except Exception as vision_ex:
                         print(f"Warning: Failed to parse vision support profile, defaulting to True: {vision_ex}")
 
+                    # Align the client's vision flags with the resolved profile so
+                    # lollms_client's inject_tool_images_for_vlm (which short-circuits
+                    # on ``client.llm.supports_vision``) actually injects the images
+                    # a tool returned. Without this the app companion's
+                    # capture_app_screenshot answer is just base64 in a JSON blob and
+                    # a vision model never sees the rendering it asked for.
+                    try:
+                        _llm_binding = getattr(lc, "llm", None)
+                        if model_supports_vision:
+                            for _vtarget in (lc, _llm_binding):
+                                if _vtarget is None:
+                                    continue
+                                try:
+                                    setattr(_vtarget, "supports_vision", True)
+                                    setattr(_vtarget, "vision_enabled", True)
+                                except Exception:
+                                    pass
+                    except Exception as _vision_align_ex:
+                        print(f"Warning: vision flag alignment failed: {_vision_align_ex}")
+
                     chat_extra_kwargs = {}
 
                     if effective_temp is not None:
@@ -3016,8 +3377,14 @@ def build_llm_generation_router(router: APIRouter):
                             enable_edit_music=owner_db_user.enable_edit_music,
                             enable_synthesize_speech=owner_db_user.enable_synthesize_speech,
 
-                            # Vision
-                            suppress_images=bool((not model_supports_vision) or owner_db_user.suppress_images),
+                            # Vision. `suppress_images` is the user's preference for
+                            # CONVERSATION images; on an app project it must not
+                            # also blind the companion to the preview it explicitly
+                            # screenshots to debug its own rendering.
+                            suppress_images=(
+                                False if _is_app_discussion and model_supports_vision
+                                else bool((not model_supports_vision) or owner_db_user.suppress_images)
+                            ),
 
                             # Orchestration / advanced
                             orchestrator_mode=owner_db_user.orchestrator_mode,

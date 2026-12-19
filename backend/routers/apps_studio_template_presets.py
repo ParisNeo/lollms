@@ -238,6 +238,40 @@ FEATURES: Dict[str, Dict[str, Any]] = {
             "`localStorage`. Pause the animation loop while the start overlay is visible."
         ),
     },
+    "timeline": {
+        "id": "timeline",
+        "name": "Timeline scrubber",
+        "category": "art",
+        "description": "A play/pause control and a scrub bar driving one timeline.",
+        "guidance": (
+            "Drive every animated property from ONE normalised timeline (`t` in 0..1). Wire the "
+            "`#play` button to toggle playback and the `#scrub` slider to both reflect and set "
+            "`t`; scrubbing while paused must redraw the current frame. Show elapsed time in `#time`."
+        ),
+    },
+    "particles": {
+        "id": "particles",
+        "name": "Particle system",
+        "category": "art",
+        "description": "A live particle field with adjustable density.",
+        "guidance": (
+            "Render a real particle field (at least 150 particles) on the canvas with per-particle "
+            "position, velocity and lifetime, advanced by the clamped frame delta. Wire the "
+            "`#density` control to change particle count live without leaking stale particles, "
+            "and recycle dead particles so the field never empties out over time."
+        ),
+    },
+    "easing": {
+        "id": "easing",
+        "name": "Easing & keyframes",
+        "category": "art",
+        "description": "Multiple named easing curves with keyframed motion.",
+        "guidance": (
+            "Animate along keyframes at different times using real easing functions (ease-in-out, "
+            "ease-out-back, spring). Provide at least three keyframed elements and expose a "
+            "speed control that scales the timeline delta rather than re-timing every keyframe."
+        ),
+    },
 }
 
 FEATURE_ORDER = tuple(FEATURES.keys())
@@ -466,7 +500,7 @@ TEMPLATE_PRESETS: List[Dict[str, Any]] = [
         "name": "3D Explorer",
         "tagline": "Walk a generated world",
         "description": "A first-person WebGL scene with pointer-lock look and WASD movement.",
-        "kind": "app",
+        "kind": "game",
         "blueprint": "game-3d",
         "theme": "midnight",
         "device": "adaptive",
@@ -477,11 +511,33 @@ TEMPLATE_PRESETS: List[Dict[str, Any]] = [
         "name": "Arcade 3D",
         "tagline": "Score, restart, repeat",
         "description": "A 3D arcade loop with a HUD, pointer controls and a start overlay.",
-        "kind": "app",
+        "kind": "game",
         "blueprint": "game-3d",
         "theme": "sunset",
         "device": "adaptive",
         "features": ["textures", "assets", "score"],
+    },
+    {
+        "id": "motion-reel",
+        "name": "Motion Reel",
+        "tagline": "Keyframed scenes on one timeline",
+        "description": "A full-screen animation with a transport bar, easing and keyframed motion.",
+        "kind": "motion",
+        "blueprint": "animation",
+        "theme": "midnight",
+        "device": "adaptive",
+        "features": ["timeline", "easing", "dark-toggle"],
+    },
+    {
+        "id": "particle-studio",
+        "name": "Particle Studio",
+        "tagline": "Live particles, adjustable density",
+        "description": "A generative particle field with a play control and a density slider.",
+        "kind": "motion",
+        "blueprint": "animation",
+        "theme": "ocean",
+        "device": "adaptive",
+        "features": ["timeline", "particles", "dark-toggle"],
     },
 ]
 
@@ -506,6 +562,14 @@ def list_presets() -> List[Dict[str, Any]]:
         if preset:
             resolved.append(preset)
     return resolved
+
+
+def list_presets_by_kind(kind_id: Optional[str]) -> List[Dict[str, Any]]:
+    """Presets filtered to one app kind, in catalog order."""
+    wanted = str(kind_id or "").strip().lower()
+    if not wanted:
+        return list_presets()
+    return [preset for preset in list_presets() if preset.get("kind") == wanted]
 
 
 def preset_seed(preset_id: Optional[str]) -> Dict[str, Any]:

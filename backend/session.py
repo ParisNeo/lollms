@@ -291,6 +291,13 @@ def get_current_db_user_from_token(
     if payload is None:
         raise credentials_exception
 
+    # An app-scoped capability token (minted for an Apps Studio document) is
+    # NOT a session credential: it may only be used against the app-facing
+    # asset/data/powers routes, never to drive a normal authenticated API call.
+    from backend.security import is_app_scoped_payload
+    if is_app_scoped_payload(payload):
+        raise credentials_exception
+
     username: str = payload.get("sub")
     if username is None:
         raise credentials_exception
@@ -818,6 +825,53 @@ async def async_build_lollms_client_from_params(*args: Any, **kwargs: Any) -> Lo
     """Non-blocking variant of ``build_lollms_client_from_params``."""
     return await asyncio.to_thread(build_lollms_client_from_params, *args, **kwargs)
 
+# Keys on a stored model profile that describe the PROFILE itself (identity,
+# routing, child references) rather than a per-model engine launch knob. When we
+# forward the model profile's knobs into the binding constructor's config we must
+# NOT leak these structural keys into ``binding_config``.
+_PROFILE_STRUCTURAL_KEYS = frozenset({
+    "name", "binding_profile_name", "binding_alias", "model_name", "title",
+    "description", "icon", "is_default", "is_binding_default", "is_available",
+    "is_online", "routing_config", "routing_profile", "vlm_model_profile",
+    "selected_model_profiles", "routing_strategy", "allow_parameters_override",
+    "original_model_name", "binding_id", "binding_name", "id",
+    # The model-name/id aliases used by older module versions.
+    "model", "model_id",
+})
+
+# Per-request / runtime user preference keys that are applied dynamically to the
+# client (via _apply_runtime / _configure_client) and therefore must not be
+# baked into the binding constructor config (they would defeat the registry-key
+# de-duplication that lets a user change temperature without rebuilding).
+_RUNTIME_OVERRIDE_KEYS = frozenset({
+    "temperature", "top_k", "top_p", "repeat_penalty", "repeat_last_n",
+    "reasoning_activation", "reasoning_effort", "reasoning_summary",
+    "put_thoughts_in_context", "ctx_size", "forced_context_size",
+    "max_output_tokens", "think", "thinking", "thinking_effort",
+})
+
+
+def _collect_model_engine_knobs(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the per-model engine launch knobs carried by a model profile.
+
+    Everything on the profile that is neither a structural/metadata key nor a
+    runtime (per-request) override is treated as a per-model binding knob (the
+    binding's ``model_input_parameters`` such as ``n_gpu_layers``, ``flash_attn``,
+    ``n_threads``, ``main_gpu``, ``multimodal``, ``reasoning``, ...). These are
+    the values LollmsClient cannot receive via ``LollmsModelProfile`` (whose
+    dataclass has a fixed field set) and must therefore travel on the binding
+    constructor config.
+    """
+    if not isinstance(profile, dict):
+        return {}
+    knobs: Dict[str, Any] = {}
+    for key, value in profile.items():
+        if value is None or key in _PROFILE_STRUCTURAL_KEYS or key in _RUNTIME_OVERRIDE_KEYS:
+            continue
+        knobs[key] = value
+    return knobs
+
+
 def _build_universal_profiles_for_modality(
     db: Session,
     binding_model_cls: Any,
@@ -907,7 +961,19 @@ def _build_universal_profiles_for_modality(
 
             target_model = cfg.get('model_name') or orig_name
 
-            profile_entry = {
+            # Per-model engine knobs declared by the binding's description.yaml
+            # (model_input_parameters — n_gpu_layers, flash_attn, n_threads,
+            # batch_size, main_gpu, cache_type_k/v, rope_*, multimodal, ...)
+            # live in ``cfg`` just like the structural profile fields. They MUST
+            # survive into the model profile so they can be forwarded to the
+            # binding constructor (the only channel LollmsClient offers — see the
+            # per-model binding-profile synthesis in build_lollms_client_from_params).
+            # Without this copy every non-allow-listed knob was silently dropped.
+            profile_entry: Dict[str, Any] = {
+                k: v for k, v in cfg.items()
+                if k not in _PROFILE_STRUCTURAL_KEYS and v is not None
+            }
+            profile_entry.update({
                 "name": orig_name,
                 "binding_profile_name": binding.alias,
                 "model_name": target_model,
@@ -938,7 +1004,7 @@ def _build_universal_profiles_for_modality(
                 "selected_model_profiles": cfg.get('selected_model_profiles', []),
                 "routing_strategy": cfg.get('routing_strategy', 'balanced'),
                 "is_default": is_model_default
-            }
+            })
 
             if profile_entry["allow_parameters_override"] and user_overrides:
                 for k, v in user_overrides.items():
@@ -1368,8 +1434,36 @@ def build_lollms_client_from_params(
         # so DB connection config stays clean per doctrine §9). Because
         # ``llm_binding_profiles`` is part of the registry key, a ctx change also
         # yields a fresh registry key → a freshly-built engine with the new window.
+        # ── Forward per-model engine knobs to the binding constructor ────────
+        # LollmsClient builds a binding from ``binding_profile.binding_config``
+        # only; the ``LollmsModelProfile`` dataclass has a fixed field set, so
+        # the binding's model_input_parameters (n_gpu_layers, flash_attn,
+        # n_threads, main_gpu, ...) that live on the model profile would be
+        # silently dropped. We therefore synthesize a DISTINCT binding profile
+        # per model that carries the connection config PLUS that model's knobs,
+        # and point the model profile at it. A distinct key is required because
+        # the connection-tier profile is per-alias and shared across every model
+        # of the binding — sharing it would make switch_model() load model B
+        # with model A's launch knobs.
+        if active_prof is not None and target_binding_alias:
+            _base_bp = llm_binding_profiles.get(target_binding_alias)
+            if isinstance(_base_bp, dict):
+                _synth_cfg = dict(_base_bp.get("binding_config") or {})
+                # Apply this model's engine knobs (ctx_size / n_ctx are handled
+                # separately below so the resolved precedence still wins).
+                for _k, _v in _collect_model_engine_knobs(active_prof).items():
+                    _synth_cfg[_k] = _v
+                _synth_key = f"{target_binding_alias}::model::{active_prof.get('name')}"
+                llm_binding_profiles[_synth_key] = {
+                    "binding_name": _base_bp.get("binding_name"),
+                    "binding_config": _synth_cfg,
+                    "is_default": False,
+                }
+                active_prof["binding_profile_name"] = _synth_key
+
         if target_binding_alias and active_ctx:
-            _bp = llm_binding_profiles.get(target_binding_alias)
+            _bp_ref = active_prof.get("binding_profile_name") if active_prof else target_binding_alias
+            _bp = llm_binding_profiles.get(_bp_ref) or llm_binding_profiles.get(target_binding_alias)
             if isinstance(_bp, dict):
                 _bp_cfg = _bp.get("binding_config")
                 if not isinstance(_bp_cfg, dict):

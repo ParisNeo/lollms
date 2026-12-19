@@ -39,7 +39,7 @@ const emit = defineEmits(['close', 'created']);
 
 const appsStore = useAppsStore();
 
-const { designCatalog, templatePresets, templateFeatures } = storeToRefs(appsStore);
+const { designCatalog, templatePresets, templateFeatures, templateKinds } = storeToRefs(appsStore);
 
 const STEPS = [
     { id: 'name', label: 'Name' },
@@ -67,11 +67,56 @@ const form = ref({
 });
 
 const themeOptions = computed(() => designCatalog.value?.themes || []);
-const blueprintOptions = computed(() => designCatalog.value?.blueprints || []);
 const deviceOptions = computed(() => designCatalog.value?.devices || []);
 const featureOptions = computed(() => templateFeatures.value || []);
-const presetOptions = computed(() => templatePresets.value || []);
 const isCatalogReady = computed(() => Boolean(designCatalog.value));
+
+/** App kinds (app / web / game / motion) shown as filter chips. */
+const kindOptions = computed(() => templateKinds.value || []);
+
+/**
+ * Active kind filter. Empty string shows every kind; a kind id narrows both
+ * the preset gallery and the blueprint list to that category.
+ */
+const selectedKind = ref('');
+
+/**
+ * The app kind a blueprint belongs to. Blueprints carry `kind` = app|web, but
+ * game-3d and animation are their own kinds, so map them explicitly (mirrors
+ * `kind_for_blueprint` on the backend).
+ */
+const BLUEPRINT_KIND = { 'game-3d': 'game', animation: 'motion' };
+function kindForBlueprint(bp) {
+    return BLUEPRINT_KIND[bp.id] || (bp.kind === 'web' ? 'web' : 'app');
+}
+
+/** Blueprints belonging to the selected kind (all blueprints when unset). */
+const blueprintOptions = computed(() => {
+    const all = designCatalog.value?.blueprints || [];
+    if (!selectedKind.value) return all;
+    return all.filter((bp) => kindForBlueprint(bp) === selectedKind.value);
+});
+
+/** Presets belonging to the selected kind (all presets when unset). */
+const presetOptions = computed(() => {
+    const all = templatePresets.value || [];
+    if (!selectedKind.value) return all;
+    return all.filter((preset) => preset.kind === selectedKind.value);
+});
+
+/**
+ * Selecting a kind resets a foundation/features that belongs to a different
+ * kind so the user can never carry a web blueprint into a game app.
+ */
+function selectKind(kindId) {
+    if (selectedKind.value === kindId) return;
+    selectedKind.value = kindId;
+    if (!kindId) return;
+    const stillValid = blueprintOptions.value.some((bp) => bp.id === form.value.blueprint);
+    if (form.value.blueprint && !stillValid) {
+        clearFoundation();
+    }
+}
 
 const isNameStep = computed(() => activeStep.value === 0);
 const isReviewStep = computed(() => activeStep.value === STEPS.length - 1);
@@ -139,6 +184,7 @@ function resetForm() {
         features: [],
     };
     mode.value = '';
+    selectedKind.value = '';
     activeStep.value = 0;
     isCreating.value = false;
 }
@@ -227,7 +273,7 @@ function stopPropagation(event) {
     event.stopPropagation();
 }
 
-async function create() {
+async function create(template = templatePayload.value) {
     if (isCreating.value) return;
     if (!form.value.title.trim()) {
         activeStep.value = 0;
@@ -238,7 +284,7 @@ async function create() {
     try {
         const title = form.value.title.trim();
         const description = form.value.description.trim();
-        const created = await appsStore.createApp(title, description, templatePayload.value);
+        const created = await appsStore.createApp(title, description, template);
         emit('created', created);
         emit('close');
     } catch (e) {
@@ -247,6 +293,15 @@ async function create() {
     } finally {
         isCreating.value = false;
     }
+}
+
+/**
+ * Fast path: skip the optional foundation/features/review steps and create a
+ * blank starter app straight from the name step. `null` template tells the
+ * backend to seed the classic single-file starter HTML.
+ */
+function createEmpty() {
+    return create(null);
 }
 
 function onEscape(event) {
@@ -422,6 +477,34 @@ onUnmounted(() => {
                                     Choose the structure, theme and devices a la carte.
                                 </span>
                             </button>
+                        </div>
+
+                        <!-- What kind of app is this? Narrows the templates + blueprints. -->
+                        <div v-if="kindOptions.length" class="space-y-1.5">
+                            <h4 class="design-section-title !mb-0">What are you building?</h4>
+                            <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                                <button
+                                    type="button"
+                                    class="design-option flex-col items-start !gap-0.5"
+                                    :class="selectedKind === '' ? 'is-selected' : ''"
+                                    @click="selectKind('')"
+                                >
+                                    <span class="design-option__name">Any kind</span>
+                                    <span class="design-option__desc">Show every template.</span>
+                                </button>
+                                <button
+                                    v-for="kind in kindOptions"
+                                    :key="kind.id"
+                                    type="button"
+                                    class="design-option flex-col items-start !gap-0.5"
+                                    :class="selectedKind === kind.id ? 'is-selected' : ''"
+                                    :title="kind.description"
+                                    @click="selectKind(kind.id)"
+                                >
+                                    <span class="design-option__name">{{ kind.name }}</span>
+                                    <span class="design-option__desc">{{ kind.description }}</span>
+                                </button>
+                            </div>
                         </div>
 
                         <!-- Preset gallery -->
@@ -609,6 +692,18 @@ onUnmounted(() => {
                         :disabled="isCreating"
                         @click="requestClose"
                     >Cancel</button>
+
+                    <button
+                        v-if="isNameStep"
+                        type="button"
+                        class="btn btn-secondary btn-sm flex items-center gap-1"
+                        :disabled="isCreating || !canGoNext"
+                        title="Skip templates and create a blank starter app"
+                        @click="createEmpty"
+                    >
+                        <IconAnimateSpin v-if="isCreating" class="w-3 h-3 animate-spin" />
+                        Create empty
+                    </button>
 
                     <button
                         v-if="!isReviewStep"

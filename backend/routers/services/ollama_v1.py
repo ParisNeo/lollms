@@ -141,17 +141,21 @@ async def list_models(
             continue
 
         binding_alias = prof_info.get("binding_alias") or prof_info.get("binding_profile_name", "lollms")
-        profile_name = prof_info.get("name") or prof_info.get("title") or prof_info.get("original_model_name") or prof_id.split("/")[-1]
+        # The advertised MODEL ID must be the stable PROFILE NAME (the profile's
+        # dict key = ``original_model_name``), never the underlying engine model
+        # (``model_name`` — often a raw GGUF/file path) nor a stale display label.
+        profile_key = prof_info.get("original_model_name") or prof_id.split("/")[-1]
+        display_name = prof_info.get("title") or prof_info.get("name") or profile_key
 
-        target_id = prof_id if listing_mode in ["all_models", "binding_model"] else profile_name
+        target_id = prof_id if listing_mode in ["all_models", "binding_model"] else profile_key
         if target_id in seen_ids:
-            target_id = f"{binding_alias}/{profile_name}"
+            target_id = f"{binding_alias}/{profile_key}"
 
         if target_id not in seen_ids:
             seen_ids.add(target_id)
             all_models.append({
                 "id": target_id,
-                "name": profile_name,
+                "name": display_name,
                 "object": "model",
                 "created": created_time,
                 "owned_by": binding_alias

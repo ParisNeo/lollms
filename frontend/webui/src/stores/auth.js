@@ -379,7 +379,11 @@ export const useAuthStore = defineStore('auth', () => {
                         if (data.data?.discussion_id && data.data?.title && s.discussions[data.data.discussion_id]) {
                             s.discussions[data.data.discussion_id].title = data.data.title;
                         }
-                        if (s.currentDiscussionId === data.data.discussion_id) {
+                        // While a turn is streaming, the live messages already reflect
+                        // the newest state: replacing the array here would re-render the
+                        // whole conversation on every update (visible flicker) and reset
+                        // the scroll position. Skip the heavy refresh until idle.
+                        if (s.currentDiscussionId === data.data.discussion_id && !s.generationInProgress) {
                             await s.fetchArtefacts(data.data.discussion_id);
                             await s.fetchContextStatus(data.data.discussion_id);
                             s.refreshActiveDiscussionMessages();
@@ -415,6 +419,24 @@ export const useAuthStore = defineStore('auth', () => {
                 case 'task_update':
                     getTasksStore().then(s => s.addTask(data.data));
                     break;
+                case 'apps_preview_reload': {
+                    // The Apps Studio companion asked to (re)load the app preview
+                    // (via its start_app_and_check tool); the workspace listens for
+                    // this window event and bumps its iframe key to reload.
+                    window.dispatchEvent(new CustomEvent('lollms:apps-preview-reload', {
+                        detail: data.data || {},
+                    }));
+                    break;
+                }
+                case 'apps_preview_screenshot_request': {
+                    // The companion asked for a screenshot of the running preview
+                    // (capture_app_screenshot tool); the workspace rasterizes the
+                    // iframe and POSTs the PNG back to the server.
+                    window.dispatchEvent(new CustomEvent('lollms:apps-preview-screenshot', {
+                        detail: data.data || {},
+                    }));
+                    break;
+                }
                 case 'task_input':
                     getTasksStore().then(s => s.handleTaskInput(data.data));
                     break;

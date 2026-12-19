@@ -275,7 +275,67 @@ _BLUEPRINT_ROWS = [
         "regions": ["stage", "hud", "overlay", "controls"],
         "target": "Three.js scenes, first-person walkthroughs, arcade loops and 3D product viewers.",
     },
+    {
+        "id": "animation",
+        "name": "Animation / motion",
+        "kind": "motion",
+        "description": (
+            "Full-viewport motion canvas with a transport bar (play/pause, timeline) "
+            "and a parameter panel. Built for timelines, keyframes and continuous motion."
+        ),
+        "regions": ["stage", "transport", "controls"],
+        "target": "Animation studios, motion reels, kinetic typography, particle systems and generative art.",
+    },
 ]
+
+# App *kinds* group blueprints and presets into the categories a user actually
+# thinks in ("I want a game", "I want an animation", "I want a web page").
+# Ordering here is the order the wizard shows the kind chips.
+APP_KINDS = [
+    {
+        "id": "app",
+        "name": "App",
+        "description": "Interactive tools, dashboards, lists and editors.",
+    },
+    {
+        "id": "web",
+        "name": "Web page",
+        "description": "Content-led sites: landing pages, docs and announcements.",
+    },
+    {
+        "id": "game",
+        "name": "Game / 3D",
+        "description": "Real-time WebGL scenes, arcade loops and first-person worlds.",
+    },
+    {
+        "id": "motion",
+        "name": "Animation",
+        "description": "Timelines, motion reels, kinetic type and generative animation.",
+    },
+]
+
+_KIND_BY_BLUEPRINT: Dict[str, str] = {
+    "game-3d": "game",
+    "animation": "motion",
+}
+
+def kind_for_blueprint(blueprint_id: Optional[str]) -> str:
+    """
+    The app kind a blueprint belongs to.
+
+    Most blueprints are `app`; game-3d and animation are their own kinds, while a
+    web-kind blueprint stays `web`. Kept as a lookup so the preset catalog and
+    the wizard can group by kind without re-deriving it.
+    """
+    row = get_blueprint(blueprint_id)
+    mapped = _KIND_BY_BLUEPRINT.get(row["id"])
+    if mapped:
+        return mapped
+    return "web" if row.get("kind") == "web" else "app"
+
+def list_kinds() -> List[Dict[str, Any]]:
+    """Every app kind the wizard offers, in display order."""
+    return [dict(row) for row in APP_KINDS]
 
 DEFAULT_BLUEPRINT = "mobile-app"
 
@@ -962,6 +1022,61 @@ def render_layout_css(blueprint_id: Optional[str], device_id: Optional[str]) -> 
             "  .overlay { backdrop-filter: none; }\n"
             "}\n"
         ),
+        "animation": (
+            "/* Full-viewport motion stage with a transport bar and a controls panel. */\n"
+            ".motion {\n"
+            "  position: fixed;\n"
+            "  inset: 0;\n"
+            "  display: flex;\n"
+            "  flex-direction: column;\n"
+            "  background: var(--bg);\n"
+            "}\n"
+            ".motion__stage {\n"
+            "  flex: 1 1 auto;\n"
+            "  min-height: 0;\n"
+            "  position: relative;\n"
+            "  overflow: hidden;\n"
+            "  display: grid;\n"
+            "  place-items: center;\n"
+            "  background: radial-gradient(120% 90% at 50% 10%, color-mix(in srgb, var(--accent) 16%, var(--bg)), var(--bg) 70%);\n"
+            "}\n"
+            ".motion__stage > canvas { display: block; width: 100%; height: 100%; }\n"
+            ".transport {\n"
+            "  display: flex;\n"
+            "  align-items: center;\n"
+            "  gap: 10px;\n"
+            "  padding: 10px var(--gutter);\n"
+            "  border-top: 1px solid var(--border);\n"
+            "  background: color-mix(in srgb, var(--surface) 92%, transparent);\n"
+            "  backdrop-filter: blur(10px);\n"
+            "}\n"
+            ".transport__time { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--muted); }\n"
+            ".transport__scrub { flex: 1 1 auto; accent-color: var(--accent); }\n"
+            ".controls {\n"
+            "  display: flex;\n"
+            "  flex-wrap: wrap;\n"
+            "  gap: 12px;\n"
+            "  padding: 10px var(--gutter);\n"
+            "  border-top: 1px solid var(--border);\n"
+            "  background: var(--surface);\n"
+            "}\n"
+            ".controls .field { flex: 1 1 140px; }\n"
+            ".stage__loading {\n"
+            "  position: absolute;\n"
+            "  inset: 0;\n"
+            "  display: grid;\n"
+            "  place-items: center;\n"
+            "  color: var(--muted);\n"
+            "  font-size: 13px;\n"
+            "}\n"
+            "@media (max-width: 720px) {\n"
+            "  .controls { flex-direction: column; }\n"
+            "}\n"
+            "@media (prefers-reduced-motion: reduce) {\n"
+            "  /* A motion app must still be usable: let the user start it manually. */\n"
+            "  .transport__scrub { outline: 2px solid var(--accent); }\n"
+            "}\n"
+        ),
     }
 
     return header + responsive + shells.get(bid, "") + "\n"
@@ -1181,6 +1296,28 @@ _SHELL_BODIES: Dict[str, str] = {
         '    <span><kbd>Shift</kbd> sprint</span>\n'
         '  </div>\n'
         '  <button class="btn btn--primary" type="button" id="start">Start</button>\n'
+        '</div>\n'
+    ),
+    "animation": (
+        '<div class="motion">\n'
+        '  <div class="motion__stage" id="stage">\n'
+        '    <div class="stage__loading" id="loading">Preparing the animation...</div>\n'
+        '  </div>\n'
+        '\n'
+        '  <div class="transport" id="transport">\n'
+        '    <button class="btn btn--primary btn--sm" type="button" id="play" aria-pressed="false">Play</button>\n'
+        '    <input class="transport__scrub" type="range" id="scrub" min="0" max="100" value="0" aria-label="Scrub timeline">\n'
+        '    <span class="transport__time" id="time">0.0s</span>\n'
+        '  </div>\n'
+        '\n'
+        '  <div class="controls" id="controls">\n'
+        '    <label class="field">Speed\n'
+        '      <input class="input" type="range" id="speed" min="0.25" max="3" step="0.25" value="1">\n'
+        '    </label>\n'
+        '    <label class="field">Density\n'
+        '      <input class="input" type="range" id="density" min="1" max="10" step="1" value="5">\n'
+        '    </label>\n'
+        '  </div>\n'
         '</div>\n'
     ),
 }
@@ -1471,6 +1608,8 @@ def build_catalog() -> Dict[str, Any]:
         "presets": list_presets(),
         # Build capabilities the user may select many of, not just one of.
         "features": feature_catalog(),
+        # App kinds (app / web / game / motion) the gallery groups by.
+        "kinds": list_kinds(),
         "defaults": {
             "theme": "midnight",
             "blueprint": DEFAULT_BLUEPRINT,
@@ -1523,15 +1662,26 @@ def build_design_brief(
         "   every dialog and message. `alert`, `confirm` and `prompt` remain forbidden.",
         f"6. Honour `{device['id']}`: {'only ADD complexity with min-width queries.' if device['id'] == 'mobile-first' else ('simplify with max-width queries.' if device['id'] == 'desktop-first' else 'use clamp() and container queries, no hard breakpoint jumps.')}",
     ]
-    if blueprint["kind"] == "app":
-        lines.append(
-            "7. This is an APP, not a web page: it owns the full viewport, has persistent"
-            " navigation, and every interactive element needs a designed state."
-        )
-    else:
+    kind = kind_for_blueprint(blueprint["id"])
+    if kind == "web":
         lines.append(
             "7. This is a WEB page: it is content-led, keeps generous vertical rhythm, and"
             " must read comfortably at long line lengths (max ~68ch)."
+        )
+    elif kind == "game":
+        lines.append(
+            "7. This is a GAME / 3D scene, not a web page: it owns the full viewport with a"
+            " real-time render loop, a HUD overlay and a designed start/pause layer."
+        )
+    elif kind == "motion":
+        lines.append(
+            "7. This is an ANIMATION / MOTION app: it owns the full viewport with a single"
+            " timeline-driven render loop, a transport bar and an opt-in play control."
+        )
+    else:
+        lines.append(
+            "7. This is an APP, not a web page: it owns the full viewport, has persistent"
+            " navigation, and every interactive element needs a designed state."
         )
     if has_template_files:
         lines.append(
@@ -1540,6 +1690,8 @@ def build_design_brief(
         )
     if blueprint["id"] == "game-3d":
         lines.extend(_game_3d_rules())
+    if blueprint["id"] == "animation":
+        lines.extend(_animation_rules())
 
     selected = normalize_feature_ids(feature_ids)
     if selected:
@@ -1609,12 +1761,52 @@ def _game_3d_rules() -> List[str]:
     ]
 
 
+def _animation_rules() -> List[str]:
+    """
+    Binding rules for an animation / motion app.
+
+    An animation fails differently from a form: it stutters, it ignores reduced
+    motion, it never loops, or it renders once and freezes. These rules encode
+    the failure modes that look fine in source review but are obvious on screen.
+    """
+    return [
+        "",
+        "### ANIMATION / MOTION RULES (this blueprint is a real-time motion stage)",
+        "9. LOOP: one `requestAnimationFrame` loop only, advanced by a `performance.now()`"
+        "   delta in seconds, clamped to <= 0.1s so a background tab cannot jump the"
+        "   timeline. Pause it when the stage is not playing and when the page is hidden.",
+        "10. TIMELINE: drive every animated property from a single normalised `t` (0..1)"
+        "    progressed by the loop. The transport scrub slider reflects and sets `t`;"
+        "    scrubbing while paused must redraw the frame. Never use CSS transitions as"
+        "    the timeline source of truth.",
+        "11. SIZING: the canvas fills `.motion__stage`. Size from `clientWidth/clientHeight`,"
+        "    set `renderer.setPixelRatio(Math.min(devicePixelRatio, 2))` for WebGL, and"
+        "    redraw on resize. Never hardcode width/height.",
+        "12. REDUCED MOTION: honour `prefers-reduced-motion: reduce` by NOT auto-playing;"
+        "    leave the Play control working so motion is opt-in, never forced.",
+        "13. FAILURE STATES: if the canvas/WebGL context is unavailable, show a designed"
+        "    message in `.stage__loading` instead of a blank stage. Never call `alert`.",
+        "14. THEME: derive stage colours from the design tokens (--bg, --accent, --surface)"
+        "    so the animation reads as part of the platform in both light and dark modes.",
+    ]
+
+
 def build_capability_brief(capabilities: Dict[str, Any]) -> str:
     """Turn the companion's capability toggles into concrete instructions."""
-    if not capabilities:
-        return ""
+    capabilities = capabilities or {}
 
     blocks: List[str] = []
+    # The screenshot tool is registered for every app project and the running
+    # preview is always visible beside the companion, so the model must always
+    # know it can SEE the UI — not only when the console toggle is on. Tying it
+    # to `console` left default apps with a model that "did not have the tool".
+    blocks.append(
+        "- SCREENSHOT: call `capture_app_screenshot` to SEE the running UI (the image"
+        " is returned to you for vision models). It works whenever the app preview is"
+        " open beside the companion; pass `reload_preview=true` to capture the latest"
+        " code. Use it for layout, styling, blank-screen, overlap or wrong-render"
+        " problems the console cannot show, then fix what you see."
+    )
     if capabilities.get("backend"):
         blocks.append(
             "- BACKEND: this app has a real SQLite backend. Declare tables in"
@@ -1640,8 +1832,16 @@ def build_capability_brief(capabilities: Dict[str, Any]) -> str:
         )
     if capabilities.get("console"):
         blocks.append(
-            "- CONSOLE: when the user reports a bug, call `read_app_console` first instead"
-            " of guessing from the source."
+            "- CONSOLE + RUN: after editing code, call `start_app_and_check` to reload the"
+            " preview, wait a few seconds, and read the browser console (errors, exceptions,"
+            " failed requests). To let a slow async step settle without reloading, use"
+            " `wait_app_console`. When the user reports a bug, call `read_app_console` first"
+            " instead of guessing from the source."
+        )
+        blocks.append(
+            "- SCREENSHOT + CONSOLE: combine `capture_app_screenshot` (WHAT is wrong,"
+            " visually) with `read_app_console` (WHY, runtime errors) when diagnosing a"
+            " broken render."
         )
     if capabilities.get("assets"):
         blocks.append(

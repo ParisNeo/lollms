@@ -364,6 +364,7 @@ class DataContext:
     schema: Dict[str, Any]
     db_path: Path
     title: str = ""
+    slug: str = ""
 
 
 def _project_id_for_slug(owner: str, slug: str) -> str:
@@ -464,7 +465,20 @@ def load_data_context(
         schema=schema,
         db_path=db_path,
         title=title,
+        slug=slug,
     )
+
+
+def _enforce_data_limit(context: DataContext, kind: str) -> None:
+    """
+    Apply the per-viewer rate limit for an app data operation.
+
+    `kind` is one of ``read``, ``write`` or ``query``. The limiter is shared with
+    the powers surface so a runaway app cannot hammer the data service either.
+    """
+    from backend.routers.apps_studio_security import enforce_data_rate_limit
+
+    enforce_data_rate_limit(context.viewer, context.owner, context.slug, kind)
 
 
 def _table_spec(context: DataContext, table: str) -> Dict[str, Any]:
@@ -797,6 +811,7 @@ async def list_table_rows(
 ):
     """List rows of one declared table (equality filters via `filter` JSON)."""
     context = load_data_context(owner_username, slug, current_user)
+    _enforce_data_limit(context, "read")
     try:
         spec = _table_spec(context, table)
     except SchemaError as exc:
@@ -877,6 +892,7 @@ async def create_table_row(
 ):
     """Insert one row into a declared table."""
     context = load_data_context(owner_username, slug, current_user)
+    _enforce_data_limit(context, "write")
     try:
         spec = _table_spec(context, table)
         row = _validate_row(spec, payload, partial=False)
@@ -932,6 +948,7 @@ async def get_table_row(
         spec = _table_spec(context, table)
     except SchemaError as exc:
         raise _http_error(exc)
+    _enforce_data_limit(context, "read")
 
     def _read():
         connection = _connect(context.db_path)
@@ -966,6 +983,7 @@ async def update_table_row(
 ):
     """Update declared columns of one row."""
     context = load_data_context(owner_username, slug, current_user)
+    _enforce_data_limit(context, "write")
     try:
         spec = _table_spec(context, table)
         row = _validate_row(spec, payload, partial=True)
@@ -1016,6 +1034,7 @@ async def delete_table_row(
 ):
     """Delete one row by id."""
     context = load_data_context(owner_username, slug, current_user)
+    _enforce_data_limit(context, "write")
     try:
         spec = _table_spec(context, table)
     except SchemaError as exc:
@@ -1053,6 +1072,7 @@ async def run_query(
 ):
     """Run one read-only SELECT/WITH query (aggregations, joins, reports)."""
     context = load_data_context(owner_username, slug, current_user)
+    _enforce_data_limit(context, "query")
     params = payload.get("params") or []
     if not isinstance(params, list):
         raise HTTPException(status_code=400, detail="'params' must be a list of values.")

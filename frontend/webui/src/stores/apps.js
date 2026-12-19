@@ -575,6 +575,8 @@ function _encodePath(path) {
     const templatePresets = computed(() => designCatalog.value?.presets || []);
     /** Multi-select build features offered by the new-app wizard. */
     const templateFeatures = computed(() => designCatalog.value?.features || []);
+    /** App kinds (app / web / game / motion) the wizard groups templates by. */
+    const templateKinds = computed(() => designCatalog.value?.kinds || []);
     /** Themes, blueprints and device strategies (cached for the session). */
     async function fetchDesignCatalog(force = false) {
         if (designCatalog.value && !force) return designCatalog.value;
@@ -834,11 +836,11 @@ function _encodePath(path) {
      * The server streams a ZIP; save it through an object URL so the download
      * works even though the request carries an Authorization header.
      */
-    async function exportApp(appId) {
+    async function exportApp(appId, target = 'fastapi') {
         try {
             const response = await apiClient.get(
                 `/api/apps-studio/apps/${appId}/export`,
-                { responseType: 'blob' }
+                { responseType: 'blob', params: { target } }
             );
             const disposition = response.headers['content-disposition'] || '';
             const match = disposition.match(/filename="?([^";]+)"?/);
@@ -851,11 +853,24 @@ function _encodePath(path) {
             link.click();
             link.remove();
             setTimeout(() => URL.revokeObjectURL(url), 10000);
-            _notify('Standalone bundle downloaded.', 'success');
+            _notify(`Standalone ${target} bundle downloaded.`, 'success');
         } catch (e) {
             _notify(e?.response?.data?.detail || 'Export failed.', 'error');
             throw e;
         }
+    }
+
+    let exportTargetsCache = null;
+    /** Supported export targets (cached), from GET /api/apps-studio/export-targets. */
+    async function fetchExportTargets() {
+        if (exportTargetsCache) return exportTargetsCache;
+        try {
+            const { data } = await apiClient.get('/api/apps-studio/export-targets');
+            exportTargetsCache = data?.targets || [];
+        } catch (e) {
+            exportTargetsCache = [];
+        }
+        return exportTargetsCache;
     }
     return {
         apps, ownedApps, zooApps, isLoadingApps, activeAppId,
@@ -865,12 +880,12 @@ function _encodePath(path) {
         loadApp, refreshFiles, updateFileContent, isDirty,
         saveFile, saveAllDirty, createFile, deleteFile, uploadAsset,
         updateSettings, syncFromZoo,
-        fetchShares, saveShares, revokeShare, exportApp,
+        fetchShares, saveShares, revokeShare, exportApp, fetchExportTargets,
         fetchFileHistory, fetchFileVersion, revertFile,
         testApp, testReport, isTesting,
         testAssets, assetReport, isAuditingAssets,
         designCatalog, designChoice, companionConfig, isLoadingDesign, isApplyingTemplate,
-        templatePresets, templateFeatures,
+        templatePresets, templateFeatures, templateKinds,
         fetchDesignCatalog, fetchAppConfig, saveDesignChoice, applyTemplate, restyleApp, saveCompanionConfig,
         fetchConsole, clearConsole,
         fetchPublishState, publishApp, unpublishApp, publishState, isPublishing,

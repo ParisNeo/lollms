@@ -657,6 +657,9 @@ async function saveEditor() {
     }
 
     const alias = JSON.parse(JSON.stringify(editorForm.profile || {}));
+    // There is ONE profile identity — the Profile Name (the dict key). It also
+    // serves as the display title so the UI never shows a second competing name.
+    alias.title = profileName;
     // ``model_name`` in the alias is the ENGINE model to load. It must never be
     // silently replaced by the profile name — that would load the wrong model.
     alias.model_name = engineModel || alias.model_name;
@@ -724,7 +727,7 @@ async function saveEditor() {
         }
 
         const verb = moved ? 'moved' : 'saved';
-        uiStore.addNotification(`Profile ${verb} for '${alias.title || profileName}'.`, 'success');
+        uiStore.addNotification(`Profile ${verb} for '${profileName}'.`, 'success');
         closeEditor();
         await loadAllProfiles();
     } catch (e) {
@@ -1215,7 +1218,7 @@ watch(
                                 {{ isNewProfile ? 'New Profile' : 'Edit Profile' }}
                             </span>
                             <h3 class="text-lg font-black text-gray-900 dark:text-white truncate">
-                                {{ editorForm.profile?.title || editorForm.originalModelName || 'Model Profile' }}
+                                {{ editorForm.profileName || 'Model Profile' }}
                             </h3>
                         </div>
                         <button @click="closeEditor" class="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-500 cursor-pointer">
@@ -1246,10 +1249,11 @@ watch(
                                 v-model="editorForm.profileName"
                                 type="text"
                                 class="input-field text-xs font-mono"
-                                placeholder="Profile identity / name (e.g. my-fast-coder)"
+                                placeholder="Unique name, e.g. my-fast-coder"
                             />
                             <p class="text-[10px] text-gray-400 mt-1">
-                                The unique name this profile is stored and referenced under. Independent of the engine model.
+                                The single name this profile is stored, listed and referenced under.
+                                Independent of the engine model below.
                             </p>
                         </div>
 
@@ -1279,13 +1283,8 @@ watch(
                             />
                             <p v-if="!isNewProfile" class="text-[10px] text-gray-400 mt-1">
                                 Change the model to re-point this profile to a different engine model
-                                (the profile's title, description and settings are kept).
+                                (the profile's name, description and settings are kept).
                             </p>
-                        </div>
-
-                        <div>
-                            <label class="block text-xs font-bold uppercase text-gray-500 mb-1">Title</label>
-                            <input v-model="editorForm.profile.title" type="text" class="input-field text-xs" placeholder="Friendly name for users" />
                         </div>
 
                         <div>
