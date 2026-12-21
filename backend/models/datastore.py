@@ -24,6 +24,8 @@ class DataStoreCreate(DataStoreBase):
         return v if isinstance(v, dict) else {}
 
 class DataStoreEdit(DataStoreBase):
+    chunk_size: Optional[int] = Field(default=None, ge=64, le=65536)
+    chunk_overlap: Optional[int] = Field(default=None, ge=0, le=8192)
     chunking_strategy: Optional[str] = None
     chunking_kwargs: Optional[Dict[str, Any]] = None
 
@@ -120,6 +122,7 @@ class DataStoreAnswerResponse(BaseModel):
 
 class SparqlQueryRequest(BaseModel):
     query: str
+    enable_reasoning: bool = False
 
 class GraphHybridQueryRequest(BaseModel):
     query: str
@@ -127,3 +130,4 @@ class GraphHybridQueryRequest(BaseModel):
     dense_weight: float = 0.4
     bm25_weight: float = 0.3
     graph_weight: float = 0.3
+    min_relevance_percent: float = 0.0

@@ -181,10 +181,32 @@ def _parse_table(name: Any, spec: Any) -> Dict[str, Any]:
     return {"name": table_name, "columns": columns}
 
 
+def _parse_auth(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Read the app's opt-in authentication declaration.
+
+    ``"auth": "required"`` (or a truthy bool / ``{"required": true}``) marks an
+    app that needs per-user identity. The hosted studio already authenticates
+    every viewer; standalone exports read this flag to decide whether to ship a
+    built-in account system.
+    """
+    value = raw.get("auth") if isinstance(raw, dict) else None
+    required = False
+    if isinstance(value, bool):
+        required = value
+    elif isinstance(value, str):
+        required = value.strip().lower() in (
+            "required", "true", "on", "yes", "multi_user", "multi-user",
+        )
+    elif isinstance(value, dict):
+        required = bool(value.get("required"))
+    return {"required": required}
+
+
 def parse_backend_schema(text: Optional[str]) -> Dict[str, Any]:
     """Parse and validate an ``app.backend.json`` payload."""
     if not text or not text.strip():
-        return {"scope": "user", "tables": {}}
+        return {"scope": "user", "auth": {"required": False}, "tables": {}}
 
     try:
         raw = json.loads(text)
@@ -203,6 +225,7 @@ def parse_backend_schema(text: Optional[str]) -> Dict[str, Any]:
 
     return {
         "scope": scope,
+        "auth": _parse_auth(raw),
         "tables": {_identifier(name, "table"): _parse_table(name, spec)
                    for name, spec in raw_tables.items()},
     }
@@ -445,7 +468,7 @@ def load_data_context(
                 status_code=400,
                 detail=f"Invalid {BACKEND_SCHEMA_FILENAME}: {exc}",
             )
-        schema = {"scope": "user", "tables": {}}
+        schema = {"scope": "user", "auth": {"required": False}, "tables": {}}
 
     viewer_key = "__shared__" if schema["scope"] == "shared" else current_user.username
     db_path = _db_path(resolved_owner, project_id, viewer_key)
@@ -753,6 +776,7 @@ async def get_current_viewer(
         "app": {"owner": context.owner, "slug": slug, "title": context.title},
         "data_scope": context.schema["scope"],
         "has_backend": bool(context.schema["tables"]),
+        "auth_required": bool(context.schema.get("auth", {}).get("required")),
     }
 
 
@@ -767,6 +791,7 @@ async def get_backend_schema(
     return {
         "declared": bool(context.schema["tables"]),
         "scope": context.schema["scope"],
+        "auth": context.schema.get("auth", {"required": False}),
         "schema_file": BACKEND_SCHEMA_FILENAME,
         "implicit_columns": list(IMPLICIT_COLUMNS)
         + ([CREATED_BY_COLUMN] if context.schema["scope"] == "shared" else []),

@@ -362,9 +362,17 @@ const BLOCK_DEFINITIONS = [
         build: () => null,
     },
     {
-        // Control tags with no user-facing surface.
+        // End/done control tag → render a compact "end of response" tile in the
+        // companion transcript instead of silently dropping it or leaking markup.
         pattern: /<\/?(?:done|end)\s*\/?>/i,
-        build: () => null,
+        build: (match) => {
+            const raw = String(match[0] || '').trim();
+            return {
+                kind: 'end',
+                tone: 'round',
+                label: raw.startsWith('</') ? 'End of response' : 'End marker',
+            };
+        },
     },
     {
         pattern: /<effort\b[^>]*?\/?>/i,

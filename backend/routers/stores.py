@@ -581,10 +581,13 @@ def _generate_graph_task(task: Task, username: str, datastore_id: str, request_d
                 if tf_path and Path(tf_path).exists():
                     ext = Path(tf_path).suffix.lower()
                     try:
+                        rules = request_data.get("mapping_rules") or {}
                         if ext in [".csv", ".tsv"]:
-                            mapper.map_csv(tf_path, mapping_rules=request_data.get("mapping_rules"))
+                            mapper.map_csv(tf_path, mapping_rules=rules)
                         elif ext in [".xlsx", ".xls"]:
-                            mapper.map_excel(tf_path, mapping_rules=request_data.get("mapping_rules"))
+                            mapper.map_excel(tf_path, mapping_rules=rules)
+                        elif ext in [".db", ".sqlite"] and rules.get("table_name"):
+                            mapper.map_sqlite_table(tf_path, rules["table_name"], rules)
                     except Exception as me:
                         task.log(f"Table mapping notice for {Path(tf_path).name}: {me}", level="WARNING")
 
@@ -612,21 +615,85 @@ def _generate_graph_task(task: Task, username: str, datastore_id: str, request_d
                 if hasattr(gs, "build_graph_for_all_documents"):
                     task.log(f"Running high-speed extraction across {len(text_docs)} document(s) (Mode: {extraction_mode})...")
                     try:
-                        def progress_cb(info):
-                            current_doc = info.get("document_name") or info.get("doc_title") or "Document"
-                            pct = info.get("progress_percent")
-                            if pct is not None:
-                                task.set_progress(int(40 + 0.55 * pct))
-                            task.log(f"Extracting knowledge graph from {current_doc}...")
+                        # safe_store invokes ProgressCallback(fraction: 0..1, message: str)
+                        # and, when the callback accepts it, a third `details` dict:
+                        # { phase, doc_name, doc_index, total_docs, batch_index,
+                        #   total_batches, running_nodes, running_relationships,
+                        #   elapsed_seconds, document_nodes_created,
+                        #   document_chunks_processed } — see GraphStore._invoke_progress.
+                        _last_logged = {"key": None}
 
-                        gs.build_graph_for_all_documents(
+                        def progress_cb(fraction, message="", details=None):
+                            details = details if isinstance(details, dict) else {}
+                            try:
+                                frac = float(fraction)
+                            except (TypeError, ValueError):
+                                frac = 0.0
+                            if frac <= 1.0:
+                                frac = frac * 100.0
+                            task.set_progress(int(40 + 0.55 * frac))
+
+                            doc_name = details.get("doc_name") or "Document"
+                            doc_index = details.get("doc_index")
+                            total_docs = details.get("total_docs")
+                            phase = details.get("phase") or ""
+                            nodes = details.get("running_nodes")
+                            rels = details.get("running_relationships")
+                            elapsed = details.get("elapsed_seconds")
+                            batch_i = details.get("batch_index")
+                            batch_n = details.get("total_batches")
+
+                            if doc_index is not None and total_docs:
+                                task.set_file_info(file_name=str(doc_name), total_files=int(total_docs))
+
+                            parts = []
+                            if doc_index is not None and total_docs:
+                                parts.append(f"[{doc_index}/{total_docs}]")
+                            parts.append(str(doc_name))
+                            if phase:
+                                parts.append(f"({phase})")
+                            if batch_i is not None and batch_n:
+                                parts.append(f"batch {batch_i}/{batch_n}")
+                            if nodes is not None or rels is not None:
+                                parts.append(f"nodes={nodes} rels={rels}")
+                            if elapsed is not None:
+                                parts.append(f"{float(elapsed):.1f}s")
+                            parts.append(f"{frac:.0f}%")
+                            line = " ".join(parts)
+                            if message:
+                                line = f"{line} — {message}"
+
+                            # Throttle: log each distinct (phase, doc, batch) once plus
+                            # whenever the milestone counters change.
+                            key = (phase, doc_name, batch_i, nodes, rels)
+                            if key != _last_logged["key"]:
+                                _last_logged["key"] = key
+                                task.log(f"Graph build: {line}")
+
+                        stats = gs.build_graph_for_all_documents(
                             mode=extraction_mode,
                             guidance=custom_ontology,
                             chunks_per_batch=request_data.get("chunks_per_batch", 10),
-                            callback=progress_cb
+                            progress_callback=progress_cb,
+                            stop_event=task.cancellation_event
                         )
-                    except TypeError:
-                        gs.build_graph_for_all_documents(mode=extraction_mode, guidance=custom_ontology)
+                        task.log(
+                            "Graph build stats: "
+                            f"chunks={stats.get('chunks_processed')} "
+                            f"nodes_created={stats.get('nodes_created')} "
+                            f"relationships_created={stats.get('relationships_created')} "
+                            f"documents={stats.get('documents_processed')} "
+                            f"stopped={stats.get('stopped')}"
+                        )
+                    except TypeError as tpe:
+                        task.log(f"Progress callback unsupported by installed safe_store ({tpe}); running without.", level="WARNING")
+                        stats = gs.build_graph_for_all_documents(
+                            mode=extraction_mode,
+                            guidance=custom_ontology,
+                            chunks_per_batch=request_data.get("chunks_per_batch", 10),
+                            stop_event=task.cancellation_event
+                        )
+                        task.log(f"Graph build stats (no progress): {stats}")
                 else:
                     for i, doc in enumerate(text_docs):
                         if task.cancellation_event.is_set():
@@ -637,7 +704,7 @@ def _generate_graph_task(task: Task, username: str, datastore_id: str, request_d
                         task.log(f"Extracting graph from {doc_name} ({i+1}/{len(text_docs)})...")
                         try:
                             if hasattr(gs, "build_graph_for_document"):
-                                gs.build_graph_for_document(doc_id, guidance=custom_ontology)
+                                gs.build_graph_for_document(doc_id, guidance=custom_ontology, stop_event=task.cancellation_event)
                             elif hasattr(gs, "build_graph"):
                                 gs.build_graph(doc_id, guidance=custom_ontology)
                         except Exception as doc_err:
@@ -692,7 +759,12 @@ def _update_graph_task(task: Task, username: str, datastore_id: str, request_dat
 
                 try:
                     if hasattr(gs, "build_graph_for_document"):
-                        gs.build_graph_for_document(doc_id, guidance=guidance)
+                        gs.build_graph_for_document(
+                            doc_id,
+                            guidance=guidance,
+                            resume=False,
+                            stop_event=task.cancellation_event
+                        )
                     elif hasattr(gs, "build_graph"):
                         gs.build_graph(doc_id, guidance=guidance)
                 except Exception as doc_err:
@@ -891,8 +963,10 @@ async def get_datastore_details(
                 if GraphStore:
                     try:
                         gs = GraphStore(store=ss)
-                        nodes_count = gs.count_nodes()
-                        edges_count = gs.count_relationships()
+                        if hasattr(gs, "get_graph_info"):
+                            ginfo = gs.get_graph_info() or {}
+                            nodes_count = ginfo.get("total_nodes", 0) or 0
+                            edges_count = ginfo.get("total_relationships", 0) or 0
                     except Exception:
                         pass
 
@@ -2143,8 +2217,18 @@ async def expand_class_instances(
     ss = get_safe_store_instance(current_user.username, datastore_id, db, permission_level="read_query")
     with ss:
         gs = GraphStore(store=ss, llm_executor_callback=None)
-        raw_nodes = gs.get_all_nodes_for_visualization(limit=5000) if hasattr(gs, "get_all_nodes_for_visualization") else []
-        raw_edges = gs.get_all_relationships_for_visualization(limit=10000) if hasattr(gs, "get_all_relationships_for_visualization") else []
+        if hasattr(gs, "get_all_nodes_for_visualization"):
+            raw_nodes = gs.get_all_nodes_for_visualization(limit=5000)
+        elif hasattr(gs, "get_all_nodes"):
+            raw_nodes = gs.get_all_nodes(limit=5000)
+        else:
+            raw_nodes = []
+        if hasattr(gs, "get_all_relationships_for_visualization"):
+            raw_edges = gs.get_all_relationships_for_visualization(limit=10000)
+        elif hasattr(gs, "get_all_relationships"):
+            raw_edges = gs.get_all_relationships(limit=10000)
+        else:
+            raw_edges = []
 
     target_class = re.split(r'[#/]', req.class_uri)[-1] if req.class_uri else ""
     matched_nodes = [n for n in raw_nodes if (n.get("label") == target_class or not target_class)]
@@ -2200,8 +2284,8 @@ async def find_shortest_graph_path(
     ss = get_safe_store_instance(current_user.username, datastore_id, db, permission_level="read_query")
     with ss:
         gs = GraphStore(store=ss, llm_executor_callback=None)
-        raw_nodes = gs.get_all_nodes_for_visualization(limit=10000) if hasattr(gs, "get_all_nodes_for_visualization") else []
-        raw_edges = gs.get_all_relationships_for_visualization(limit=20000) if hasattr(gs, "get_all_relationships_for_visualization") else []
+        raw_nodes = gs.get_all_nodes_for_visualization(limit=10000) if hasattr(gs, "get_all_nodes_for_visualization") else (gs.get_all_nodes(limit=10000) if hasattr(gs, "get_all_nodes") else [])
+        raw_edges = gs.get_all_relationships_for_visualization(limit=20000) if hasattr(gs, "get_all_relationships_for_visualization") else (gs.get_all_relationships(limit=20000) if hasattr(gs, "get_all_relationships") else [])
 
     uri_map = {}
     for n in raw_nodes:
@@ -2365,7 +2449,8 @@ async def query_datastore_graph_hybrid(
                     top_k=request_data.top_k,
                     dense_weight=request_data.dense_weight,
                     bm25_weight=request_data.bm25_weight,
-                    graph_weight=request_data.graph_weight
+                    graph_weight=request_data.graph_weight,
+                    min_relevance_percent=getattr(request_data, "min_relevance_percent", 0.0)
                 )
             else:
                 raw_results = gs.query_graph(request_data.query, output_mode="chunks_summary")
@@ -2452,7 +2537,7 @@ async def query_datastore_sparql(
         with ss:
             gs = GraphStore(store=ss)
             if hasattr(gs, "query_sparql"):
-                result = gs.query_sparql(request_data.query)
+                result = gs.query_sparql(request_data.query, enable_reasoning=bool(getattr(request_data, "enable_reasoning", False)))
             else:
                 raise HTTPException(status_code=501, detail="Installed safe_store GraphStore does not support query_sparql.")
                 
@@ -2462,6 +2547,31 @@ async def query_datastore_sparql(
     except Exception as e:
         trace_exception(e)
         raise HTTPException(status_code=400, detail=f"SPARQL Execution Error: {e}")
+
+@store_files_router.post("/graph/sparql/update", response_model=Dict)
+async def update_datastore_sparql(
+    datastore_id: str,
+    request_data: SparqlQueryRequest,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+    db: Session = Depends(get_db)
+) -> Dict:
+    """Executes a SPARQL 1.1 UPDATE (INSERT DATA / DELETE DATA) against the datastore graph."""
+    if not GraphStore:
+        raise HTTPException(status_code=501, detail="GraphStore is not available.")
+
+    try:
+        ss = get_safe_store_instance(current_user.username, datastore_id, db, permission_level="read_write")
+        with ss:
+            gs = GraphStore(store=ss)
+            if not hasattr(gs, "execute_sparql_update"):
+                raise HTTPException(status_code=501, detail="Installed safe_store GraphStore does not support SPARQL UPDATE.")
+            result = gs.execute_sparql_update(request_data.query)
+        return _sanitize_numpy(result)
+    except HTTPException:
+        raise
+    except Exception as e:
+        trace_exception(e)
+        raise HTTPException(status_code=400, detail=f"SPARQL Update Error: {e}")
 
 @store_files_router.delete("/graph", status_code=status.HTTP_200_OK)
 async def wipe_datastore_graph(
@@ -2476,7 +2586,18 @@ async def wipe_datastore_graph(
         ss = get_safe_store_instance(current_user.username, datastore_id, db, permission_level="revectorize")
         with ss:
             gs = GraphStore(store=ss, llm_executor_callback=None)
-            gs.delete_all_graph_data()
+            if hasattr(gs, "delete_all_graph_data"):
+                gs.delete_all_graph_data()
+            else:
+                # safe_store exposes no whole-graph wipe: clear the three graph
+                # tables directly on the shared SQLite connection and reset the
+                # per-chunk processed markers so a rebuild re-extracts everything.
+                conn = gs.conn
+                conn.execute("DELETE FROM graph_relationships")
+                conn.execute("DELETE FROM graph_nodes")
+                conn.execute("DELETE FROM node_chunk_links")
+                conn.execute("UPDATE chunks SET graph_processed_at = NULL")
+                conn.commit()
         return {"message": "Graph data has been successfully wiped."}
     except Exception as e:
         trace_exception(e)
@@ -2874,12 +2995,28 @@ async def update_datastore(datastore_id: str, ds_update: DataStoreEdit, current_
         ds_db_obj.chunking_strategy = ds_update.chunking_strategy
     if ds_update.chunking_kwargs is not None:
         ds_db_obj.chunking_kwargs = ds_update.chunking_kwargs
+    if ds_update.chunk_size is not None:
+        ds_db_obj.chunk_size = ds_update.chunk_size
+    if ds_update.chunk_overlap is not None:
+        ds_db_obj.chunk_overlap = ds_update.chunk_overlap
+        if ds_db_obj.chunk_size and ds_db_obj.chunk_overlap >= ds_db_obj.chunk_size:
+            raise HTTPException(
+                status_code=400,
+                detail="chunk_overlap must be smaller than chunk_size."
+            )
     try:
         db.commit()
         db.refresh(ds_db_obj)
         permission_level = 'owner' if ds_db_obj.owner_user_id == user_db_record.id else 'read_write'
-        
+
         owner_username = ds_db_obj.owner.username if getattr(ds_db_obj, "owner", None) else current_user.username
+        # Drop every cached SafeStore instance for this datastore so the next
+        # ingestion/query rebuilds it with the updated chunking configuration
+        # (the store snapshots its chunk settings once at construction time).
+        for _evict_user in {current_user.username, owner_username}:
+            _sess = user_sessions.get(_evict_user)
+            if _sess and datastore_id in _sess.get("safe_store_instances", {}):
+                del _sess["safe_store_instances"][datastore_id]
         return DataStorePublic(
              id=ds_db_obj.id, name=ds_db_obj.name, description=ds_db_obj.description,
              owner_username=owner_username, permission_level=permission_level,

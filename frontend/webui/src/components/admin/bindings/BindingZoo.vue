@@ -18,6 +18,7 @@ import IconSparkles from '../../../assets/icons/IconSparkles.vue';
 import IconChevronDown from '../../../assets/icons/IconChevronDown.vue';
 import IconCpuChip from '../../../assets/icons/IconCpuChip.vue';
 import IconTrash from '../../../assets/icons/IconTrash.vue';
+import ModelZooPanel from './ModelZooPanel.vue';
 
 const props = defineProps({
     binding: { type: Object, required: true },
@@ -73,12 +74,20 @@ const aliasesByModel = computed(() => {
     for (const [key, raw] of Object.entries(aliases)) {
         if (!key) continue;
         let title = key;
+        let engineModel = key;
         if (raw && typeof raw === 'object') {
             title = raw.title || raw.name || key;
+            // The dict key is the profile's display identity (renameable), while
+            // the engine model it loads lives in ``model_name``. Index the entry
+            // under BOTH so ``hasProfileFor(<engine model>)`` resolves even when
+            // the profile carries a custom name.
+            engineModel = raw.model_name || raw.original_model_name || key;
         } else if (typeof raw === 'string' && raw.trim()) {
             title = raw;
         }
-        map.set(key, { name: key, title });
+        const entry = { name: key, aliasKey: key, engineModel, title };
+        map.set(key, entry);
+        if (engineModel && engineModel !== key) map.set(engineModel, entry);
     }
     return map;
 });
@@ -417,8 +426,11 @@ async function deleteSelectedProfiles() {
     let failed = 0;
     const stillSelected = new Set();
     for (const modelName of targets) {
+        // ``targets`` holds engine model names; the backend deletes aliases by
+        // their dict key, which is the profile's display name when custom.
+        const aliasKey = aliasesByModel.value.get(modelName)?.aliasKey || modelName;
         try {
-            await deleteFn.call(adminStore, props.binding.id, modelName);
+            await deleteFn.call(adminStore, props.binding.id, aliasKey);
             deleted++;
         } catch (e) {
             failed++;
@@ -502,6 +514,9 @@ watch(aliasesByModel, (map) => {
         </div>
 
         <template v-else>
+            <!-- Hardware-aware live Model Zoo (unified lollms_client installer). -->
+            <ModelZooPanel :modality="bindingType" :binding-name="binding.name" />
+
             <!-- Header toolbar: title + master select-all + bulk actions + refresh -->
             <div class="mb-3 flex items-center justify-between flex-wrap gap-2">
                 <div class="flex items-center gap-2">

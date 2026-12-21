@@ -281,8 +281,10 @@ export const useAdminStore = defineStore('admin', () => {
         uiStore.addNotification('Process log buffer cleared.', 'success');
     }
 
-    async function fetchServerInfo() { 
-        if (serverInfo.value) return;
+    // `force` lets the dashboard refresh the (cached) server/HTTPS snapshot —
+    // without it the early return made the card's refresh button a no-op.
+    async function fetchServerInfo(force = false) { 
+        if (!force && serverInfo.value) return;
         isLoadingServerInfo.value = true; 
         try { const response = await apiClient.get('/api/admin/server-info'); serverInfo.value = response.data; } 
         finally { isLoadingServerInfo.value = false; } 
@@ -695,6 +697,34 @@ export const useAdminStore = defineStore('admin', () => {
         for (const repo of skillZooRepositories.value) await pullSkillZooRepository(repo.id);
     }
     
+    // ── Unified hardware-aware Model Zoo (lollms_client LocalModelInstaller) ──
+    async function fetchModelZooHardware() {
+        const r = await apiClient.get('/api/admin/model-zoo/hardware');
+        return r.data;
+    }
+    async function fetchModelZooEntries({ modality = 'llm', onlyFitting = false, capabilities = null } = {}) {
+        const params = { modality, only_fitting: onlyFitting };
+        if (capabilities) params.capabilities = Array.isArray(capabilities) ? capabilities.join(',') : capabilities;
+        const r = await apiClient.get('/api/admin/model-zoo/entries', { params });
+        return r.data;
+    }
+    async function fetchModelZooPlan(entryId, modality = null) {
+        const params = { entry_id: entryId };
+        if (modality) params.modality = modality;
+        const r = await apiClient.get('/api/admin/model-zoo/plan', { params });
+        return r.data;
+    }
+    async function installModelZooEntry(entryId, { modality = null, installRuntime = true, download = true } = {}) {
+        const params = modality ? { modality } : {};
+        const r = await apiClient.post('/api/admin/model-zoo/install', {
+            entry_id: entryId,
+            install_runtime: installRuntime,
+            download,
+        }, { params });
+        tasksStore.addTask(r.data);
+        return r.data;
+    }
+
     async function fetchBindingZoo(id) { const r = await apiClient.get(`/api/admin/bindings/${id}/zoo`); return r.data; }
     async function installLlmFromZoo(id, index) { const r = await apiClient.post(`/api/admin/bindings/${id}/zoo/install`, { index }); tasksStore.addTask(r.data); return r.data; }
     async function fetchTtiBindingZoo(id) { const r = await apiClient.get(`/api/admin/tti-bindings/${id}/zoo`); return r.data; }
@@ -1193,7 +1223,6 @@ export const useAdminStore = defineStore('admin', () => {
         isImporting, isEnhancingEmail, adminAvailableLollmsModels, isLoadingLollmsModels,
         appFilters, mcpFilters, promptFilters, personalityFilters, systemLogs, isLoadingSystemLogs,
         processLogs, isLoadingProcessLogs, processLogsParams, processLogsMeta,
-        processLogs, isLoadingProcessLogs, processLogsParams, processLogsMeta,
         systemRequirements, isLoadingRequirements,
         modelDisplayMode,
         personalityCategories, personalityZooStats,
@@ -1203,7 +1232,6 @@ export const useAdminStore = defineStore('admin', () => {
         fetchDashboardStats, fetchAlertSummary, setAlertSummary, fetchConnectedUsers, broadcastMessage, createBackup, analyzeSystemLogs,
         fetchServiceDashboard, resetServiceUsage, 
         fetchSystemStatus, killProcess, fetchModelUsageStats, fetchTopUsers, fetchUserUsageTimeline, clearUserUsageTimelines, fetchServerInfo, purgeUnusedUploads,
-        fetchConsumptionAnalytics, exportConsumptionAnalytics,
         fetchConsumptionAnalytics, exportConsumptionAnalytics,
         fetchAllUsers, activateUser, disconnectUser, bulkActivateUsers, bulkDeactivateUsers, bulkDisconnectUsers, bulkSetRole,
         fetchUserStats, exportUserStats, fetchUserTokenQuota, updateUserTokenQuota, updateGlobalTokenQuota, batchUpdateUsers, fetchGlobalGenerationStats,
@@ -1239,9 +1267,9 @@ export const useAdminStore = defineStore('admin', () => {
         fetchFunFacts, fetchFunFactCategories, createFunFact, updateFunFact, deleteFunFact, createFunFactCategory, updateFunFactCategory, deleteFunFactCategory, exportFunFacts, exportCategory, importFunFacts, importCategoryFromFile, generateFunFacts,
         fetchNewsArticles, updateNewsArticle, deleteBatchNewsArticles, fetchSystemLogs,
         fetchProcessLogs, clearProcessLogs,
-        fetchProcessLogs, clearProcessLogs,
-        
+
         sendEmailToUsers, sendEmailToUser, enhanceEmail, composeEmail, triggerRssScraping, refreshZooCache, generateSelfSignedCert, downloadCertificate, downloadTrustScript,
+        fetchModelZooHardware, fetchModelZooEntries, fetchModelZooPlan, installModelZooEntry,
         fetchBindingZoo, installLlmFromZoo, fetchTtiBindingZoo, installTtiFromZoo, fetchTtsBindingZoo, installTtsFromZoo, fetchSttBindingZoo, installSttFromZoo,
         fetchTtvBindingZoo, installTtvFromZoo, fetchTtmBindingZoo, installTtmFromZoo,
 

@@ -23,6 +23,10 @@ const props = defineProps({
   // Optional explicit status line (from the generation stream). Overrides the
   // rotating waiting messages while non-empty.
   detail: { type: String, default: '' },
+  // Structured phase of the running agent: 'thought' | 'tool' | 'search' |
+  // 'code' | 'step' | 'build' | 'rewrite' | 'patch' | '' (unknown). Drives the
+  // animated SVG glyph so writing vs patching an artefact reads instantly.
+  phase: { type: String, default: '' },
   // Seconds until the bar reaches amber, then red. Lower = quicker escalation.
   amberAfter: { type: Number, default: 12 },
   redAfter: { type: Number, default: 30 },
@@ -129,7 +133,43 @@ onUnmounted(stopTimers);
     </div>
 
     <div class="waiting-row">
+      <!-- Phase glyph: an animated SVG that mirrors what the agent is doing
+           (sparkling thought, spinning gear for tools, a scan-beam page for a
+           full rewrite, a stitched seam for a patch). Falls back to the plain
+           spinner when no phase is known. -->
+      <span v-if="phase" class="waiting-glyph" :class="`phase-${phase}`" aria-hidden="true">
+        <svg v-if="phase === 'rewrite' || phase === 'build'" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M7 4.5h11l5 5v18H7z" />
+          <path d="M18 4.5v5h5" />
+          <rect class="glyph-beam" x="6.5" y="0" width="17" height="3.2" rx="1.2" />
+          <path class="glyph-line" d="M10 14h9" />
+          <path class="glyph-line" d="M10 18h11" />
+          <path class="glyph-line" d="M10 22h7" />
+        </svg>
+        <svg v-else-if="phase === 'patch'" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M7 4.5h11l5 5v18H7z" />
+          <path d="M18 4.5v5h5" />
+          <path class="glyph-patch-old" d="M10 16h11" />
+          <path class="glyph-patch-new" d="M10 16h11" />
+          <path class="glyph-stitch" d="M12.5 13.5v5" />
+          <path class="glyph-stitch" d="M16 13.5v5" />
+          <path class="glyph-stitch" d="M19.5 13.5v5" />
+        </svg>
+        <svg v-else-if="phase === 'tool' || phase === 'code' || phase === 'step'" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <circle class="glyph-gear-ring" cx="16" cy="16" r="6" />
+          <path class="glyph-gear-teeth" d="M16 5v4M16 23v4M5 16h4M23 16h4M8.2 8.2l2.8 2.8M21 21l2.8 2.8M23.8 8.2L21 11M11 21l-2.8 2.8" />
+        </svg>
+        <svg v-else-if="phase === 'search'" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="14" cy="14" r="7" />
+          <path d="M19 19l6 6" />
+          <circle class="glyph-scan" cx="14" cy="14" r="10" />
+        </svg>
+        <svg v-else viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path class="glyph-spark" d="M16 6l2.4 5.6L24 14l-5.6 2.4L16 22l-2.4-5.6L8 14l5.6-2.4z" />
+        </svg>
+      </span>
       <span
+        v-else
         class="waiting-spinner"
         :style="{ borderTopColor: fillColor }"
         aria-hidden="true"
@@ -199,5 +239,67 @@ onUnmounted(stopTimers);
 
 @keyframes waiting-spin {
   to { transform: rotate(360deg); }
+}
+
+/* ── Phase glyphs ─────────────────────────────────────────────────────── */
+.waiting-glyph {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  display: inline-flex;
+  color: var(--brand-accent, #6366f1);
+}
+.waiting-glyph svg { width: 100%; height: 100%; overflow: visible; }
+.waiting-glyph.phase-rewrite, .waiting-glyph.phase-build { color: #7c3aed; }
+.waiting-glyph.phase-patch { color: #d97706; }
+
+.glyph-beam {
+  fill: currentColor;
+  opacity: 0;
+  filter: drop-shadow(0 0 3px currentColor);
+  animation: glyph-scan 1.5s ease-in-out infinite;
+}
+.glyph-line { opacity: 0.3; stroke-dasharray: 14; stroke-dashoffset: 14; animation: glyph-ink 1.5s ease-in-out infinite; }
+.glyph-line:nth-of-type(4) { animation-delay: 0.15s; }
+.glyph-line:nth-of-type(5) { animation-delay: 0.3s; }
+
+.glyph-patch-old { stroke-dasharray: 3 2.5; opacity: 0.5; animation: glyph-flash 1.4s ease-in-out infinite; }
+.glyph-patch-new { stroke-width: 2.4; stroke-dasharray: 12; stroke-dashoffset: 12; animation: glyph-ink 1.4s ease-in-out infinite; }
+.glyph-stitch { opacity: 0.3; animation: glyph-tick 1.4s ease-in-out infinite; }
+.glyph-stitch:nth-of-type(6) { animation-delay: 0.12s; }
+.glyph-stitch:nth-of-type(7) { animation-delay: 0.24s; }
+
+.glyph-gear-ring { stroke-dasharray: 8 4; animation: waiting-spin 2.4s linear infinite; transform-origin: 16px 16px; }
+.glyph-gear-teeth { opacity: 0.7; animation: waiting-spin 2.4s linear infinite reverse; transform-origin: 16px 16px; }
+
+.glyph-scan { opacity: 0.35; animation: glyph-ping 1.6s ease-out infinite; transform-origin: 14px 14px; }
+
+.glyph-spark { stroke-dasharray: 24; stroke-dashoffset: 24; animation: glyph-ink 1.8s ease-in-out infinite; }
+
+@keyframes glyph-scan {
+  0%   { transform: translateY(8px);  opacity: 0; }
+  12%  { opacity: 0.9; }
+  85%  { opacity: 0.9; }
+  100% { transform: translateY(26px); opacity: 0; }
+}
+@keyframes glyph-ink {
+  0%, 10%   { opacity: 0.25; stroke-dashoffset: 14; }
+  70%, 100% { opacity: 1; stroke-dashoffset: 0; }
+}
+@keyframes glyph-flash {
+  0%, 100% { opacity: 0.25; }
+  50%      { opacity: 0.85; }
+}
+@keyframes glyph-tick {
+  0%, 45%, 100% { opacity: 0.25; }
+  55%, 75%      { opacity: 1; }
+}
+@keyframes glyph-ping {
+  0%   { transform: scale(0.7); opacity: 0.6; }
+  100% { transform: scale(1.45); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .waiting-glyph * { animation: none !important; }
 }
 </style>

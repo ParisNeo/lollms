@@ -30,7 +30,20 @@ export function useDiscussionCore(state, stores, getActions) {
             const response = await apiClient.get('/api/discussions');
             const newDiscussions = {};
             for (const disc of response.data) {
-                newDiscussions[disc.id] = disc;
+                // Never let a list row with missing metadata erase a selection we
+                // already hold in the store (the list serializer reads only the DB
+                // metadata snapshot, while the live discussion object can carry
+                // fresher values). Preserve when the incoming field is null/undefined.
+                const prev = discussions.value?.[disc.id];
+                console.log('[LOLLMS_DEBUG][loadDiscussions]', JSON.stringify({ id: disc.id, incomingRag: disc.rag_datastore_ids ?? null, prevRag: prev?.rag_datastore_ids ?? null }));
+                const merged = { ...disc };
+                if (merged.rag_datastore_ids == null && Array.isArray(prev?.rag_datastore_ids)) {
+                    merged.rag_datastore_ids = prev.rag_datastore_ids;
+                }
+                if (merged.active_tools == null && Array.isArray(prev?.active_tools)) {
+                    merged.active_tools = prev.active_tools;
+                }
+                newDiscussions[disc.id] = merged;
             }
 
             // Graft server-truth metadata for the last active discussion so the

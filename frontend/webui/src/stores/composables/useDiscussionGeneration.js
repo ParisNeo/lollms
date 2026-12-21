@@ -227,7 +227,22 @@ export function useDiscussionGeneration(state, stores, getActions) {
 
             switch (data.type) {
                 case 'chunk': {
-                    let chunkStr = data.content || '';
+                    // Defensive: a binding may emit structured content (array of
+                    // parts or an object) instead of a plain string. Coerce so
+                    // every downstream `.split()/.trim()` stays on a string.
+                    const rawChunk = data.content;
+                    let chunkStr;
+                    if (typeof rawChunk === 'string') {
+                        chunkStr = rawChunk;
+                    } else if (Array.isArray(rawChunk)) {
+                        chunkStr = rawChunk
+                            .map(part => (typeof part === 'string' ? part : (part && typeof part.text === 'string' ? part.text : '')))
+                            .join('');
+                    } else if (rawChunk && typeof rawChunk === 'object') {
+                        chunkStr = typeof rawChunk.text === 'string' ? rawChunk.text : JSON.stringify(rawChunk);
+                    } else {
+                        chunkStr = rawChunk == null ? '' : String(rawChunk);
+                    }
                     if (chunkStr.includes('<think>') || chunkStr.includes('<thought>')) {
                         const tag = chunkStr.includes('<think>') ? '<think>' : '<thought>';
                         const [before, after] = chunkStr.split(tag, 2);
@@ -531,7 +546,12 @@ export function useDiscussionGeneration(state, stores, getActions) {
                     const ragIds = fullData.rag_datastore_ids ?? meta.rag_datastore_ids;
                     const activeTools = fullData.active_tools ?? meta.active_tools;
                     if (discussions.value?.[discId]) {
-                        if (Array.isArray(ragIds)) {
+                        // Only adopt the server list when it actually carries data, or when
+                        // we have nothing locally — an empty array from a metadata snapshot
+                        // that lagged behind must never wipe the user's RAG selection.
+                        const localRag = discussions.value[discId].rag_datastore_ids;
+                        console.log('[LOLLMS_DEBUG][gen-finally] rag hydrate', JSON.stringify({ discId, incomingRag: ragIds, localRag }));
+                        if (Array.isArray(ragIds) && (ragIds.length > 0 || !Array.isArray(localRag) || localRag.length === 0)) {
                             discussions.value[discId].rag_datastore_ids = ragIds;
                         }
                         if (Array.isArray(activeTools) && activeTools.length > 0) {

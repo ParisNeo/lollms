@@ -4,12 +4,26 @@
     <div class="relative h-full flex flex-col min-h-0 overflow-hidden bg-bg-app">
         <!-- No app selected -->
         <div v-if="!activeAppId" class="h-full w-full flex flex-col items-center justify-center text-gray-400 space-y-3 px-6">
-            <span class="text-6xl opacity-20">🧩</span>
+            <span class="text-6xl opacity-20"></span>
             <p class="text-sm font-black uppercase tracking-widest text-gray-500">No app selected</p>
             <p class="text-xs max-w-md text-center">
                 Pick an app from the list on the left, or create a new one with the <strong>+</strong> button.
                 Each app is a folder that keeps its own HTML/CSS/JS files and a companion chat about its code.
             </p>
+            <div v-if="!appsStore.apps.length" class="flex items-center gap-2 pt-1">
+                <button @click="isNewAppWizardOpen = true" class="btn btn-primary btn-xs h-8 flex items-center gap-1 text-[11px] font-bold">
+                    <IconPlus class="w-3.5 h-3.5" />
+                    Create your first app
+                </button>
+                <button @click="openHelp()" class="btn btn-secondary btn-xs h-8 flex items-center gap-1 text-[11px] font-bold">
+                    <IconBookOpen class="w-3.5 h-3.5" />
+                    Read the guide
+                </button>
+                <button @click="openOnboarding" class="btn btn-secondary btn-xs h-8 flex items-center gap-1 text-[11px] font-bold">
+                    <IconSparkles class="w-3.5 h-3.5" />
+                    Tour
+                </button>
+            </div>
         </div>
 
         <div v-else-if="isLoadingApp" class="h-full w-full flex items-center justify-center text-blue-500 gap-2">
@@ -119,6 +133,14 @@
                         <IconAnimateSpin v-if="isTesting" class="w-3 h-3 animate-spin" />
                         <IconCheckCircle v-else class="w-3 h-3" />
                         <span class="hidden md:inline text-[10px] font-bold">Test</span>
+                    </button>
+                    <button
+                        @click="openHelp()"
+                        class="btn btn-secondary btn-xs h-7 flex items-center gap-1"
+                        title="Open the Apps Studio guide: templates, backend, AI powers, vision, multiplayer, export"
+                    >
+                        <IconBookOpen class="w-3 h-3" />
+                        <span class="hidden md:inline text-[10px] font-bold">Guide</span>
                     </button>
                     <button
                         @click="runAssetAudit"
@@ -326,6 +348,7 @@
                                 :src="previewUrl"
                                 class="grow w-full border-0 bg-white"
                                 sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups"
+                                allow="camera; microphone"
                                 title="App preview"
                             ></iframe>
                         </div>
@@ -770,6 +793,22 @@
             @close="isNewAppWizardOpen = false"
             @created="onAppCreated"
         />
+
+        <!-- In-studio documentation drawer -->
+        <AppsHelpDrawer
+            :open="isHelpOpen"
+            :anchor="helpAnchor"
+            @close="isHelpOpen = false"
+            @create-app="isNewAppWizardOpen = true; isHelpOpen = false"
+        />
+
+        <!-- First-run onboarding (shown once per browser) -->
+        <AppsOnboarding
+            :open="onboardingOpen"
+            @close="closeOnboarding"
+            @create-app="isNewAppWizardOpen = true"
+            @open-guide="openHelp()"
+        />
     </div>
 </template>
 
@@ -783,8 +822,12 @@ import CodeMirrorComponent from '../ui/CodeMirrorComponent/index.vue';
 import AppsCompanionOverlay from './AppsCompanionOverlay.vue';
 import CompanionLauncher from '../common/CompanionLauncher.vue';
 import NewAppWizard from './NewAppWizard.vue';
+import AppsHelpDrawer from './AppsHelpDrawer.vue';
+import AppsOnboarding from './AppsOnboarding.vue';
 
 import IconPlus from '../../assets/icons/IconPlus.vue';
+import IconBookOpen from '../../assets/icons/IconBookOpen.vue';
+import IconSparkles from '../../assets/icons/IconSparkles.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconFileText from '../../assets/icons/IconFileText.vue';
 import IconCode from '../../assets/icons/IconCode.vue';
@@ -881,7 +924,7 @@ const dataUrl = computed(() => activeApp.value?.data_url || '');
 // adapter in useResourceSharing.js drives appsStore.fetchShares/saveShares/
 // revokeShare, so no local share modal is needed here.
 const isExporting = ref(false);
-/** Export target picker (FastAPI / Node.js / PHP / Desktop). */
+/** Export target picker (FastAPI / Node.js / PHP / Desktop / WordPress plugin). */
 const exportMenuOpen = ref(false);
 const exportTargets = ref([]);
 
@@ -1325,8 +1368,39 @@ watch(activeAppId, async (id) => {
 // app exists, restyling goes through the companion as a prompt instead.
 const isNewAppWizardOpen = ref(false);
 
+const isHelpOpen = ref(false);
+const helpAnchor = ref('');
+const onboardingOpen = ref(false);
+const ONBOARDING_KEY = 'lollms.apps.onboarding.v1';
+
 function onCreateAppEvent() {
     isNewAppWizardOpen.value = true;
+}
+
+function openHelp(anchor = '') {
+    helpAnchor.value = anchor;
+    isHelpOpen.value = true;
+}
+
+function openOnboarding() {
+    onboardingOpen.value = true;
+}
+
+/**
+ * First-run guidance: show the onboarding modal once per browser when the user
+ * has no apps yet. Dismissing (or creating an app) sets the stored flag.
+ */
+function maybeShowOnboarding() {
+    try {
+        if (localStorage.getItem(ONBOARDING_KEY)) return;
+    } catch (e) {
+        return; // storage disabled: never nag
+    }
+    if (!appsStore.apps.length) onboardingOpen.value = true;
+}
+
+function closeOnboarding() {
+    onboardingOpen.value = false;
 }
 
 /**
@@ -1493,6 +1567,7 @@ onMounted(async () => {
     window.addEventListener('lollms:apps-preview-screenshot', onPreviewScreenshotRequest);
     document.addEventListener('click', clampExportMenu);
     if (!appsStore.apps.length) await appsStore.fetchApps();
+    maybeShowOnboarding();
     if (activeAppId.value) {
         await appsStore.loadApp(activeAppId.value);
         if (!selectedPath.value) {

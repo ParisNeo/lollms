@@ -531,6 +531,12 @@ onUnmounted(() => {
                                     </span>
                                 </div>
 
+                                <div v-else-if="part.kind === 'end'" class="round-divider end-marker">
+                                    <span class="round-pill">
+                                        <span>{{ part.label }}</span>
+                                    </span>
+                                </div>
+
                                 <details
                                     v-else-if="part.body"
                                     class="tag-card"

@@ -88,6 +88,10 @@ build_app_templates_router(apps_studio_router)
 build_app_powers_router(apps_studio_router)
 build_remote_powers_router(apps_studio_router)
 
+from backend.routers.apps_studio_multiplayer import build_app_multiplayer_router  # noqa: E402
+
+build_app_multiplayer_router(apps_studio_router)
+
 from backend.routers.apps_studio_export import build_app_export_router  # noqa: E402
 
 build_app_export_router(apps_studio_router)
@@ -126,6 +130,7 @@ MAX_APP_FILES = 200
 CONTRACT_FILES = {
     DEFAULT_ENTRY,
     "icon.png",
+    "icon.svg",
     "README.md",
     "LICENSE.md",
     "app.backend.json",
@@ -2375,7 +2380,7 @@ A **single-file** LoLLMs app: everything lives in `index.html`.
 | File | Required | Purpose |
 | --- | --- | --- |
 | `index.html` | yes | The whole app: markup, styles and script. |
-| `icon.png` | no | Icon shown in the Apps Studio and the sidebar. |
+| `icon.png` / `icon.svg` | no | App icon (PNG or SVG) shown in the Apps Studio, the sidebar and the published menu. |
 | `README.md` | no | This file â€” what the app does. |
 | `LICENSE.md` | no | License for the app. |
 | `app.backend.json` | no | Database declaration (see `BACKEND.md`). |

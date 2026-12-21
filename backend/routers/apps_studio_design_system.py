@@ -1693,6 +1693,14 @@ def build_design_brief(
     if blueprint["id"] == "animation":
         lines.extend(_animation_rules())
 
+    lines.append(
+        "9. APP ICON: give the app a real icon (shown in the Apps Studio list, the "
+        "sidebar and the published menu). Prefer `generate_app_icon` (text-to-image) "
+        "when available — it returns the rendered image so you can look at it and "
+        "regenerate a clearer one — otherwise author an SVG and call `set_app_icon_svg`. "
+        "The icon is a square, single-subject mark (no text), readable at 32px."
+    )
+
     selected = normalize_feature_ids(feature_ids)
     if selected:
         lines.append("")
@@ -1813,6 +1821,17 @@ def build_capability_brief(capabilities: Dict[str, Any]) -> str:
             " `app.backend.json` and use `window.appDB.table(...)` / `appDB.query(...)`."
             " Never fake persistence in memory or localStorage."
         )
+        blocks.append(
+            "- USERS & MULTI-USER: `app.backend.json` `scope` is `\"user\"` (default:"
+            " each viewer gets their own private rows) or `\"shared\"` (one dataset;"
+            " rows carry `created_by`). If the app needs accounts / a login of its own"
+            " that must also work when exported, add `\"auth\": \"required\"` to"
+            " `app.backend.json` — the hosted studio already identifies every viewer via"
+            " `appDB.me()`, and standalone exports then ship a built-in account system"
+            " (register/login/logout). In the studio, never ask for a password: use"
+            " `appDB.me().username` as the identity; the visible auth UI is provided by"
+            " the platform in the studio and by the generated login in the export."
+        )
     if capabilities.get("multi_file"):
         blocks.append(
             "- MULTI-FILE: split code into logical files (index.html, styles/*.css,"
@@ -1850,6 +1869,19 @@ def build_capability_brief(capabilities: Dict[str, Any]) -> str:
             " + `inspect_asset` to verify what exists and what shape it has. Never reference"
             " an asset you have not confirmed exists, and never ship a placeholder gradient"
             " when a texture can be generated."
+        )
+    if capabilities.get("multiplayer"):
+        blocks.append(
+            "- MULTIPLAYER: this app can be played by many signed-in LoLLMs users at once"
+            " through a platform WebSocket -- no extra login needed. Connect with"
+            " `new WebSocket((location.protocol==='https:'?'wss:':'ws:') + '//' + location.host +"
+            " '/api/apps-studio/rt/{owner}/{slug}/ws?room=<room>')` (the serve cookie"
+            " authenticates it automatically). The server sends a `welcome` frame naming"
+            " you and the current members, then relays games frames to the room; every"
+            " relayed frame carries `from` set by the server -- never trust or set identity"
+            " client-side. Send `{type:'message', data:{...}}` (or `state`, `signal`) frames;"
+            " the room id is chosen by the app (e.g. a lobby / match code). Keep persistent"
+            " scores in `window.appDB`, not in the ephemeral room."
         )
     if not blocks:
         return ""

@@ -53,6 +53,7 @@ import IconGlobeAlt from '../../assets/icons/IconGlobeAlt.vue';
 import IconGather from '../../assets/icons/IconGather.vue';
 import IconXMark from '../../assets/icons/IconXMark.vue';
 import IconWrenchScrewdriver from '../../assets/icons/IconWrenchScrewdriver.vue';
+import ArtefactOpGlyph from './ArtefactOpGlyph.vue';
 
 const props = defineProps({
   message: { type: Object, required: true },
@@ -170,8 +171,8 @@ const EVENT_TYPE_META = {
     search:           { label: 'Search',            icon: IconMagnifyingGlass,   tone: 'info' },
     step_start:       { label: 'Step started',      icon: IconCog,               tone: 'step' },
     step_end:         { label: 'Step finished',     icon: IconStepEnd,           tone: 'step' },
-    artefact_create:  { label: 'Building artefact', icon: IconCode,              tone: 'artefact' },
-    artefact_update:  { label: 'Updating artefact', icon: IconCode,              tone: 'artefact' },
+    artefact_create:  { label: 'Writing artefact',  icon: IconCode,              tone: 'artefact' },
+    artefact_update:  { label: 'Editing artefact',  icon: IconCode,              tone: 'artefact' },
     info:             { label: 'Info',              icon: IconInfo,              tone: 'info' },
     warning:          { label: 'Warning',           icon: IconInfo,              tone: 'warning' },
     error:            { label: 'Error',             icon: IconError,             tone: 'error' },
@@ -182,7 +183,12 @@ const DEFAULT_EVENT_META = { label: 'Event', icon: IconEventDefault, tone: 'info
 const eventMeta = (event) => {
     const type = String(event?.type || '').toLowerCase();
     if (EVENT_TYPE_META[type]) return EVENT_TYPE_META[type];
-    if (type.startsWith('artefact')) return EVENT_TYPE_META.artefact_create;
+    if (type.includes('artefact')) {
+        // "done" events report a completed operation; "update"/"patch"/"edit"
+        // are edits on an existing artefact, everything else is a fresh write.
+        if (type.includes('update') || type.includes('patch') || type.includes('edit')) return EVENT_TYPE_META.artefact_update;
+        return EVENT_TYPE_META.artefact_create;
+    }
     if (type.startsWith('tool')) return EVENT_TYPE_META.tool_output;
     if (type.includes('error') || type.includes('exception') || type.includes('fail')) return EVENT_TYPE_META.error;
     if (type.includes('warning')) return EVENT_TYPE_META.warning;
@@ -399,8 +405,9 @@ const normalizeEvent = (event) => {
         summary = findMeaningfulErrorLine(error) || error;
     } else if (result) {
         summary = String(result).split('\n').find((l) => l.trim() && !isNoiseLine(l)) || '';
-    } else if (typeof event?.content === 'string') {
-        summary = event.content.split('\n').find((l) => l.trim() && !isNoiseLine(l)) || '';
+    } else if (event?.content != null) {
+        const evContent = String(event.content);
+        summary = evContent.split('\n').find((l) => l.trim() && !isNoiseLine(l)) || '';
     }
     if (summary.length > 240) summary = summary.slice(0, 240) + '…';
 
@@ -585,16 +592,25 @@ function togglePreview(index) {
     }
 }
 
-// Function to handle clicking citation buttons in the content
+// Function to handle clicking citation buttons in the content.
+// `data-index` arrives from the DOM as a string, so normalize to a number —
+// a strict `===` against `source.index` (number) would otherwise miss the
+// source and fall back to an off-by-one positional guess.
 function handleCitationClick(index) {
+    const numericIndex = Number(index);
+    const hasIndex = Number.isFinite(numericIndex) && numericIndex > 0;
+
     isSourcesVisible.value = true;
 
-    const targetSource = sortedSources.value.find(s => s.index === index) || sortedSources.value[index - 1];
+    const sources = sortedSources.value;
+    let targetSourceIndex = hasIndex ? sources.findIndex(s => Number(s.index) === numericIndex) : -1;
+    if (targetSourceIndex === -1 && hasIndex && numericIndex <= sources.length) {
+        targetSourceIndex = numericIndex - 1;
+    }
+    const targetSource = targetSourceIndex !== -1 ? sources[targetSourceIndex] : null;
 
     nextTick(() => {
-        const targetSourceIndex = sortedSources.value.findIndex(s => s.index === index);
-        const refIndex = targetSourceIndex !== -1 ? targetSourceIndex : (index - 1);
-        const el = sourceRefs.value[refIndex];
+        const el = sourceRefs.value[targetSourceIndex];
 
         if (el) {
             el.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -611,11 +627,9 @@ function handleCitationClick(index) {
 }
 
 onMounted(() => {
-    if (props.message.sources && props.message.sources.length > 3) {
-        isSourcesVisible.value = false;
-    } else {
-        isSourcesVisible.value = true;
-    }
+    // Sources stay collapsed by default — the user opens them deliberately
+    // (via the "Sources & References" toggle or by clicking an inline citation).
+    isSourcesVisible.value = false;
 
     if (props.message.startInEditMode) {
         toggleEdit();
@@ -928,8 +942,10 @@ const sortedSources = computed(() => {
 const hasSources = computed(() => sortedSources.value.length > 0);
 
 watch(hasSources, (has) => {
-    if (has) isSourcesVisible.value = true;
-}, { immediate: true });
+    // Never auto-expand the sources grid: retrieved/prehydrated RAG sources
+    // would otherwise flood the chat the moment a database is attached.
+    if (!has) isSourcesVisible.value = false;
+});
 
 // ── Human-readable activity label for the waiting indicator ─────────────────
 // Instead of exposing technical noise ("ttft: 9729ms"), we tell the user WHAT is
@@ -966,10 +982,13 @@ function formatTtft(ms) {
     return `${m}m ${rem}s`;
 }
 
-const isWaitingDetail = computed(() => {
+// Running agent activity, as a structured phase consumed by WaitingIndicator
+// (which renders an animated SVG glyph per phase) — so the user can tell
+// "thinking", "calling a tool" and "writing vs patching an artefact" apart
+// while the response is still streaming.
+const waitingActivity = computed(() => {
     const events = Array.isArray(props.message.events) ? props.message.events : [];
 
-    // 1. A concrete RUNNING tool/step event (most specific, most useful).
     for (let i = events.length - 1; i >= 0; i--) {
         const evt = events[i];
         const type = String(evt?.type || '').toLowerCase();
@@ -977,24 +996,32 @@ const isWaitingDetail = computed(() => {
         if (type === 'step_end' || type === 'tool_output') continue; // completed, keep looking back
         if (type === 'tool_call') {
             const name = normalizeEvent(evt).toolName;
-            return name ? `Executing tool: ${name}` : 'Summoning the demon… 😈🔥';
+            return { phase: 'tool', detail: name ? `Executing tool: ${name}` : 'Executing a tool…' };
         }
-        if (type === 'search') return 'Scouring the seven seas… 🌊🔍';
-        if (type === 'code_exec') return 'Firing up the engine… 🏎️💨';
+        if (type === 'search') return { phase: 'search', detail: 'Searching the web…' };
+        if (type === 'code_exec') return { phase: 'code', detail: 'Running code…' };
         if (type === 'step_start') {
             const name = normalizeEvent(evt).summary;
-            return name ? `Working: ${name}` : 'Waking the dragon… 🐉';
+            return { phase: 'step', detail: name ? `Working: ${name}` : 'Working on the next step…' };
         }
-        if (type.startsWith('artefact')) {
-            const op = normalizeEvent(evt).artefactOp;
-            if (op?.kind === 'patch') return 'Stitching the patchwork… 🧵';
-            if (op?.kind === 'rewrite') return 'Forging the artefact… 🔨';
-            return 'Forging a new artefact… 🔨';
+        if (type.includes('artefact')) {
+            const normalized = normalizeEvent(evt);
+            const op = normalized.artefactOp;
+            const title = normalized.toolName || normalized.summary || '';
+            const suffix = title ? `: ${title}` : '';
+            if (op?.kind === 'patch') return { phase: 'patch', detail: `Patching artefact${suffix}` };
+            if (op?.kind === 'rewrite') return { phase: 'rewrite', detail: `Rewriting artefact${suffix}` };
+            return { phase: 'build', detail: `Writing artefact${suffix}` };
         }
     }
+    return null;
+});
 
+const isWaitingDetail = computed(() => {
+    const structured = waitingActivity.value;
+    if (structured) return structured.detail;
 
-    // 2. Structural markup currently open in the streamed content.
+    // 1. Structural markup currently open in the streamed content.
     const raw = String(props.message.content || '');
     const artefactMatch = raw.match(ARTEFACT_TAG_RE);
     if (artefactMatch) {
@@ -1384,12 +1411,39 @@ function handleTagRegeneration(part) {
 }
 
 function showSourceDetails(source) { 
+    // lollms_client projects RAG sources to {title, source, url, snippet,
+    // datasource_name, score, ...}. `url` carries the original file path and
+    // `datasource_name` the datastore name, so the viewer can resolve the
+    // datastore and load the ENTIRE document. `source/title` look like
+    // "<store> / <file.md>" — parse the filename out of them as fallback.
+    const rawSource = String(source.source || '');
+    const rawTitle = String(source.title || '');
+    const fromSlash = (s) => {
+        const idx = s.lastIndexOf(' / ');
+        return idx !== -1 ? s.slice(idx + 3).trim() : '';
+    };
+    const candidateUrl = source.file_path || source.url || source.metadata?.file_path || '';
+    const looksLikePath = /\.[a-z0-9]{1,8}$/i.test(String(candidateUrl)) && !/^https?:\/\//i.test(String(candidateUrl));
+    const filePath = looksLikePath ? String(candidateUrl) : '';
+    const filename = source.filename
+        || source.metadata?.filename
+        || fromSlash(rawSource)
+        || fromSlash(rawTitle)
+        || (filePath ? filePath.split(/[\\/]/).pop() : '');
+    const datasourceName = source.datasource_name || source.metadata?.datasource_name || '';
     const data = {
         title: source.title || source.name || 'Source Details',
         content: source.content || source.chunk_text || source.text || source.full_text || source.body || source.chunk_content || source.snippet || source.text_snippet || source.preview || source.passage || source.excerpt || source.body_text || '',
-        source: source.source || source.url || '',
+        source: rawSource || String(candidateUrl || ''),
         score: source.relevance_score || source.score || 0,
-        metadata: source.metadata || {}
+        metadata: source.metadata || {},
+        datastore_id: source.datastore_id || source.metadata?.datastore_id || null,
+        datasource_name: datasourceName,
+        filename,
+        file_path: filePath,
+        doc_id: source.doc_id ?? null,
+        chunk_id: source.chunk_id ?? null,
+        chunk_seq: source.chunk_seq ?? null
     };
     uiStore.openModal('sourceViewer', data); 
 }
@@ -1560,6 +1614,24 @@ function getSimilarityColor(score) { if (score === undefined || score === null) 
                                                 idx === uniqueEvents.length - 1 && message.isStreaming ? 'animate-pulse' : ''
                                             ]"
                                         ></div>
+
+                                        <!-- Animated operation glyph: rewriting vs patching an
+                                             artefact must read at a glance (scan-beam page for
+                                             a full rewrite, stitched seam for a patch). -->
+                                        <div
+                                            v-if="event.norm.artefactOp || event.norm.meta.tone === 'artefact'"
+                                            class="timeline-artefact-glyph"
+                                            :class="[
+                                                `glyph-tone-${event.norm.artefactOp ? event.norm.artefactOp.kind : 'build'}`,
+                                                idx === uniqueEvents.length - 1 && message.isStreaming ? 'is-running' : ''
+                                            ]"
+                                        >
+                                            <ArtefactOpGlyph
+                                                :kind="event.norm.artefactOp ? event.norm.artefactOp.kind : 'build'"
+                                                :animated="(idx === uniqueEvents.length - 1 && message.isStreaming) || event.norm.status === 'error' ? true : false"
+                                                size="1.6rem"
+                                            />
+                                        </div>
 
                                         <!-- ── Card header: status icon + label + tool name + timing ── -->
                                         <div class="timeline-card-head">
@@ -1743,6 +1815,7 @@ function getSimilarityColor(score) { if (score === undefined || score === null) 
                         >
                             <WaitingIndicator
                                 :detail="isWaitingDetail"
+                                :phase="waitingActivity ? waitingActivity.phase : ''"
                             />
                         </div>
                     </div>
@@ -2201,6 +2274,37 @@ function getSimilarityColor(score) { if (score === undefined || score === null) 
 .timeline-dot.dot-artefact-rewrite { background: #7c3aed; }
 .timeline-dot.dot-artefact-patch { background: #d97706; }
 .timeline-dot.dot-step { background: #10b981; }
+
+/* Animated artefact operation glyph (page-forge for rewrite / stitched seam
+   for patch). Sits at the top-right of the card, subtly tinted per operation. */
+.timeline-artefact-glyph {
+    position: absolute;
+    top: 8px;
+    right: 10px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--brand-bg-hover, #f8fafc);
+    border: 1px solid var(--brand-border-muted, #e2e8f0);
+    line-height: 0;
+    pointer-events: none;
+    opacity: 0.9;
+}
+.timeline-artefact-glyph.glyph-tone-rewrite { color: #7c3aed; border-color: #ddd6fe; background: #f7f4ff; }
+.timeline-artefact-glyph.glyph-tone-patch   { color: #d97706; border-color: #fde68a; background: #fffaeb; }
+.timeline-artefact-glyph.glyph-tone-build   { color: #0ea5e9; border-color: #bae6fd; background: #f0f9ff; }
+.dark .timeline-artefact-glyph.glyph-tone-rewrite { border-color: rgba(124,58,237,0.35); background: rgba(124,58,237,0.12); }
+.dark .timeline-artefact-glyph.glyph-tone-patch   { border-color: rgba(217,119,6,0.35); background: rgba(217,119,6,0.12); }
+.dark .timeline-artefact-glyph.glyph-tone-build   { border-color: rgba(14,165,233,0.35); background: rgba(14,165,233,0.12); }
+.timeline-artefact-glyph.is-running {
+    box-shadow: 0 0 0 0 rgba(124,58,237,0.35);
+    animation: tglyph-pulse 1.6s ease-out infinite;
+}
+@keyframes tglyph-pulse {
+    0%   { box-shadow: 0 0 0 0 rgba(124,58,237,0.35); }
+    70%  { box-shadow: 0 0 0 8px rgba(124,58,237,0); }
+    100% { box-shadow: 0 0 0 0 rgba(124,58,237,0); }
+}
+.timeline-card:has(.timeline-artefact-glyph) { padding-right: 56px; }
 .timeline-dot.dot-thought { background: #a855f7; }
 .timeline-dot.dot-info { background: #94a3b8; }
 

@@ -35,6 +35,7 @@ executing.
 import asyncio
 import base64
 import io
+import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -42,7 +43,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ascii_colors import trace_exception
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -70,6 +71,7 @@ __all__ = [
 # --------------------------------------------------------------------------- #
 POWER_KEYS: Dict[str, str] = {
     "text": "Generate text with the viewer's LLM binding",
+    "vision": "Answer questions about images (webcam frames, photos) with the viewer's vision-capable LLM binding",
     "image": "Generate images with the viewer's text-to-image binding",
     "video": "Generate short videos (long-running, binding-dependent)",
     "music": "Generate music (long-running, binding-dependent)",
@@ -93,6 +95,8 @@ POWERS_KEY = "app_powers"
 # --------------------------------------------------------------------------- #
 MAX_TEXT_PROMPT_CHARS = 8_000
 MAX_TEXT_TOKENS = 2_048
+MAX_VISION_IMAGES = 4
+MAX_VISION_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_DIM = 1_536
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
 MAX_STT_BYTES = 25 * 1024 * 1024
@@ -161,6 +165,18 @@ def build_powers_brief(powers: Dict[str, bool]) -> str:
             "- TEXT: `await lollmsPowers.text({ prompt, systemPrompt?, temperature?, maxTokens? })`"
             " returns `{ text }`. Use it for any LLM reasoning, agents, NPC dialogue,"
             " summarisation or generation the app needs. Never ask the user for an API key."
+        )
+    if powers.get("vision"):
+        blocks.append(
+            "- VISION: `await lollmsPowers.vision(prompt, { images: [dataUrl], systemPrompt?,"
+            " maxTokens?, temperature? })` returns `{ text }`. Pass one or more images as"
+            " data URIs or raw base64 (up to 4). Use this for live camera / photo Q&A:"
+            " capture a frame to a canvas, `canvas.toDataURL('image/jpeg', 0.6)`, and send"
+            " it here. In the studio preview the app may call `navigator.mediaDevices."
+            "getUserMedia({ video: true })` (the preview grants camera/microphone)."
+            " Poll at a modest rate (<= 1 frame/sec) and show a live status; never block"
+            " the UI on the answer. `lollmsPowers.visionStream(prompt, options, onDelta)`"
+            " streams tokens where the binding supports it."
         )
     if powers.get("image"):
         blocks.append(
@@ -234,6 +250,51 @@ async def _run_in_thread(fn, *args, **kwargs):
         loop.run_in_executor(_EXECUTOR, lambda: fn(*args, **kwargs)),
         timeout=GENERATION_TIMEOUT_S,
     )
+
+
+def _normalize_vision_images(images: Any) -> List[str]:
+    """
+    Validate + normalise a list of image payloads into raw base64 strings.
+
+    Each entry may be a ``data:`` URI or bare base64. The decoded size is capped
+    so an untrusted app cannot push an unbounded frame into the model call.
+    """
+    if images is None:
+        return []
+    if isinstance(images, str):
+        images = [images]
+    if not isinstance(images, (list, tuple)):
+        raise HTTPException(status_code=400, detail="'images' must be a list of image data URIs or base64.")
+    if len(images) > MAX_VISION_IMAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most {MAX_VISION_IMAGES} images may be sent per request.",
+        )
+    normalized: List[str] = []
+    for index, raw in enumerate(images):
+        if not isinstance(raw, str) or not raw.strip():
+            raise HTTPException(status_code=400, detail=f"Image #{index + 1} is empty or not a string.")
+        text = raw.strip()
+        if text.startswith("data:"):
+            header, _, payload = text.partition(",")
+            if ";base64" not in header.lower():
+                raise HTTPException(status_code=400, detail=f"Image #{index + 1} must be base64-encoded.")
+            b64 = payload.strip()
+        else:
+            b64 = text
+        try:
+            decoded = base64.b64decode(b64, validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Image #{index + 1} is not valid base64.")
+        if not decoded:
+            raise HTTPException(status_code=400, detail=f"Image #{index + 1} decoded to zero bytes.")
+        if len(decoded) > MAX_VISION_IMAGE_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Image #{index + 1} exceeds the {MAX_VISION_IMAGE_BYTES // (1024 * 1024)} MB limit.",
+            )
+        normalized.append(b64)
+    return normalized
 
 
 def _coerce_text_result(raw: Any) -> str:
@@ -397,6 +458,44 @@ def _engine_error(power: str, exc: Exception) -> HTTPException:
     return HTTPException(status_code=502, detail=f"The '{power}' generation failed: {message}")
 
 
+def _vision_kwargs(prompt: str, images: List[str], system_prompt: Optional[str],
+                   max_tokens: int, temperature: float) -> List[Dict[str, Any]]:
+    """Progressively simpler call signatures for a vision request."""
+    base = {
+        "prompt": prompt,
+        "images": images,
+        "system_prompt": system_prompt,
+        "max_new_tokens": max_tokens,
+        "n_predict": max_tokens,
+        "temperature": temperature,
+    }
+    return [
+        base,
+        {"prompt": prompt, "images": images, "system_prompt": system_prompt},
+        {"prompt": prompt, "images": images},
+    ]
+
+
+def _generate_vision(client, prompt: str, images: List[str], system_prompt: Optional[str],
+                     max_tokens: int, temperature: float) -> str:
+    engine = getattr(client, "llm", None)
+    if engine is None:
+        raise TypeError("LLM is not configured for this user.")
+    last_error = None
+    for signature in _vision_kwargs(prompt, images, system_prompt, max_tokens, temperature):
+        try:
+            raw = _probe_call(
+                engine,
+                ["generate_text", "generate", "generate_content"],
+                **signature,
+            )
+            return _coerce_text_result(raw)
+        except TypeError as exc:
+            last_error = exc
+            continue
+    raise TypeError("No compatible vision generation method.") from last_error
+
+
 def _build_client(load_flag: str):
     """
     Build a client loader for the viewer's ``load_flag`` binding.
@@ -503,6 +602,67 @@ def build_remote_powers_router(router: APIRouter) -> None:
             raise _engine_error("text", exc)
         return {"text": _coerce_text_result(raw)}
 
+    def _vision_kwargs(prompt: str, images: List[str], system_prompt: Optional[str],
+                       max_tokens: int, temperature: float) -> List[Dict[str, Any]]:
+        """Progressively simpler call signatures for a vision request."""
+        base = {
+            "prompt": prompt,
+            "images": images,
+            "system_prompt": system_prompt,
+            "max_new_tokens": max_tokens,
+            "n_predict": max_tokens,
+            "temperature": temperature,
+        }
+        return [
+            base,
+            {"prompt": prompt, "images": images, "system_prompt": system_prompt},
+            {"prompt": prompt, "images": images},
+        ]
+
+    def _generate_vision(client, prompt: str, images: List[str], system_prompt: Optional[str],
+                         max_tokens: int, temperature: float) -> str:
+        engine = getattr(client, "llm", None)
+        if engine is None:
+            raise TypeError("LLM is not configured for this user.")
+        last_error = None
+        for signature in _vision_kwargs(prompt, images, system_prompt, max_tokens, temperature):
+            try:
+                raw = _probe_call(
+                    engine,
+                    ["generate_text", "generate", "generate_content"],
+                    **signature,
+                )
+                return _coerce_text_result(raw)
+            except TypeError as exc:
+                last_error = exc
+                continue
+        raise TypeError("No compatible vision generation method.") from last_error
+
+    @router.post("/remote-powers/vision")
+    async def remote_vision(
+        payload: VisionRequest,
+        current_user: UserAuthDetails = Depends(_auth_user),
+    ) -> Dict[str, Any]:
+        prompt = _clip_text(payload.prompt, MAX_TEXT_PROMPT_CHARS, "prompt")
+        images = _normalize_vision_images(payload.images)
+        if not images:
+            raise HTTPException(status_code=400, detail="At least one image is required for the 'vision' power.")
+        system_prompt = _clip_text(payload.system_prompt, MAX_TEXT_PROMPT_CHARS, "system_prompt") if payload.system_prompt else None
+        max_tokens = max(16, min(int(payload.max_tokens or 1024), MAX_TEXT_TOKENS))
+        temperature = float(payload.temperature) if payload.temperature is not None else 0.4
+        client = await _client_for(current_user, "load_llm")
+        try:
+            text = await _run_in_thread(
+                _generate_vision, client, prompt, images, system_prompt, max_tokens, temperature
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _engine_error("vision", exc)
+        if not text.strip():
+            raise HTTPException(status_code=502, detail="The vision engine returned an empty result.")
+        return {"text": text}
+
     @router.post("/remote-powers/image")
     async def remote_image(
         payload: ImageRequest,
@@ -607,6 +767,14 @@ class TextRequest(BaseModel):
     temperature: Optional[float] = None
 
 
+class VisionRequest(BaseModel):
+    prompt: str
+    images: List[str] = Field(default_factory=list)
+    system_prompt: Optional[str] = None
+    max_tokens: Optional[int] = None
+    temperature: Optional[float] = None
+
+
 class ImageRequest(BaseModel):
     prompt: str
     width: Optional[int] = None
@@ -643,6 +811,7 @@ class RagQueryRequest(BaseModel):
 
 class PowersPayload(BaseModel):
     text: Optional[bool] = None
+    vision: Optional[bool] = None
     image: Optional[bool] = None
     video: Optional[bool] = None
     music: Optional[bool] = None
@@ -711,6 +880,70 @@ _SDK_TEMPLATE = """
       if (options.maxTokens) { body.max_tokens = options.maxTokens; }
       if (options.temperature !== undefined) { body.temperature = options.temperature; }
       return request("POST", "/text", body).then(function (res) { return res.text; });
+    },
+
+    // Ask the viewer's vision model about one or more images (data URIs / base64).
+    vision: function (prompt, options) {
+      options = options || {};
+      var images = options.images || (options.image ? [options.image] : []);
+      var body = { prompt: prompt, images: images };
+      if (options.systemPrompt) { body.system_prompt = options.systemPrompt; }
+      if (options.maxTokens) { body.max_tokens = options.maxTokens; }
+      if (options.temperature !== undefined) { body.temperature = options.temperature; }
+      return request("POST", "/vision", body).then(function (res) { return res.text; });
+    },
+
+    // Streaming variant: calls onDelta(chunk) as tokens arrive (SSE), resolves
+    // to the full text. Falls back to a single chunk if streaming is unavailable.
+    visionStream: function (prompt, options, onDelta) {
+      options = options || {};
+      var images = options.images || (options.image ? [options.image] : []);
+      var body = { prompt: prompt, images: images };
+      if (options.systemPrompt) { body.system_prompt = options.systemPrompt; }
+      if (options.maxTokens) { body.max_tokens = options.maxTokens; }
+      if (options.temperature !== undefined) { body.temperature = options.temperature; }
+      if (typeof onDelta !== "function") {
+        return request("POST", "/vision", body).then(function (res) { return res.text; });
+      }
+      return fetch(BASE + "/vision/stream", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
+        body: JSON.stringify(body)
+      }).then(function (response) {
+        if (!response.ok) {
+          return response.text().then(function (raw) {
+            var detail = raw;
+            try { detail = JSON.parse(raw).detail || raw; } catch (error) { /* keep raw */ }
+            throw new Error("POST /vision/stream -> " + response.status + ": " + detail);
+          });
+        }
+        var reader = response.body.getReader();
+        var decoder = new TextDecoder();
+        var buffer = "";
+        var full = "";
+        function pump() {
+          return reader.read().then(function (result) {
+            if (result.done) { return full; }
+            buffer += decoder.decode(result.value, { stream: true });
+            var parts = buffer.split("\\n\\n");
+            buffer = parts.pop();
+            for (var i = 0; i < parts.length; i++) {
+              var line = parts[i].trim();
+              if (!line.indexOf("data:")) {
+                var payload = line.slice(5).trim();
+                if (!payload || payload === "[DONE]") { continue; }
+                try {
+                  var event = JSON.parse(payload);
+                  if (event.delta) { full += event.delta; onDelta(event.delta); }
+                } catch (error) { /* ignore malformed frame */ }
+              }
+            }
+            return pump();
+          });
+        }
+        return pump();
+      });
     },
 
     image: function (prompt, options) {
@@ -966,6 +1199,140 @@ def build_app_powers_router(router: APIRouter) -> None:
             raise HTTPException(status_code=502, detail="The text engine returned an empty result.")
         model = getattr(client, "llm_model_name", None) or getattr(client, "model_name", None)
         return {"text": text, "model": model, "max_tokens": max_tokens}
+
+    # ------------------------------------------------------------------ #
+    # Vision (image -> text)
+    # ------------------------------------------------------------------ #
+    @router.post("/powers/{owner_username}/{slug}/vision")
+    async def generate_vision(
+        owner_username: str,
+        slug: str,
+        payload: VisionRequest,
+        current_user: UserAuthDetails = Depends(_resolve_asset_user),
+    ):
+        """Answer questions about one or more images with the viewer's vision LLM."""
+        _project_id, discussion = _authorize_project(owner_username, slug, current_user)
+        _require_power(discussion, "vision")
+        _guard_power(discussion, owner_username, slug, current_user, "vision")
+
+        prompt = _clip_text(payload.prompt, MAX_TEXT_PROMPT_CHARS, "prompt")
+        images = _normalize_vision_images(payload.images)
+        if not images:
+            raise HTTPException(status_code=400, detail="At least one image is required for the 'vision' power.")
+        system_prompt = payload.system_prompt
+        if system_prompt and len(system_prompt) > MAX_TEXT_PROMPT_CHARS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'system_prompt' exceeds the {MAX_TEXT_PROMPT_CHARS}-character limit.",
+            )
+        max_tokens = payload.max_tokens or MAX_TEXT_TOKENS
+        if max_tokens > MAX_TEXT_TOKENS or max_tokens < 1:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'max_tokens' must be between 1 and {MAX_TEXT_TOKENS}.",
+            )
+        temperature = payload.temperature if payload.temperature is not None else 0.4
+        temperature = max(0.0, min(float(temperature), 2.0))
+
+        try:
+            client = await _client_for(current_user, "load_llm")
+            text = await _run_in_thread(
+                _generate_vision, client, prompt, images, system_prompt, max_tokens, temperature
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _engine_error("vision", exc)
+
+        if not text.strip():
+            raise HTTPException(status_code=502, detail="The vision engine returned an empty result.")
+        model = getattr(client, "llm_model_name", None) or getattr(client, "model_name", None)
+        return {"text": text, "model": model, "max_tokens": max_tokens, "images": len(images)}
+
+    @router.post("/powers/{owner_username}/{slug}/vision/stream")
+    async def stream_vision(
+        owner_username: str,
+        slug: str,
+        payload: VisionRequest,
+        current_user: UserAuthDetails = Depends(_resolve_asset_user),
+    ):
+        """
+        SSE variant of the vision power: yields ``data: {"delta": "..."}`` frames.
+
+        Streaming depends on the underlying binding exposing a streaming callback;
+        when it does not, the full answer is emitted as a single delta so the
+        client contract stays identical either way.
+        """
+        _project_id, discussion = _authorize_project(owner_username, slug, current_user)
+        _require_power(discussion, "vision")
+        _guard_power(discussion, owner_username, slug, current_user, "vision")
+
+        prompt = _clip_text(payload.prompt, MAX_TEXT_PROMPT_CHARS, "prompt")
+        images = _normalize_vision_images(payload.images)
+        if not images:
+            raise HTTPException(status_code=400, detail="At least one image is required for the 'vision' power.")
+        system_prompt = payload.system_prompt
+        if system_prompt and len(system_prompt) > MAX_TEXT_PROMPT_CHARS:
+            raise HTTPException(status_code=400, detail=f"'system_prompt' exceeds the {MAX_TEXT_PROMPT_CHARS}-character limit.")
+        max_tokens = payload.max_tokens or MAX_TEXT_TOKENS
+        if max_tokens > MAX_TEXT_TOKENS or max_tokens < 1:
+            raise HTTPException(status_code=400, detail=f"'max_tokens' must be between 1 and {MAX_TEXT_TOKENS}.")
+        temperature = payload.temperature if payload.temperature is not None else 0.4
+        temperature = max(0.0, min(float(temperature), 2.0))
+
+        client = await _client_for(current_user, "load_llm")
+
+        async def event_source():
+            loop = asyncio.get_running_loop()
+            queue: "asyncio.Queue[Optional[str]]" = asyncio.Queue()
+
+            def _on_chunk(chunk: Any) -> None:
+                text_chunk = _coerce_text_result(chunk)
+                if text_chunk:
+                    loop.call_soon_threadsafe(queue.put_nowait, text_chunk)
+
+            def _run():
+                engine = getattr(client, "llm", None)
+                if engine is None:
+                    raise TypeError("LLM is not configured for this user.")
+                # Try a streaming-aware call first, then fall back to the plain call.
+                for signature in _vision_kwargs(prompt, images, system_prompt, max_tokens, temperature):
+                    try:
+                        streaming_signature = dict(signature)
+                        streaming_signature["streaming"] = True
+                        streaming_signature["streaming_callback"] = _on_chunk
+                        return _probe_call(
+                            engine,
+                            ["generate_text", "generate", "generate_content"],
+                            **streaming_signature,
+                        )
+                    except TypeError:
+                        continue
+                return _generate_vision(client, prompt, images, system_prompt, max_tokens, temperature)
+
+            try:
+                result = await _run_in_thread(_run)
+                # If nothing streamed yet and we have a final result, emit it once.
+                if queue.empty():
+                    final_text = _coerce_text_result(result)
+                    if final_text:
+                        yield f"data: {json.dumps({'delta': final_text})}\n\n"
+                while not queue.empty():
+                    chunk = queue.get_nowait()
+                    if chunk:
+                        yield f"data: {json.dumps({'delta': chunk})}\n\n"
+            except HTTPException as exc:
+                yield f"data: {json.dumps({'error': exc.detail})}\n\n"
+            except Exception as exc:
+                error = _engine_error("vision", exc)
+                yield f"data: {json.dumps({'error': error.detail})}\n\n"
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(
+            event_source(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     # ------------------------------------------------------------------ #
     # Image

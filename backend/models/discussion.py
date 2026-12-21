@@ -103,16 +103,28 @@ class ContextBreakdownItem(BaseModel):
     tokens: int
 
 class ContextZoneDetail(BaseModel):
+    # lollms_client's get_context_status() emits extra per-zone keys beyond the
+    # common ones (e.g. ``count`` on discussion_images, ``types`` inside
+    # artefact_files.breakdown). Keep them instead of silently dropping them.
+    model_config = ConfigDict(extra="allow")
     content: Optional[str] = None
     tokens: int
     breakdown: Optional[Dict[str, Any]] = None
     message_count: Optional[int] = None
 
 class ContextStatusResponse(BaseModel):
+    # Mirror lollms_client's full report: the additive ``zones`` map is the
+    # authoritative total, while ``breakdown`` is the human-facing category
+    # view and ``images`` the additive image summary. Dropping them here made
+    # the WebUI context bar/modal unable to reconcile with ``current_tokens``.
+    model_config = ConfigDict(extra="allow")
     current_tokens: int
     max_tokens: Optional[int] = None
-    zones: Dict[str, ContextZoneDetail]
+    zones: Dict[str, ContextZoneDetail] = Field(default_factory=dict)
     percent: Optional[float] = None
+    model: Optional[str] = None
+    breakdown: Optional[Dict[str, Any]] = None
+    images: Optional[Dict[str, Any]] = None
 
 class MessageOutput(BaseModel):
     id: str

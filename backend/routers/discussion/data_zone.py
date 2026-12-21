@@ -15,6 +15,7 @@ from backend.models import UserAuthDetails, DataZones, DiscussionDataZoneUpdate,
 from backend.session import get_current_active_user
 from backend.task_manager import task_manager
 from backend.routers.discussion.helpers import get_discussion_and_owner_for_request
+from backend.routers.discussion.artefacts import sync_artefacts_preserving_visibility
 from backend.tasks.image_generation_tasks import _generate_image_task
 from backend.tasks.discussion_tasks import _process_data_zone_task, _memorize_ltm_task
 from backend.tasks.utils import _to_task_info
@@ -120,16 +121,10 @@ def build_datazone_router(router: APIRouter):
             discussion_id, current_user, db, 'interact'
         )
 
-        art_store = getattr(discussion, "artefacts", None)
-        if art_store is not None and hasattr(art_store, "sync_to_workspace"):
-            for art in (art_store.list() or []):
-                title = art.get("title") if isinstance(art, dict) else None
-                if not title:
-                    continue
-                try:
-                    art_store.sync_to_workspace(title)
-                except Exception as sync_ex:
-                    ASCIIColors.warning(f"Failed to sync artefact '{title}': {sync_ex}")
+        try:
+            sync_artefacts_preserving_visibility(discussion)
+        except Exception as sync_ex:
+            ASCIIColors.warning(f"Failed to reconcile artefacts: {sync_ex}")
 
         discussion.commit()
 

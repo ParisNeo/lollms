@@ -1,7 +1,7 @@
 
 <template>
   <div class="dashboard-root">
-    <!-- Tab bar -->
+    <!-- ── Tab bar ─────────────────────────────────────────────────────── -->
     <div class="dash-tabs">
       <button
         v-for="tab in tabs"
@@ -13,19 +13,15 @@
         <span>{{ tab.label }}</span>
       </button>
       <button class="dash-refresh" title="Refresh current tab" @click="refreshActiveTab">
-        <IconArrowPath class="w-4 h-4" />
+        <IconArrowPath class="w-4 h-4" :class="{ spin: refreshing }" />
       </button>
     </div>
 
-    <!-- ══════════════════ OVERVIEW (Operations Command Center) ══════════════════ -->
+    <!-- ══════════════════ OVERVIEW ══════════════════ -->
     <div v-if="activeTab === 'overview'" class="tab-panel">
 
       <!-- Alert summary banner -->
-      <button
-        class="alert-banner"
-        :class="alertBannerClass"
-        @click="activeTab = 'operations'"
-      >
+      <button class="alert-banner" :class="alertBannerClass" @click="activeTab = 'operations'">
         <div class="alert-banner-left">
           <span class="alert-banner-dot" :class="alertDotClass"></span>
           <div>
@@ -63,11 +59,7 @@
             <div class="stat-label">Pending approval</div>
           </div>
         </div>
-        <button
-          class="stat-card stat-card-action"
-          :class="warningsKpiClass"
-          @click="activeTab = 'operations'"
-        >
+        <button class="stat-card stat-card-action" :class="warningsKpiClass" @click="activeTab = 'operations'">
           <div class="stat-icon" :class="warningsIconClass"><IconError class="w-5 h-5" /></div>
           <div>
             <div class="stat-value">{{ alertSummary.open ?? 0 }}</div>
@@ -75,49 +67,71 @@
           </div>
         </button>
       </div>
-      <!-- Latest global consumption (30d) — sourced from globalGenerationStats -->
+
+      <!-- Global consumption (30d) with trend sparkline -->
       <section class="table-card">
         <header class="card-head">
           <h3 class="card-title"><IconPresentationChartBar class="w-4 h-4" /> Global consumption (last 30 days)</h3>
           <button class="mini-btn" @click="activeTab = 'consumption'">View consumption →</button>
         </header>
-        <div v-if="isLoadingGlobalConsumption" class="table-state">Loading consumption…</div>
+        <div v-if="isLoadingGlobalConsumption && !hasGlobalConsumption" class="table-state">Loading consumption…</div>
         <div v-else-if="!hasGlobalConsumption" class="table-state">No consumption recorded in the last 30 days.</div>
-        <div v-else class="consumption-grid">
-          <div class="consumption-metric">
-            <div class="consumption-value">{{ formatCompact(latestGlobalConsumption.total) }}</div>
-            <div class="consumption-label">Total tokens</div>
+        <template v-else>
+          <div class="consumption-layout">
+            <div class="consumption-grid">
+              <div class="consumption-metric">
+                <div class="consumption-value">{{ formatCompact(latestGlobalConsumption.total) }}</div>
+                <div class="consumption-label">Total tokens</div>
+              </div>
+              <div class="consumption-metric">
+                <div class="consumption-value sky">{{ formatCompact(latestGlobalConsumption.input) }}</div>
+                <div class="consumption-label">Input tokens</div>
+              </div>
+              <div class="consumption-metric">
+                <div class="consumption-value rose">{{ formatCompact(latestGlobalConsumption.output) }}</div>
+                <div class="consumption-label">Output tokens</div>
+              </div>
+              <div class="consumption-metric">
+                <div class="consumption-value blue">{{ formatCompact(latestGlobalConsumption.webui) }}</div>
+                <div class="consumption-label">WebUI tokens · {{ latestGlobalConsumption.webuiRatio }}%</div>
+              </div>
+              <div class="consumption-metric">
+                <div class="consumption-value purple">{{ formatCompact(latestGlobalConsumption.api) }}</div>
+                <div class="consumption-label">API tokens · {{ latestGlobalConsumption.apiRatio }}%</div>
+              </div>
+              <div class="consumption-metric">
+                <div class="consumption-value amber">{{ formatCompact(latestGlobalConsumption.generations) }}</div>
+                <div class="consumption-label">Generations</div>
+              </div>
+              <div class="consumption-metric">
+                <div class="consumption-value">{{ latestGlobalConsumption.energy.toFixed(2) }}</div>
+                <div class="consumption-label">Energy (kWh)</div>
+              </div>
+              <div class="consumption-metric">
+                <div class="consumption-value">{{ latestGlobalConsumption.co2.toFixed(1) }}</div>
+                <div class="consumption-label">CO₂ (g)</div>
+              </div>
+            </div>
+            <div class="consumption-trend">
+              <div class="consumption-trend-head">
+                <span class="consumption-trend-title">Daily token trend</span>
+                <span class="consumption-trend-value">{{ formatCompact(consumptionTrend.reduce((a, b) => a + b, 0)) }} / 30d</span>
+              </div>
+              <DashboardSparkline :values="consumptionTrend" color="#6366f1" label="Daily token consumption over the last 30 days" />
+            </div>
           </div>
-          <div class="consumption-metric">
-            <div class="consumption-value sky">{{ formatCompact(latestGlobalConsumption.input) }}</div>
-            <div class="consumption-label">Input tokens</div>
-          </div>
-          <div class="consumption-metric">
-            <div class="consumption-value rose">{{ formatCompact(latestGlobalConsumption.output) }}</div>
-            <div class="consumption-label">Output tokens</div>
-          </div>
-          <div class="consumption-metric">
-            <div class="consumption-value blue">{{ formatCompact(latestGlobalConsumption.webui) }}</div>
-            <div class="consumption-label">WebUI tokens · {{ latestGlobalConsumption.webuiRatio }}%</div>
-          </div>
-          <div class="consumption-metric">
-            <div class="consumption-value purple">{{ formatCompact(latestGlobalConsumption.api) }}</div>
-            <div class="consumption-label">API tokens · {{ latestGlobalConsumption.apiRatio }}%</div>
-          </div>
-          <div class="consumption-metric">
-            <div class="consumption-value amber">{{ formatCompact(latestGlobalConsumption.generations) }}</div>
-            <div class="consumption-label">Generations</div>
-          </div>
-          <div class="consumption-metric">
-            <div class="consumption-value">{{ latestGlobalConsumption.energy.toFixed(2) }}</div>
-            <div class="consumption-label">Energy (kWh)</div>
-          </div>
-          <div class="consumption-metric">
-            <div class="consumption-value">{{ latestGlobalConsumption.co2.toFixed(1) }}</div>
-            <div class="consumption-label">CO₂ (g)</div>
-          </div>
-        </div>
+        </template>
       </section>
+
+      <!-- System health + server & SSL + API usage -->
+      <div class="widget-grid">
+        <DashboardResourceWidgets />
+        <DashboardServerInfoCard @open-https="goToHttpsSettings" />
+        <DashboardApiUsageCard />
+      </div>
+
+      <!-- Quick actions -->
+      <DashboardQuickActions />
 
       <!-- Two-column operational grid -->
       <div class="ops-grid">
@@ -224,8 +238,7 @@
           </div>
 
           <!-- Single, STABLE render tree: never tear down the stream on a poll.
-               The empty/loading states overlay the stream instead of replacing
-               it, so a background refresh can't make the panel blink or vanish. -->
+               The empty/loading states overlay the stream instead of replacing it. -->
           <div class="log-stream" ref="logStreamRef">
             <div v-for="entry in keyedProcessLogs" :key="entry.key" class="log-row">
               <span class="log-time">{{ formatTime(entry.log.timestamp) }}</span>
@@ -240,27 +253,30 @@
         </section>
       </div>
 
-      <!-- Open alerts (top 5) -->
-      <section v-if="openAlertRows.length" class="table-card">
-        <header class="card-head">
-          <h3 class="card-title"><IconError class="w-4 h-4" /> Active alerts</h3>
-          <button class="mini-btn" @click="activeTab = 'operations'">All alerts →</button>
-        </header>
-        <ul class="alert-row-list">
-          <li v-for="a in openAlertRows" :key="a.id" class="alert-row">
-            <span class="alert-sev" :class="'sev-' + (a.severity || 'info')"></span>
-            <div class="alert-row-body">
-              <span class="alert-row-title">{{ a.title }}</span>
-              <span class="alert-row-msg">{{ a.message }}</span>
-            </div>
-            <span class="alert-row-count">×{{ a.occurrence_count }}</span>
-          </li>
-        </ul>
-      </section>
+      <!-- Active alerts + unified activity feed -->
+      <div class="ops-grid">
+        <section v-if="openAlertRows.length" class="table-card">
+          <header class="card-head">
+            <h3 class="card-title"><IconError class="w-4 h-4" /> Active alerts</h3>
+            <button class="mini-btn" @click="activeTab = 'operations'">All alerts →</button>
+          </header>
+          <ul class="alert-row-list">
+            <li v-for="a in openAlertRows" :key="a.id" class="alert-row">
+              <span class="alert-sev" :class="'sev-' + (a.severity || 'info')"></span>
+              <div class="alert-row-body">
+                <span class="alert-row-title">{{ a.title }}</span>
+                <span class="alert-row-msg">{{ a.message }}</span>
+              </div>
+              <span class="alert-row-count">×{{ a.occurrence_count }}</span>
+            </li>
+          </ul>
+        </section>
 
+        <DashboardActivityFeed :pending-users="pendingUsers" :open-alerts="openAlerts" />
+      </div>
     </div>
 
-    <!-- ══════════════════ OPERATIONS (full alerts + logs) ══════════════════ -->
+    <!-- ══════════════════ OPERATIONS ══════════════════ -->
     <div v-else-if="activeTab === 'operations'" class="tab-panel">
       <AdminAlertsPanel v-if="AdminAlertsPanel" />
       <section class="table-card">
@@ -339,7 +355,7 @@
       </section>
     </div>
 
-    <!-- ══════════════════ CONSUMPTION (token analytics drill-down) ══════════════════ -->
+    <!-- ══════════════════ CONSUMPTION ══════════════════ -->
     <div v-else-if="activeTab === 'consumption'" class="tab-panel">
       <div class="chart-grid">
         <GlobalStatsChart v-if="globalStats" :stats="globalStats" />
@@ -472,6 +488,12 @@ import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconTasks from '../../assets/icons/IconTasks.vue';
 import UserUsageChart from './UserUsageChart.vue';
+import DashboardSparkline from './DashboardSparkline.vue';
+import DashboardResourceWidgets from './DashboardResourceWidgets.vue';
+import DashboardServerInfoCard from './DashboardServerInfoCard.vue';
+import DashboardApiUsageCard from './DashboardApiUsageCard.vue';
+import DashboardQuickActions from './DashboardQuickActions.vue';
+import DashboardActivityFeed from './DashboardActivityFeed.vue';
 
 const adminStore = useAdminStore();
 const router = useRouter();
@@ -484,6 +506,7 @@ const tabs = [
   { id: 'models', label: 'Models', icon: IconCpuChip },
 ];
 const activeTab = ref('overview');
+const refreshing = ref(false);
 
 // ── Live alert summary (health banner + System warnings KPI) ──
 const alertSummary = computed(() => adminStore.alertSummary || { open: 0, critical: 0, warning: 0, info: 0 });
@@ -580,6 +603,10 @@ function goToUserManagement() {
   router.push({ name: 'admin', query: { section: 'users' } });
 }
 
+function goToHttpsSettings() {
+  router.push({ name: 'admin', query: { section: 'https_settings' } });
+}
+
 // ── System log stream (background task logs) ──
 const recentLogs = ref([]);
 const isLoadingLogs = ref(false);
@@ -602,8 +629,7 @@ async function loadLogs(force = false) {
 // console output, captured into a bounded in-memory ring buffer by
 // backend.log_buffer (installed in main.py startup). We own the fetching state
 // locally here rather than delegating to a store action, because the console
-// feed is a dashboard-only concern and the store action did not exist — which
-// is exactly why the panel was permanently empty.
+// feed is a dashboard-only concern.
 const processLogs = ref([]);
 const processLogsMeta = ref({ count: 0, total_in_buffer: 0 });
 const isLoadingProcessLogs = ref(false);
@@ -627,11 +653,9 @@ function _nullifySelectValue(raw) {
   return s;
 }
 
-// The real bug: an <option :value="null"> can never round-trip through an HTML
-// <select> (options only carry string values). Vue binds the select's value to
-// a string, so a null state renders as a BLANK select and can never re-match
-// its "All" option. We therefore drive the selects with string sentinels
-// ('__all__' = "no filter"), keeping the real filter state as null internally.
+// An <option :value="null"> can never round-trip through an HTML <select>
+// (options only carry string values). We therefore drive the selects with
+// string sentinels ('__all__' = "no filter"), keeping null internally.
 const ALL_SENTINEL = '__all__';
 
 function levelToSelect(level) {
@@ -668,12 +692,9 @@ function _logsEqual(a, b) {
 }
 
 // Position-independent, collision-safe keys for the log list. A log line's
-// identity is its own content (timestamp+source+level+message). Positions shift
-// when the window filter trims old lines from the front, so a key MUST NOT embed
-// the array index (that re-keys every surviving row and makes the whole panel
-// flicker). Genuinely identical duplicate lines are disambiguated with a
-// per-signature occurrence counter — stable because duplicates are always
-// emitted in the same order.
+// identity is its own content; positions shift when the window filter trims old
+// lines, so a key MUST NOT embed the array index. Duplicates are disambiguated
+// with a per-signature occurrence counter.
 function _buildLogKeyer() {
   const seen = new Map();
   return (log) => {
@@ -684,18 +705,13 @@ function _buildLogKeyer() {
   };
 }
 
-// Render list: [{ key, log }] with stable keys. Recomputes only when the
-// underlying processLogs array reference changes (guarded by _logsEqual so a
-// no-op poll never triggers it).
+// Render list: [{ key, log }] with stable keys.
 const keyedProcessLogs = computed(() => {
   const keyer = _buildLogKeyer();
   return processLogs.value.map((log) => ({ key: keyer(log), log }));
 });
 
 async function fetchProcessLogs(overrides = {}) {
-  // Merge per-call overrides into the active state so the select boxes reflect
-  // the query that produced the current rows. Everything is coerced through
-  // _nullifySelectValue so "null"/"" never leak to the backend.
   if (Object.prototype.hasOwnProperty.call(overrides, 'hours')) {
     processLogWindow.value = Number(overrides.hours) || 0;
   }
@@ -711,10 +727,8 @@ async function fetchProcessLogs(overrides = {}) {
   if (processLogSource.value) params.source = processLogSource.value;
 
   const seq = ++processLogRequestSeq;
-  // Only show the loading state when there is genuinely nothing to display
-  // yet. A background poll MUST NEVER flip this flag once data exists — doing
-  // so re-evaluates the empty-state branch on every tick and causes the panel
-  // to blink. We track whether this is the very first load separately.
+  // Only show the loading state when there is genuinely nothing to display yet.
+  // A background poll MUST NEVER flip this flag once data exists.
   const hadData = processLogs.value.length > 0;
   if (!hadData) isLoadingProcessLogs.value = true;
   try {
@@ -726,8 +740,7 @@ async function fetchProcessLogs(overrides = {}) {
       count: data?.count ?? incoming.length,
       total_in_buffer: data?.total_in_buffer ?? incoming.length,
     };
-    // Preserve the existing array reference when nothing changed, so Vue does
-    // not re-render the list on every poll tick (fixes the flicker).
+    // Preserve the existing array reference when nothing changed (fixes flicker).
     if (!_logsEqual(processLogs.value, incoming)) {
       processLogs.value = incoming;
     }
@@ -739,9 +752,7 @@ async function fetchProcessLogs(overrides = {}) {
     }
   } catch (e) {
     if (seq !== processLogRequestSeq) return;
-    // IMPORTANT: on a transient poll failure we must NOT wipe already-shown
-    // logs (that made the content disappear when a filter selection hiccupped).
-    // Only clear when there was genuinely nothing displayed to begin with.
+    // On a transient poll failure do NOT wipe already-shown logs.
     if (!hadData) {
       processLogs.value = [];
       processLogsMeta.value = { count: 0, total_in_buffer: 0 };
@@ -755,7 +766,6 @@ function onProcessLogWindow(val) {
   fetchProcessLogs({ hours: Number(val) });
 }
 function onProcessLogLevel(val) {
-  // val is the raw <select> string (ALL_SENTINEL or "DEBUG", …).
   fetchProcessLogs({ level: selectToLevel(val) });
 }
 function onProcessLogSource(val) {
@@ -775,9 +785,6 @@ function startLogPolling() {
   stopLogPolling();
   logPollTimer = setInterval(() => {
     // Only poll the process logs while the overview/operations tab is visible.
-    // fetchProcessLogs() now no-ops the ref reassignment when data is unchanged
-    // (see _logsEqual), so a steady-state poll produces zero re-renders → no
-    // more flicker. A slightly longer interval also keeps the console calm.
     if (activeTab.value === 'overview' || activeTab.value === 'operations') {
       fetchProcessLogs();
     }
@@ -818,11 +825,8 @@ const openAlertRows = computed(() => openAlerts.value.slice(0, 5));
 const globalStats = computed(() => adminStore.globalGenerationStats);
 
 // ── Overview: latest global consumption (last 30d) ──
-// GlobalGenerationStats ships authoritative top-level totals (total_tokens,
-// total_prompt_tokens, total_completion_tokens, total_energy_kwh, total_co2_g,
-// source_breakdown) alongside the per-day series, so we bind those directly
-// rather than re-deriving them from the series (the server's total_tokens is
-// webui+api with a raw fallback, which a naive series sum would not match).
+// GlobalGenerationStats ships authoritative top-level totals alongside the
+// per-day series, so we bind those directly.
 const isLoadingGlobalConsumption = computed(() => adminStore.isLoadingGlobalGenerationStats);
 const hasGlobalConsumption = computed(() => {
   const s = globalStats.value;
@@ -848,6 +852,20 @@ const latestGlobalConsumption = computed(() => {
     co2: Number(s.total_co2_g) || 0,
   };
 });
+
+// Per-day token trend for the sparkline; falls back to per-day generation
+// counts when the token series is absent, so the chart is never empty.
+const consumptionTrend = computed(() => {
+  const s = globalStats.value || {};
+  if (Array.isArray(s.tokens_per_day) && s.tokens_per_day.length) {
+    return s.tokens_per_day.map((r) => Number(r?.total_tokens ?? r?.tokens ?? r?.count) || 0);
+  }
+  if (Array.isArray(s.generations_per_day) && s.generations_per_day.length) {
+    return s.generations_per_day.map((r) => Number(r?.count) || 0);
+  }
+  return [];
+});
+
 const TokenConsumptionPanel = shallowRef(null);
 import('../../components/admin/TokenConsumptionPanel.vue')
   .then(m => { TokenConsumptionPanel.value = m.default; })
@@ -871,10 +889,7 @@ const topSource = computed(() => topUsersParams.value.source || 'all');
 const topMetric = computed(() => topUsersParams.value.metric || 'total_tokens');
 const topDays = computed(() => topUsersParams.value.days ?? 0);
 
-// ── Top Users accordion ───────────────────────────────────────────────────
-// Each expanded user lazily loads their usage-over-time series; the cache lives
-// in the store keyed by user_id. Filter changes invalidate both the leaderboard
-// and every cached per-user series so the expansion always matches the filters.
+// ── Top Users accordion ──
 const expandedUsers = ref(new Set());
 
 function isUserExpanded(userId) {
@@ -948,28 +963,30 @@ function formatLastSeen(ts) {
 }
 
 // ── Refresh current tab ──
-function refreshActiveTab() {
-  adminStore.fetchDashboardStats();
-  adminStore.fetchAlertSummary();
-  if (activeTab.value === 'overview' || activeTab.value === 'operations') {
-    loadPendingUsers();
-    loadLogs(true);
-    loadOpenAlerts();
-    fetchProcessLogs();
+async function refreshActiveTab() {
+  if (refreshing.value) return;
+  refreshing.value = true;
+  try {
+    adminStore.fetchDashboardStats();
+    adminStore.fetchAlertSummary();
+    if (activeTab.value === 'overview' || activeTab.value === 'operations') {
+      loadPendingUsers();
+      loadLogs(true);
+      loadOpenAlerts();
+      fetchProcessLogs();
+    }
+    if (activeTab.value === 'overview' || activeTab.value === 'consumption') {
+      adminStore.fetchGlobalGenerationStats(true);
+    }
+    if (activeTab.value === 'topusers') adminStore.fetchTopUsers();
+    if (activeTab.value === 'models') adminStore.fetchModelUsageStats();
+  } finally {
+    // Keep the spin visible long enough to register as feedback.
+    setTimeout(() => { refreshing.value = false; }, 400);
   }
-  if (activeTab.value === 'overview') adminStore.fetchGlobalGenerationStats(true);
-  if (activeTab.value === 'overview' || activeTab.value === 'consumption') {
-    adminStore.fetchGlobalGenerationStats(true);
-  }
-  if (activeTab.value === 'topusers') adminStore.fetchTopUsers();
-  if (activeTab.value === 'models') adminStore.fetchModelUsageStats();
 }
 
-// Lazily load a tab's data the first time it becomes active. Without this,
-// the "Top Users"/"Models" tabs render their empty state forever because
-// nothing ever calls the corresponding store action (only the manual
-// refreshActiveTab button did). Each tab owns its own fetch so switching
-// tabs always shows real data.
+// Lazily load a tab's data the first time it becomes active.
 watch(activeTab, (tab) => {
   if (tab === 'topusers') adminStore.fetchTopUsers();
   else if (tab === 'models') adminStore.fetchModelUsageStats();
@@ -980,10 +997,8 @@ onMounted(() => {
   adminStore.fetchDashboardStats();
   adminStore.fetchAlertSummary();
   adminStore.fetchGlobalGenerationStats();
-  // The active tab's own data must load on mount too. The `watch(activeTab)`
-  // only fires on a *change*, so mounting directly on a non-default tab (or
-  // re-mounting Dashboard while it is already on 'topusers'/'models') left the
-  // panel empty forever. Fetch the initial tab's data explicitly here.
+  adminStore.fetchSystemStatus();
+  adminStore.fetchServerInfo();
   if (activeTab.value === 'topusers') adminStore.fetchTopUsers();
   else if (activeTab.value === 'models') adminStore.fetchModelUsageStats();
   loadPendingUsers();
@@ -1064,9 +1079,7 @@ onUnmounted(() => {
 }
 .alert-banner:hover { transform: translateY(-1px); }
 .alert-banner-left { display: flex; align-items: center; gap: 12px; }
-.alert-banner-dot {
-  width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
-}
+.alert-banner-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
 .alert-banner-title { font-weight: 600; font-size: 0.95rem; color: var(--text-primary, #1e293b); }
 .alert-banner-sub { font-size: 0.78rem; color: var(--text-secondary, #64748b); margin-top: 2px; }
 .alert-banner-cta { font-size: 0.8rem; font-weight: 600; color: var(--accent-color, #6366f1); }
@@ -1116,39 +1129,20 @@ onUnmounted(() => {
 .stat-label { font-size: 0.78rem; color: var(--text-secondary, #64748b); margin-top: 2px; }
 .text-amber-600 { color: #d97706; }
 
-/* ── Latest global consumption ── */
+/* ── Global consumption + trend ── */
+.consumption-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(220px, 1fr);
+  gap: 16px;
+  padding: 14px 16px;
+  align-items: center;
+}
 .consumption-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  gap: 1px;
-  background: var(--border-color, #f1f5f9);
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 12px;
 }
-.consumption-metric {
-  padding: 16px 18px;
-  background: var(--bg-secondary, #fff);
-  text-align: center;
-}
-.consumption-value {
-  font-size: 1.35rem; font-weight: 700; line-height: 1.1;
-  color: var(--text-primary, #1e293b);
-}
-.consumption-value.sky    { color: #0284c7; }
-.consumption-value.rose   { color: #e11d48; }
-.consumption-value.blue   { color: #2563eb; }
-.consumption-value.purple { color: #7c3aed; }
-.consumption-value.amber  { color: #d97706; }
-.consumption-label {
-  font-size: 0.74rem; color: var(--text-secondary, #64748b); margin-top: 3px;
-}
-
-/* ── Latest global consumption ── */
-.consumption-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  gap: 4px;
-  padding: 14px 8px;
-}
-.consumption-metric { padding: 8px 12px; text-align: left; }
+.consumption-metric { padding: 4px 8px; }
 .consumption-value { font-size: 1.25rem; font-weight: 700; line-height: 1.1; color: var(--text-primary, #1e293b); }
 .consumption-value.sky    { color: #0284c7; }
 .consumption-value.rose   { color: #e11d48; }
@@ -1157,11 +1151,30 @@ onUnmounted(() => {
 .consumption-value.amber  { color: #d97706; }
 .consumption-label { font-size: 0.74rem; color: var(--text-secondary, #64748b); margin-top: 3px; }
 
+.consumption-trend { border-left: 1px solid var(--border-color, #f1f5f9); padding-left: 16px; }
+.consumption-trend-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.consumption-trend-title { font-size: 0.74rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; color: var(--text-secondary, #64748b); }
+.consumption-trend-value { font-size: 0.78rem; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text-primary, #1e293b); }
+
+@media (max-width: 820px) {
+  .consumption-layout { grid-template-columns: 1fr; }
+  .consumption-trend { border-left: none; border-top: 1px solid var(--border-color, #f1f5f9); padding-left: 0; padding-top: 12px; }
+}
+
+/* ── Widget grid (resources / server / api) ── */
+.widget-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
 /* ── Operational grid ── */
 .ops-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
   gap: 16px;
+  align-items: start;
 }
 .table-card {
   border-radius: 12px;
@@ -1173,15 +1186,29 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 16px;
+  gap: 12px;
+  padding: 16px 20px;
   border-bottom: 1px solid var(--border-color, #f1f5f9);
 }
 .card-title {
-  display: flex; align-items: center; gap: 8px;
+  display: inline-flex; align-items: center; gap: 10px;
+  min-width: 0;
   font-size: 0.9rem; font-weight: 600; margin: 0;
   color: var(--text-primary, #1e293b);
 }
-.card-head-actions { display: flex; align-items: center; gap: 8px; }
+/* Icons get their own padded chip so the glyph (which fills its viewBox
+   edge-to-edge) can never read as touching the rounded card border. */
+.card-title > svg {
+  flex-shrink: 0;
+  box-sizing: content-box;
+  width: 15px; height: 15px;
+  padding: 6px;
+  border-radius: 8px;
+  background: var(--bg-hover, #f1f5f9);
+  color: var(--accent-color, #6366f1);
+}
+.card-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.card-head > .mini-btn { flex-shrink: 0; }
 .card-badge {
   padding: 2px 9px; border-radius: 999px;
   font-size: 0.72rem; font-weight: 700;
@@ -1205,7 +1232,7 @@ onUnmounted(() => {
 /* ── Pending approvals ── */
 .pending-list { list-style: none; margin: 0; padding: 0; }
 .pending-row {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 12px 16px; border-bottom: 1px solid var(--border-color, #f1f5f9);
 }
 .pending-row:last-child { border-bottom: none; }
@@ -1305,47 +1332,6 @@ onUnmounted(() => {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
 }
-.log-source {
-  flex-shrink: 0; font-weight: 700; text-transform: uppercase;
-  font-size: 0.62rem; padding: 1px 5px; border-radius: 4px;
-  letter-spacing: 0.03em;
-}
-.log-source.src-stdout { background: #e0f2fe; color: #0369a1; }
-.log-source.src-stderr { background: #fee2e2; color: #b91c1c; }
-.log-source.src-app    { background: #ede9fe; color: #6d28d9; }
-
-/* ── Process log controls ── */
-.log-window-select, .log-filter-select {
-  padding: 5px 8px; border-radius: 7px;
-  border: 1px solid var(--border-color, #e2e8f0);
-  background: var(--bg-primary, #fff);
-  color: var(--text-primary, #334155);
-  font-size: 0.76rem;
-}
-.log-filter-bar {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--border-color, #f1f5f9);
-}
-.log-count-badge {
-  margin-left: auto; font-size: 0.72rem; color: var(--text-secondary, #64748b);
-}
-.mini-btn.active {
-  background: #dcfce7; border-color: #86efac; color: #166534;
-}
-.auto-refresh-dot {
-  width: 7px; height: 7px; border-radius: 50%;
-  background: #cbd5e1; flex-shrink: 0;
-}
-.auto-refresh-dot.live {
-  background: #22c55e;
-  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22);
-  animation: log-pulse 1.6s ease-in-out infinite;
-}
-@keyframes log-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
-}
 
 /* ── Active alerts list ── */
 .alert-row-list { list-style: none; margin: 0; padding: 0; }
@@ -1354,9 +1340,7 @@ onUnmounted(() => {
   padding: 11px 16px; border-bottom: 1px solid var(--border-color, #f1f5f9);
 }
 .alert-row:last-child { border-bottom: none; }
-.alert-sev {
-  width: 4px; align-self: stretch; border-radius: 2px; flex-shrink: 0;
-}
+.alert-sev { width: 4px; align-self: stretch; border-radius: 2px; flex-shrink: 0; }
 .alert-sev.sev-critical { background: #ef4444; }
 .alert-sev.sev-warning  { background: #f59e0b; }
 .alert-sev.sev-info     { background: #3b82f6; }
@@ -1392,7 +1376,6 @@ onUnmounted(() => {
 .data-table td { padding: 10px 16px; border-bottom: 1px solid var(--border-color, #f1f5f9); color: var(--text-primary, #334155); font-size: 0.82rem; }
 .data-table tr:last-child td { border-bottom: none; }
 .data-table td.strong { font-weight: 700; }
-.data-table td.rank { color: #94a3b8; font-weight: 700; }
 .data-table td.user-cell { font-weight: 600; }
 
 /* ── Top Users accordion ── */
@@ -1417,57 +1400,25 @@ onUnmounted(() => {
 }
 .accordion-header:hover { background: var(--bg-hover, #f8fafc); }
 
-.acc-rank {
-  width: 22px;
-  flex-shrink: 0;
-  color: #94a3b8;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-.acc-caret {
-  display: inline-flex;
-  flex-shrink: 0;
-  color: #94a3b8;
-  transition: transform 0.18s ease;
-}
+.acc-rank { width: 22px; flex-shrink: 0; color: #94a3b8; font-weight: 700; font-variant-numeric: tabular-nums; }
+.acc-caret { display: inline-flex; flex-shrink: 0; color: #94a3b8; transition: transform 0.18s ease; }
 .acc-caret.rotated { transform: rotate(180deg); }
-.acc-user {
-  font-weight: 700;
-  min-width: 90px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.acc-metrics {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  margin-left: auto;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-.acc-metric {
-  font-variant-numeric: tabular-nums;
-  color: var(--text-primary, #334155);
-  white-space: nowrap;
-}
+.acc-user { font-weight: 700; min-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acc-metrics { display: flex; align-items: center; gap: 16px; margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
+.acc-metric { font-variant-numeric: tabular-nums; color: var(--text-primary, #334155); white-space: nowrap; }
 .acc-metric strong { color: #16a34a; }
-.acc-mlabel {
-  font-size: 0.66rem;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  color: #94a3b8;
-  margin-right: 3px;
-}
-
-.accordion-body {
-  padding: 2px 16px 14px 48px;
-}
+.acc-mlabel { font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.03em; color: #94a3b8; margin-right: 3px; }
+.accordion-body { padding: 2px 16px 14px 48px; }
 .table-state.small { padding: 12px 0; font-size: 0.8rem; }
+
+.spin { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 
 @media (max-width: 640px) {
   .acc-metrics { gap: 8px; }
   .acc-mlabel { display: none; }
   .accordion-body { padding-left: 16px; }
+  .ops-grid { grid-template-columns: 1fr; }
+  .widget-grid { grid-template-columns: 1fr; }
 }
 </style>

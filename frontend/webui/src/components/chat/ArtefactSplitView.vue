@@ -26,6 +26,7 @@ import IconCode from '../../assets/icons/IconCode.vue';
 import IconFileText from '../../assets/icons/IconFileText.vue';
 import IconPhoto from '../../assets/icons/IconPhoto.vue';
 import DropdownMenu from '../ui/DropdownMenu/DropdownMenu.vue';
+import ArtefactChipMenu from '../ui/ArtefactChipMenu.vue';
 import { useAuthStore } from '../../stores/auth';
 import { useDataStore } from '../../stores/data';
 import { usePyodideStore } from '../../stores/pyodide';
@@ -1579,11 +1580,17 @@ function download() {
         <div class="p-2 border-b border-border-main flex gap-2 items-center bg-bg-card shadow-sm relative z-10">
             <div v-if="artefactGroup" class="flex items-center bg-gray-100 dark:bg-gray-800 rounded-lg px-2 py-1 gap-2">
                 <span class="text-[10px] font-black text-gray-400 uppercase tracking-tighter">Version</span>
-                <select v-model="selectedVersion" @change="loadVersion(selectedVersion)" class="bg-transparent border-none text-xs font-bold text-blue-600 dark:text-blue-400 focus:ring-0 p-0 pr-6">
-                    <option v-for="v in artefactGroup.versions" :key="v.version" :value="v.version">
-                        v{{ v.version }} {{ v.version === artefactGroup.versions[0].version ? '(Latest)' : '' }}
-                    </option>
-                </select>
+                <ArtefactChipMenu
+                    :items="artefactGroup.versions.map(v => ({
+                        value: v.version,
+                        label: v.version === artefactGroup.versions[0].version ? `v${v.version} · latest` : `v${v.version}`,
+                    }))"
+                    :model-value="selectedVersion"
+                    aria-label="Artefact version"
+                    @select="selectedVersion = $event; loadVersion($event)"
+                >
+                    <span class="text-xs font-bold text-blue-600 dark:text-blue-400">v{{ selectedVersion }}</span>
+                </ArtefactChipMenu>
             </div>
 
             <button @click="uiStore.openModal('artefactVersionManager', { artefactTitle: title })" 

@@ -46,7 +46,17 @@ export function useDiscussionMessages(state, stores, getActions) {
             // Preserve hydrated metadata before message objects are replaced
             const existingDiscussion = discussions.value[currentDiscussionId.value];
             if (existingDiscussion && response.data?.discussion_metadata) {
-                Object.assign(existingDiscussion, response.data.discussion_metadata);
+                const incomingMeta = response.data.discussion_metadata;
+                const keptRag = existingDiscussion.rag_datastore_ids;
+                // Never let a lagging metadata snapshot erase the live selection.
+                if (
+                    Array.isArray(keptRag) && keptRag.length > 0 &&
+                    (incomingMeta.rag_datastore_ids == null ||
+                     (Array.isArray(incomingMeta.rag_datastore_ids) && incomingMeta.rag_datastore_ids.length === 0))
+                ) {
+                    incomingMeta.rag_datastore_ids = keptRag;
+                }
+                Object.assign(existingDiscussion, incomingMeta);
                 // Guarantee array shapes for UI consumers
                 if (!Array.isArray(existingDiscussion.rag_datastore_ids)) {
                     existingDiscussion.rag_datastore_ids = [];

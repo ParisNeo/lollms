@@ -1,4 +1,5 @@
 // [UPDATE] frontend/webui/src/stores/composables/useDiscussionDataZones.js
+import { watch } from 'vue';
 import apiClient from '../../services/api';
 import useEventBus from '../../services/eventBus';
 
@@ -108,7 +109,7 @@ export function useDiscussionDataZones(state, stores, getActions) {
     }
 
     function applyDataZonesPayload(discussionId, data) {
-        console.log("[HYDRATION][applyDataZonesPayload] discussionId:", discussionId, "payload:", data);
+        console.log('[LOLLMS_DEBUG][applyDataZones]', JSON.stringify({ discussionId, incomingRag: data?.rag_datastore_ids, prevRag: discussions.value[discussionId]?.rag_datastore_ids }));
         const preservedRagIds = discussions.value[discussionId]?.rag_datastore_ids;
         const preservedTools = discussions.value[discussionId]?.active_tools;
 
@@ -343,8 +344,54 @@ export function useDiscussionDataZones(state, stores, getActions) {
         }
     }
     
+    // A user-initiated clear (empty selection) is the only legitimate way the
+    // RAG selection may become empty. Remember it briefly so the guard below
+    // can tell an intentional clear from an accidental overwrite during a
+    // post-generation refresh.
+    const legitimateRagClears = new Map();
+    const isLegitimateClear = (id) => {
+        const expiry = legitimateRagClears.get(id);
+        if (!expiry) return false;
+        if (Date.now() > expiry) { legitimateRagClears.delete(id); return false; }
+        return true;
+    };
+
+    // Guard against silent wipes (post-generation refreshes that replace the
+    // discussion entry with a metadata snapshot missing the selection).
+    const lastKnownRagSignature = new Map();
+    const ragSignature = (entry) => (Array.isArray(entry?.rag_datastore_ids) ? entry.rag_datastore_ids.join(',') : '');
+    watch(
+        () => Object.fromEntries(
+            Object.entries(state.discussions.value || {}).map(([id, entry]) => [id, ragSignature(entry)])
+        ),
+        (now) => {
+            for (const [id, sig] of Object.entries(now)) {
+                const prev = lastKnownRagSignature.get(id);
+                if (prev && !sig && !isLegitimateClear(id)) {
+                    const entry = state.discussions.value?.[id];
+                    const restored = prev.split(',');
+                    console.warn(`[LOLLMS_DEBUG][rag-wipe] discussion ${id} lost rag_datastore_ids (${prev} -> empty) without a user clear; restoring.`);
+                    console.trace('[LOLLMS_DEBUG][rag-wipe] stack');
+                    if (entry) entry.rag_datastore_ids = restored;
+                    lastKnownRagSignature.set(id, prev);
+                    continue;
+                }
+                lastKnownRagSignature.set(id, sig);
+            }
+            for (const id of Array.from(lastKnownRagSignature.keys())) {
+                if (!(id in now)) lastKnownRagSignature.delete(id);
+            }
+        },
+        { deep: false }
+    );
+
     async function updateDiscussionRagStores({ discussionId, ragDatastoreIds }) {
         if (!state.discussions.value[discussionId]) return;
+        if (!Array.isArray(ragDatastoreIds) || ragDatastoreIds.length === 0) {
+            legitimateRagClears.set(discussionId, Date.now() + 5000);
+        } else {
+            legitimateRagClears.delete(discussionId);
+        }
 
         const originalIds = state.discussions.value[discussionId].rag_datastore_ids;
         state.discussions.value[discussionId].rag_datastore_ids = ragDatastoreIds;
@@ -352,6 +399,7 @@ export function useDiscussionDataZones(state, stores, getActions) {
         try {
             const response = await apiClient.put(`/api/discussions/${discussionId}/rag_datastore`, { rag_datastore_ids: ragDatastoreIds });
             const updatedDiscussionInfo = response.data;
+            console.log('[LOLLMS_DEBUG][updateRagStores]', JSON.stringify({ discussionId, sent: ragDatastoreIds, returned: updatedDiscussionInfo?.rag_datastore_ids }));
             if (state.discussions.value[discussionId]) {
                 state.discussions.value[discussionId].rag_datastore_ids = updatedDiscussionInfo.rag_datastore_ids;
             }

@@ -1109,6 +1109,7 @@ export function useDiscussionArtefacts(composableState, stores, getActions) {
         loadAllArtefactsToDataZone,
         loadArtefactToContext,
         unloadArtefactFromContext,
+        updateArtefactVisibility,
         loadArtefactToPrompt,
         unloadArtefactFromPrompt,
         addNoteAsArtefact,

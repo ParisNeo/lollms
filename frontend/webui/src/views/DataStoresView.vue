@@ -1173,11 +1173,15 @@ async function handleImportStore() {
 
                         <div v-if="user && user.allow_user_chunking_config" class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
                             <div>
-                                <label for="new-ds-chunk-size" class="block text-xs font-bold uppercase text-gray-500">Chunk Size (chars)</label>
+                                <label for="new-ds-chunk-size" class="block text-xs font-bold uppercase text-gray-500">
+                                    Chunk Size ({{ newStoreForm.chunking_strategy === 'character' ? 'chars' : 'tokens' }})
+                                </label>
                                 <input id="new-ds-chunk-size" v-model.number="newStoreForm.chunk_size" type="number" min="10" max="64000" class="input-field text-xs mt-1">
                             </div>
                             <div>
-                                <label for="new-ds-chunk-overlap" class="block text-xs font-bold uppercase text-gray-500">Chunk Overlap (chars)</label>
+                                <label for="new-ds-chunk-overlap" class="block text-xs font-bold uppercase text-gray-500">
+                                    Chunk Overlap ({{ newStoreForm.chunking_strategy === 'character' ? 'chars' : 'tokens' }})
+                                </label>
                                 <input id="new-ds-chunk-overlap" v-model.number="newStoreForm.chunk_overlap" type="number" min="0" max="16000" class="input-field text-xs mt-1">
                             </div>
                         </div>
@@ -1269,7 +1273,7 @@ async function handleImportStore() {
                         <div class="flex items-center gap-1.5 text-gray-500 dark:text-gray-400">
                             <span class="font-black uppercase tracking-wider text-[9px] opacity-70">Window:</span>
                             <span class="font-semibold text-gray-700 dark:text-gray-300">
-                                {{ currentSelectedStore.chunk_size }} chars <span class="opacity-50">/</span> {{ currentSelectedStore.chunk_overlap }} overlap
+                                {{ currentSelectedStore.chunk_size }} {{ (currentSelectedStore.chunking_strategy || 'recursive') === 'character' ? 'chars' : 'tokens' }} <span class="opacity-50">/</span> {{ currentSelectedStore.chunk_overlap }} overlap
                             </span>
                         </div>
                     </div>
@@ -1851,7 +1855,7 @@ async function handleImportStore() {
                     </div>
                     <div>
                         <span class="text-[9px] font-bold text-gray-400 uppercase block">Window / Overlap</span>
-                        <span class="font-mono">{{ currentSelectedStore.chunk_size }} chars / {{ currentSelectedStore.chunk_overlap }} overlap</span>
+                        <span class="font-mono">{{ currentSelectedStore.chunk_size }} {{ (currentSelectedStore.chunking_strategy || 'recursive') === 'character' ? 'chars' : 'tokens' }} / {{ currentSelectedStore.chunk_overlap }} overlap</span>
                     </div>
                     <div>
                         <span class="text-[9px] font-bold text-gray-400 uppercase block">Storage Size</span>

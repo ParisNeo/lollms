@@ -184,10 +184,12 @@ def build_app_publish_router(router: APIRouter) -> None:
         """
         from backend.routers.apps_studio import (
             _load_project_for_any_user,
+            _materialize_files,
             _owner_of,
             _read_settings,
             app_serve_url,
         )
+        from backend.routers.apps_studio_icon import app_icon_data_uri
 
         discussion = _load_project_for_any_user(project_id, current_user)
         owner = _owner_of(discussion)
@@ -219,6 +221,14 @@ def build_app_publish_router(router: APIRouter) -> None:
             row.name = _unique_app_name(db, current_user.id, desired_name, row.id)
             row.description = settings["description"] or None
             row.url = app_serve_url(owner, settings["slug"])
+            # Publish the app's icon so the "Running Apps" menu shows it. The icon
+            # is read from its file (icon.png / icon.svg) into a data URI, falling
+            # back to an explicit settings["icon"] carried from a zoo install.
+            try:
+                _root = _materialize_files(owner, discussion, project_id)
+            except Exception:
+                _root = None
+            row.icon = app_icon_data_uri(_root, settings)
             row.version = settings["version"] or "1.0.0"
             # Never True: this flag means "installed from the Apps Zoo".
             row.is_installed = False

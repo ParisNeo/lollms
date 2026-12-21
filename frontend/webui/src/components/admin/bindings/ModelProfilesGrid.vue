@@ -134,14 +134,38 @@ const isBulkBuilding = ref(false);
 
 // Flatten for rendering when scoped to a single binding; in cross-binding mode
 // we group by connection so the user knows which server each row belongs to.
+// A model is "profiled" when ANY profile on the binding targets it. The dict
+// key is the profile's display identity (admin may rename it freely), while the
+// engine model it loads lives in the entry's ``model_name``. Collect BOTH so a
+// custom-named profile still covers its underlying engine model.
+function collectProfiledModelNames(binding) {
+    const names = new Set();
+    for (const [key, entry] of Object.entries(aliasesFromBinding(binding))) {
+        if (key) names.add(key);
+        const value = entry && typeof entry === 'object' && entry.alias ? entry.alias : entry;
+        if (value && typeof value === 'object') {
+            if (value.model_name) names.add(value.model_name);
+            if (value.original_model_name) names.add(value.original_model_name);
+        }
+    }
+    return names;
+}
+
 const detectedRows = computed(() => {
     const rows = [];
     for (const conn of collectSourceBindings()) {
         const raw = detectedByConnection.value.get(conn.id) || [];
-        const aliased = new Set(Object.keys(aliasesFromBinding(conn)));
+        const aliased = collectProfiledModelNames(conn);
         for (const m of raw) {
             const name = m?.original_model_name || m?.name || m;
-            if (!name || aliased.has(name)) continue;
+            if (!name) continue;
+            // The backend attaches the resolved profile entry as ``m.alias``
+            // (matched by dict key OR by any entry's ``model_name``), so a
+            // non-null alias is the authoritative "this model is profiled"
+            // signal — it covers profiles whose dict key is a custom display
+            // name different from the engine model.
+            if (typeof m === 'object' && m?.alias) continue;
+            if (aliased.has(name)) continue;
             rows.push({
                 connectionId: conn.id,
                 connectionAlias: conn.alias,

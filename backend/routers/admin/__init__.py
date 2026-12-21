@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends
 
 from backend.session import get_current_admin_user
 from .bindings_management import bindings_management_router
+from .model_zoo import model_zoo_router
 from .bot_management import bot_management_router
 from .content_management import content_management_router
 from .settings_management import settings_management_router
@@ -31,6 +32,7 @@ admin_router = APIRouter(
 
 # Include all the sub-routers
 admin_router.include_router(bindings_management_router)
+admin_router.include_router(model_zoo_router)
 admin_router.include_router(content_management_router)
 admin_router.include_router(settings_management_router)
 admin_router.include_router(system_management_router)

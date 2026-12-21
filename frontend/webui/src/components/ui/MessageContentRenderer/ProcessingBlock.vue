@@ -1,10 +1,32 @@
+
 <script setup>
+/**
+ * ProcessingBlock
+ * ---------------
+ * Renders a `<processing type="…" title="…">` block emitted by the agent while
+ * it works (tool execution, artefact building, context updates …).
+ *
+ * Design goals:
+ *   • The header is compact and always visible; clicking expands the timeline.
+ *   • Type colour + icon identify the family of operation at a glance.
+ *   • While running it shows an animated sweep; on close it settles to a
+ *     green check (or red cross on failure).
+ *   • The type label is de-duplicated from the title (the backend often sends
+ *     `type="tool" title="Tool Execution: tool_x"` → previously rendered as
+ *     "TOOL EXECUTION: Tool Execution: tool_x").
+ */
 import { computed, ref } from 'vue';
+import AgentGlyph from './AgentGlyph.vue';
 import IconAnimateSpin from '../../../assets/icons/IconAnimateSpin.vue';
 import IconCheckCircle from '../../../assets/icons/IconCheckCircle.vue';
 import IconXMark from '../../../assets/icons/IconXMark.vue';
 import IconChevronRight from '../../../assets/icons/IconChevronRight.vue';
 import IconCopy from '../../../assets/icons/IconCopy.vue';
+import IconWrenchScrewdriver from '../../../assets/icons/IconWrenchScrewdriver.vue';
+import IconCode from '../../../assets/icons/IconCode.vue';
+import IconPencil from '../../../assets/icons/IconPencil.vue';
+import IconDocumentText from '../../../assets/icons/IconDocumentText.vue';
+import IconCog from '../../../assets/icons/IconCog.vue';
 
 const props = defineProps({
     pType: { type: String, default: 'process' },
@@ -17,26 +39,62 @@ const props = defineProps({
 const isExpanded = ref(false);
 const copiedRaw = ref(false);
 
-const typeLabel = computed(() => {
-    const labels = {
-        'tool': 'Tool Execution',
-        'tool_execution': 'Tool Execution',
-        'context_update': 'Context Update',
-        'artefact_building': 'Building Artefact',
-        'artefact': 'Building Artefact',
-        'widget_building': 'Creating Widget',
-        'note_building': 'Writing Note',
-        'code_execution': 'Executing Code',
-        'process': 'Processing'
+// Family of operation → label, icon and colour tone.
+// NOTE: the "tool" family is STATE-driven (blue running / green success / red
+// failure), handled below by `toolStateTone`; the CSS class is `tone-tool`
+// while the family stays "tool".
+const TYPE_META = {
+    tool:            { label: 'Tool Execution', icon: IconWrenchScrewdriver, tone: 'tool' },
+    tool_execution:  { label: 'Tool Execution', icon: IconWrenchScrewdriver, tone: 'tool' },
+    code_execution:  { label: 'Code Execution', icon: IconCode,              tone: 'tool' },
+    context_update:  { label: 'Context Update', icon: IconCog,               tone: 'context' },
+    artefact_building: { label: 'Building Artefact', icon: IconDocumentText, tone: 'artefact' },
+    artefact:        { label: 'Building Artefact', icon: IconDocumentText, tone: 'artefact' },
+    widget_building: { label: 'Creating Widget', icon: IconCode,              tone: 'artefact' },
+    note_building:   { label: 'Writing Note',    icon: IconPencil,            tone: 'note' },
+    process:         { label: 'Processing',      icon: IconCog,               tone: 'process' },
+};
+
+const typeMeta = computed(() => {
+    const key = String(props.pType || '').toLowerCase();
+    if (TYPE_META[key]) return TYPE_META[key];
+    return {
+        label: key ? key.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase()) : 'Processing',
+        icon: IconCog,
+        tone: 'process',
     };
-    return labels[props.pType] || (props.pType ? props.pType.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase()) : 'Processing');
+});
+
+const isToolFamily = computed(() => typeMeta.value.tone === 'tool');
+
+// Tool status glyph + state class: blue running, green success, red failure.
+const toolStatusKind = computed(() => {
+    if (!isToolFamily.value) return null;
+    if (!props.isClosed) return 'tool-run';
+    return isFailure.value ? 'tool-fail' : 'tool-ok';
+});
+const toolStateClass = computed(() => {
+    if (!isToolFamily.value) return null;
+    if (!props.isClosed) return 'state-running';
+    return isFailure.value ? 'state-failed' : 'state-success';
+});
+
+// The backend frequently prefixes the title with the same label, e.g.
+//   type="tool" title="Tool Execution: tool_query_database_sql"
+// Strip it so the header does not read "TOOL EXECUTION  Tool Execution: …".
+const cleanTitle = computed(() => {
+    const raw = String(props.title || '').trim();
+    if (!raw) return '';
+    const label = typeMeta.value.label.toLowerCase();
+    const stripped = raw.replace(new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*[:\\-–—]\\s*`, 'i'), '');
+    return stripped || raw;
 });
 
 const isFailure = computed(() => {
     if (props.status === 'failure') return true;
     const content = (props.statusContent || '').toLowerCase();
-    return content.includes('<!-- status:failure -->') || 
-           content.includes('execution failed') || 
+    return content.includes('<!-- status:failure -->') ||
+           content.includes('execution failed') ||
            content.includes('crashed') ||
            content.includes('error:');
 });
@@ -45,53 +103,36 @@ const isSuccess = computed(() => {
     if (isFailure.value) return false;
     if (props.status === 'success' || props.status === 'finished') return true;
     const content = (props.statusContent || '').toLowerCase();
-    return content.includes('<!-- status:success -->') || 
-           content.includes('<!-- status:finished -->') || 
+    return content.includes('<!-- status:success -->') ||
+           content.includes('<!-- status:finished -->') ||
            props.isClosed;
 });
 
 // Process lines into structured "Steps"
 const steps = computed(() => {
     if (!props.statusContent || !props.statusContent.trim()) return [];
-    
+
     const cleanContent = props.statusContent.replace(/<!--\s*status:[a-zA-Z0-9_-]+\s*-->/gi, '').trim();
     if (!cleanContent) return [];
 
     const rawLines = cleanContent.split('\n').map(l => l.trimEnd()).filter(l => l.trim().length > 0);
     const processedSteps = [];
     let currentStep = null;
-    
+
     rawLines.forEach((line) => {
         const trimmed = line.trim();
         const isBullet = trimmed.startsWith('*') || trimmed.startsWith('-') || trimmed.startsWith('•');
-        
+
         if (isBullet) {
-            currentStep = {
-                text: trimmed.replace(/^[\*\-•]\s*/, ''),
-                subLines: [],
-                isExpanded: false
-            };
+            currentStep = { text: trimmed.replace(/^[\*\-•]\s*/, ''), subLines: [] };
             processedSteps.push(currentStep);
         } else if (currentStep) {
             currentStep.subLines.push(line);
         } else {
-            // First lines before any bullet
-            currentStep = {
-                text: trimmed,
-                subLines: [],
-                isExpanded: false
-            };
+            currentStep = { text: trimmed, subLines: [] };
             processedSteps.push(currentStep);
         }
     });
-
-    if (processedSteps.length === 0 && rawLines.length > 0) {
-        processedSteps.push({
-            text: rawLines[0].trim(),
-            subLines: rawLines.slice(1),
-            isExpanded: false
-        });
-    }
 
     return processedSteps;
 });
@@ -105,131 +146,92 @@ function copyAllLogs() {
 </script>
 
 <template>
-    <div class="my-3 processing-block-root font-sans overflow-visible not-prose">
-        <!-- 1. Trigger Area: Discreet Breadcrumb / Header -->
-        <button 
+    <div
+        class="processing-card my-2 font-sans not-prose"
+        :class="[
+            `tone-${typeMeta.tone}`,
+            toolStateClass,
+            { 'is-running': !isClosed, 'is-failed': isClosed && isFailure, 'is-done': isClosed && isSuccess }
+        ]"
+    >
+        <!-- Header -->
+        <button
             type="button"
+            class="pc-head"
+            :aria-expanded="isExpanded"
             @click="isExpanded = !isExpanded"
-            class="group flex items-center gap-2 text-left transition-all focus:outline-none py-1 px-2.5 rounded-xl border shadow-2xs select-none cursor-pointer w-full min-w-0 box-border"
-            style="background-color: var(--input-bg); border-color: var(--border-muted); color: var(--text-main);"
         >
-            <!-- Status Indicator -->
-            <IconAnimateSpin 
-                v-if="!isClosed" 
-                class="text-blue-500 shrink-0 animate-spin w-3.5 h-3.5" 
-            />
-            <IconCheckCircle 
-                v-else-if="isSuccess"
-                class="text-emerald-500 shrink-0 w-3.5 h-3.5"
-            />
-            <IconXMark 
-                v-else-if="isFailure"
-                class="text-rose-500 shrink-0 w-3.5 h-3.5"
-            />
-            <span 
-                v-else 
-                class="w-2 h-2 rounded-full bg-gray-400 shrink-0"
-            ></span>
+            <!-- status badge -->
+            <span class="pc-status">
+                <!-- Tool family gets the animated state SVG (blue run / green ok / red fail) -->
+                <AgentGlyph v-if="isToolFamily" :kind="toolStatusKind" :size="15" />
+                <IconAnimateSpin v-else-if="!isClosed" class="pc-spin" />
+                <IconCheckCircle v-else-if="isSuccess" class="pc-ok" />
+                <IconXMark v-else-if="isFailure" class="pc-fail" />
+            </span>
 
-            <div class="flex items-center gap-1.5 text-xs text-gray-600 dark:text-gray-300 group-hover:text-gray-900 dark:group-hover:text-white">
-                <span class="uppercase font-bold tracking-wider text-[10px] text-gray-400 dark:text-gray-500">{{ typeLabel }}:</span>
-                <span class="truncate max-w-[220px] sm:max-w-md font-semibold text-gray-800 dark:text-gray-200">{{ title }}</span>
+            <!-- type chip -->
+            <span class="pc-type">
+                <component :is="typeMeta.icon" class="pc-type-icon" />
+                <span class="pc-type-label">{{ typeMeta.label }}</span>
+            </span>
 
-                <span v-if="isFailure" class="px-1.5 py-0.2 rounded text-[9px] font-black uppercase tracking-wider bg-rose-100 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300 border border-rose-200 dark:border-rose-800 shrink-0">
-                    Failed
-                </span>
-                <span v-else-if="isSuccess && isClosed" class="text-[9px] font-mono text-emerald-600 dark:text-emerald-400 font-bold shrink-0">
-                    Done
-                </span>
+            <!-- title -->
+            <span class="pc-title" :title="cleanTitle">{{ cleanTitle }}</span>
 
-                <IconChevronRight class="w-3 h-3 transition-transform duration-300 opacity-60 shrink-0 ml-1" :class="{ 'rotate-90': isExpanded }" />
-            </div>
+            <span v-if="isClosed && isFailure" class="pc-pill fail">Failed</span>
+            <span v-else-if="isClosed" class="pc-pill ok">Done</span>
+            <span v-else class="pc-pill live">Running</span>
+
+            <IconChevronRight class="pc-caret" :class="{ 'is-open': isExpanded }" />
         </button>
 
-        <!-- 2. The Timeline view -->
-        <Transition
-            enter-active-class="transition-all duration-300 ease-out"
-            enter-from-class="max-h-0 opacity-0 -translate-y-1"
-            enter-to-class="max-h-[800px] opacity-100 translate-y-0"
-            leave-active-class="transition-all duration-200 ease-in"
-            leave-from-class="max-h-[800px] opacity-100"
-            leave-to-class="max-h-0 opacity-0"
-        >
-            <div v-if="isExpanded" class="processing-content mt-2 px-2.5 pt-2.5 pb-1 relative space-y-3 animate-in fade-in w-full max-w-full min-w-0 box-border rounded-xl border" style="width:100%;max-width:100%;min-width:0;box-sizing:border-box;background-color:var(--input-bg);border-color:var(--border-muted);">
-                
-                <div v-if="steps.length === 0" class="text-xs font-mono text-gray-400 italic py-1">
-                    {{ isClosed ? 'Process finished (no detailed log output).' : 'Waiting for execution events...' }}
+        <!-- Running sweep (hidden once finished) -->
+        <div v-if="!isClosed" class="pc-sweep" aria-hidden="true"></div>
+
+        <!-- Timeline (expanded) -->
+        <Transition name="pc-expand">
+            <div v-if="isExpanded" class="pc-body">
+                <div v-if="steps.length === 0" class="pc-empty">
+                    {{ isClosed ? 'Process finished (no detailed log output).' : 'Waiting for execution events…' }}
                 </div>
 
-                <div 
-                    v-for="(step, idx) in steps" 
-                    :key="idx"
-                    class="processing-timeline-row relative group/step w-full min-w-0"
-                >
-                    <!-- Timeline Dot -->
-                    <div 
-                        class="absolute left-1 top-1.5 w-2.5 h-2.5 rounded-full border-2 bg-white dark:bg-gray-950 transition-colors"
-                        :class="[
-                            idx === steps.length - 1 && !isClosed 
-                            ? 'border-blue-500 animate-pulse bg-blue-100' 
-                            : isFailure && idx === steps.length - 1
-                            ? 'border-rose-500 bg-rose-100'
-                            : 'border-emerald-500/80 bg-emerald-50 dark:bg-emerald-950'
-                        ]"
-                    ></div>
-
-                    <!-- Step Content -->
-                    <div class="flex flex-col gap-1 w-full min-w-0 pl-4">
-                        <!-- Main Step Text -->
-                        <div class="flex items-center justify-between gap-4 w-full min-w-0">
-                            <span 
-                                class="text-xs font-medium leading-snug transition-colors font-mono"
-                                :class="[
-                                    idx === steps.length - 1 && !isClosed ? 'text-blue-600 dark:text-blue-400 font-bold' : 
-                                    isFailure && idx === steps.length - 1 ? 'text-rose-600 dark:text-rose-400 font-bold' : 
-                                    'text-gray-700 dark:text-gray-300'
-                                ]"
-                            >
-                                {{ step.text }}
-                            </span>
-                            <span class="text-[9px] font-mono text-gray-400 select-none">{{ idx + 1 < 10 ? '0' + (idx + 1) : idx + 1 }}</span>
-                        </div>
-
-                        <!-- Multi-line sub-content (Collapsible or open) -->
-                        <div v-if="step.subLines.length > 0" class="mt-1">
-                            <details class="group/details" :open="step.subLines.length <= 6">
-                                <summary class="list-none cursor-pointer flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors">
-                                    <IconChevronRight class="w-3 h-3 transition-transform group-open/details:rotate-90" />
-                                    <span>{{ step.subLines.length }} output lines</span>
+                <ol v-else class="pc-timeline">
+                    <li v-for="(step, idx) in steps" :key="idx" class="pc-step">
+                        <span
+                            class="pc-step-dot"
+                            :class="{
+                                'is-current': idx === steps.length - 1 && !isClosed,
+                                'is-fail': isFailure && idx === steps.length - 1,
+                                'is-done': !(idx === steps.length - 1 && !isClosed)
+                            }"
+                        ></span>
+                        <div class="pc-step-body">
+                            <div class="pc-step-row">
+                                <span class="pc-step-text" :class="{ 'is-current': idx === steps.length - 1 && !isClosed }">{{ step.text }}</span>
+                                <span class="pc-step-index">{{ idx + 1 < 10 ? '0' + (idx + 1) : idx + 1 }}</span>
+                            </div>
+                            <details v-if="step.subLines.length > 0" class="pc-sublines" :open="step.subLines.length <= 6">
+                                <summary>
+                                    <IconChevronRight class="pc-summary-caret" />
+                                    <span>{{ step.subLines.length }} output line{{ step.subLines.length === 1 ? '' : 's' }}</span>
                                 </summary>
-                                <div class="mt-1.5 p-2.5 rounded-xl border font-mono text-xs leading-relaxed overflow-x-auto custom-scrollbar whitespace-pre-wrap max-h-60 transition-colors" style="background-color: var(--input-bg); border-color: var(--border-muted); color: var(--text-main);">
-                                    <div v-for="(sub, sIdx) in step.subLines" :key="sIdx">
-                                        {{ sub }}
-                                    </div>
-                                </div>
+                                <pre class="pc-subpre">{{ step.subLines.join('\n') }}</pre>
                             </details>
                         </div>
-                    </div>
-                </div>
+                    </li>
+                </ol>
 
-                <!-- Footer with Copy Raw Logs and Status -->
-                <div class="pt-2 border-t dark:border-gray-800/60 flex items-center justify-between text-[10px] text-gray-400 font-mono">
-                    <div v-if="!isClosed" class="flex items-center gap-1.5 text-blue-500 animate-pulse italic">
-                        <span class="w-1.5 h-1.5 rounded-full bg-current"></span>
-                        <span>Running next step...</span>
-                    </div>
-                    <div v-else class="text-gray-400">
-                        {{ isFailure ? '⚠️ Process terminated with errors' : '✓ Process completed' }}
-                    </div>
+                <div class="pc-foot">
+                    <span v-if="!isClosed" class="pc-foot-live">
+                        <span class="pc-foot-dot"></span> Running next step…
+                    </span>
+                    <span v-else-if="isFailure" class="pc-foot-fail">Process terminated with errors</span>
+                    <span v-else class="pc-foot-ok">Process completed</span>
 
-                    <button 
-                        type="button"
-                        @click="copyAllLogs"
-                        class="hover:text-blue-500 flex items-center gap-1 transition-colors px-1.5 py-0.5 rounded hover:bg-gray-100 dark:hover:bg-gray-800"
-                        title="Copy logs to clipboard"
-                    >
+                    <button type="button" class="pc-copy" @click="copyAllLogs" title="Copy logs to clipboard">
                         <IconCopy class="w-3 h-3" />
-                        <span>{{ copiedRaw ? 'Copied!' : 'Copy Logs' }}</span>
+                        <span>{{ copiedRaw ? 'Copied!' : 'Copy logs' }}</span>
                     </button>
                 </div>
             </div>
@@ -238,21 +240,268 @@ function copyAllLogs() {
 </template>
 
 <style scoped>
-/* Remove default details chevron */
-summary::-webkit-details-marker {
-  display: none;
+/* ── Card shell ─────────────────────────────────────────────────────────── */
+.processing-card {
+    position: relative;
+    border-radius: 12px;
+    border: 1px solid var(--border-muted, var(--brand-border-muted, #cbd5e1));
+    background: var(--bg-card, var(--brand-bg-card, #f8fafc));
+    color: var(--text-main, var(--brand-text-main, #0f172a));
+    overflow: hidden;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+.processing-card.is-running {
+    border-color: color-mix(in srgb, var(--brand-primary, #3b82f6) 45%, var(--border-muted, #cbd5e1));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand-primary, #3b82f6) 12%, transparent);
+}
+.processing-card.is-failed {
+    border-color: color-mix(in srgb, #ef4444 45%, var(--border-muted, #cbd5e1));
 }
 
-.processing-block-root,
-.processing-content {
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
+/* Type accents (left border + chip colour).
+   The `tool` family is STATE-DRIVEN: blue while executing, green on success,
+   red on failure — see .state-* rules below which override --tone. */
+.processing-card.tone-tool     { --tone: #3b82f6; }
+.processing-card.tone-artefact { --tone: #7c3aed; }
+.processing-card.tone-note     { --tone: #d97706; }
+.processing-card.tone-context  { --tone: #0ea5e9; }
+.processing-card.tone-process  { --tone: #64748b; }
+
+/* Tool state overrides: blue running → green success → red failure */
+.processing-card.tone-tool.state-running { --tone: #3b82f6; }
+.processing-card.tone-tool.state-success { --tone: #10b981; }
+.processing-card.tone-tool.state-failed  { --tone: #ef4444; }
+
+.processing-card.tone-tool.state-running { border-color: color-mix(in srgb, #3b82f6 45%, var(--border-muted, #cbd5e1)); }
+.processing-card.tone-tool.state-success { border-color: color-mix(in srgb, #10b981 40%, var(--border-muted, #cbd5e1)); }
+.processing-card.tone-tool.state-failed  { border-color: color-mix(in srgb, #ef4444 45%, var(--border-muted, #cbd5e1)); }
+
+/* ── Header ─────────────────────────────────────────────────────────────── */
+.pc-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 10px 8px 12px;
+    border: 0;
+    border-left: 3px solid var(--tone, #64748b);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+}
+.pc-head:hover { background: var(--bg-hover, var(--brand-bg-hover, #e2e8f0)); }
+.pc-head:focus-visible { outline: 2px solid var(--brand-primary, #3b82f6); outline-offset: -2px; }
+
+.pc-status { display: inline-flex; align-items: center; flex-shrink: 0; }
+.pc-spin { width: 14px; height: 14px; animation: pc-spin 0.8s linear infinite; color: var(--tone, #3b82f6); }
+.pc-ok   { width: 14px; height: 14px; color: #10b981; }
+.pc-fail { width: 14px; height: 14px; color: #ef4444; }
+
+.pc-type {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--tone, #64748b) 14%, transparent);
+    color: var(--tone, #64748b);
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    flex-shrink: 0;
+}
+.pc-type-icon { width: 12px; height: 12px; flex-shrink: 0; }
+
+.pc-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--text-main, #0f172a);
 }
 
-.processing-timeline-row {
-  width: 100%;
-  min-width: 0;
+.pc-pill {
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 9px;
+    font-weight: 900;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    flex-shrink: 0;
+}
+.pc-pill.live { background: color-mix(in srgb, var(--tone, #3b82f6) 16%, transparent); color: var(--tone, #3b82f6); }
+.pc-pill.ok   { background: rgba(16, 185, 129, 0.16); color: #059669; }
+.pc-pill.fail { background: rgba(239, 68, 68, 0.16); color: #dc2626; }
+
+.pc-caret {
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+    opacity: 0.55;
+    transition: transform 0.2s ease;
+}
+.pc-caret.is-open { transform: rotate(90deg); }
+
+/* ── Running sweep ──────────────────────────────────────────────────────── */
+.pc-sweep {
+    position: relative;
+    height: 2px;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--tone, #3b82f6) 12%, transparent);
+}
+.pc-sweep::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    width: 40%;
+    background: linear-gradient(90deg, transparent, var(--tone, #3b82f6), transparent);
+    animation: pc-sweep 1.4s ease-in-out infinite;
+}
+
+/* ── Body ───────────────────────────────────────────────────────────────── */
+.pc-body {
+    padding: 10px 12px 8px;
+    border-top: 1px solid var(--border-muted, #cbd5e1);
+    background: var(--bg-app, var(--brand-bg-app, #ffffff));
+}
+
+.pc-empty {
+    font-size: 11px;
+    font-style: italic;
+    color: var(--text-dim, #94a3b8);
+    padding: 2px 0;
+}
+
+.pc-timeline {
+    list-style: none;
+    margin: 0;
+    padding: 0 0 0 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    position: relative;
+}
+.pc-timeline::before {
+    content: '';
+    position: absolute;
+    left: 5px;
+    top: 4px;
+    bottom: 6px;
+    width: 1px;
+    background: var(--border-muted, #cbd5e1);
+}
+.pc-step { display: flex; gap: 9px; position: relative; }
+
+.pc-step-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    margin-top: 3px;
+    flex-shrink: 0;
+    border: 2px solid var(--bg-app, #ffffff);
+    background: var(--border-muted, #cbd5e1);
+    box-shadow: 0 0 0 1px var(--border-muted, #cbd5e1);
+}
+.pc-step-dot.is-done    { background: #10b981; box-shadow: 0 0 0 1px #10b981; }
+.pc-step-dot.is-current { background: var(--tone, #3b82f6); box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone, #3b82f6) 22%, transparent); animation: pc-pulse 1.3s ease-in-out infinite; }
+.pc-step-dot.is-fail    { background: #ef4444; box-shadow: 0 0 0 1px #ef4444; }
+
+.pc-step-body { flex: 1 1 auto; min-width: 0; }
+.pc-step-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.pc-step-text {
+    font-size: 11.5px;
+    font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+    line-height: 1.5;
+    color: var(--text-main, #334155);
+    word-break: break-word;
+}
+.pc-step-text.is-current { color: var(--tone, #3b82f6); font-weight: 700; }
+.pc-step-index { font-size: 9px; font-family: ui-monospace, monospace; color: var(--text-dim, #94a3b8); flex-shrink: 0; }
+
+.pc-sublines { margin-top: 4px; }
+.pc-sublines > summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    list-style: none;
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--text-dim, #94a3b8);
+}
+.pc-sublines > summary::-webkit-details-marker { display: none; }
+.pc-summary-caret { width: 10px; height: 10px; transition: transform 0.15s ease; }
+.pc-sublines[open] .pc-summary-caret { transform: rotate(90deg); }
+
+.pc-subpre {
+    margin: 6px 0 0;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-muted, #cbd5e1);
+    background: var(--bg-card, #f8fafc);
+    color: var(--text-main, #334155);
+    font-size: 11px;
+    line-height: 1.5;
+    font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 220px;
+    overflow: auto;
+}
+
+/* ── Footer ─────────────────────────────────────────────────────────────── */
+.pc-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 10px;
+    padding-top: 7px;
+    border-top: 1px dashed var(--border-muted, #cbd5e1);
+    font-size: 10px;
+    font-family: ui-monospace, monospace;
+    color: var(--text-dim, #94a3b8);
+}
+.pc-foot-live { display: inline-flex; align-items: center; gap: 6px; color: var(--tone, #3b82f6); }
+.pc-foot-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: pc-pulse 1.2s ease-in-out infinite; }
+.pc-foot-ok   { color: #059669; }
+.pc-foot-fail { color: #dc2626; }
+
+.pc-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+.pc-copy:hover { background: var(--bg-hover, #e2e8f0); color: var(--brand-primary, #3b82f6); }
+
+/* ── Expand transition ──────────────────────────────────────────────────── */
+.pc-expand-enter-active, .pc-expand-leave-active { transition: max-height 0.28s ease, opacity 0.2s ease; overflow: hidden; }
+.pc-expand-enter-from, .pc-expand-leave-to { max-height: 0; opacity: 0; }
+.pc-expand-enter-to, .pc-expand-leave-from { max-height: 900px; opacity: 1; }
+
+@keyframes pc-spin  { to { transform: rotate(360deg); } }
+@keyframes pc-sweep { 0% { transform: translateX(-100%); } 100% { transform: translateX(350%); } }
+@keyframes pc-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+
+@media (prefers-reduced-motion: reduce) {
+    .pc-spin, .pc-sweep::after, .pc-step-dot.is-current, .pc-foot-dot { animation: none !important; }
 }
 </style>

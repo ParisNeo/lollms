@@ -4,6 +4,7 @@ import { useUiStore } from '../../stores/ui';
 import { useDiscussionsStore } from '../../stores/discussions';
 import { storeToRefs } from 'pinia';
 import GenericModal from './GenericModal.vue';
+import { buildContextParts } from '../../services/contextStatusParts';
 
 // Icons
 import IconCpuChip from '../../assets/icons/IconCpuChip.vue';
@@ -27,107 +28,28 @@ const IMAGE_TOKEN_COST = 256;
 
 const systemBreakdown = computed(() => status.value?.zones?.system_context?.breakdown || {});
 const historyBreakdown = computed(() => status.value?.zones?.message_history?.breakdown || {});
-const globalImages = computed(() => status.value?.zones?.discussion_images?.tokens || 0);
 
 const usagePercent = computed(() => status.value?.percent || 0);
 
-/**
- * Helper to generate a flat list for the visual progress bar and cards
- * SYNCED with ChatInput.vue colors and labels
- */
-const contextParts = computed(() => {
-    if (!status.value) return [];
-    const sys = systemBreakdown.value;
-    const history = historyBreakdown.value;
-    
-    const parts = [];
+const CONTEXT_PART_ICONS = {
+    IconCpuChip,
+    IconThinking,
+    IconDataZone,
+    IconFileText,
+    IconMessage,
+    IconPhoto,
+    IconSparkles,
+    IconInfo,
+};
 
-    // 1. Directives (Indigo): System Prompt + Pruning Summaries
-    const directiveTokens = (sys.system_prompt?.tokens || 0) + (sys.pruning_summary?.tokens || 0);
-    if (directiveTokens > 0) parts.push({ 
-        label: 'Directives', 
-        val: directiveTokens, 
-        color: 'bg-indigo-600', 
-        text: 'text-indigo-600', 
-        border: 'border-indigo-200 dark:border-indigo-900/50', 
-        bg: 'bg-indigo-50/30 dark:bg-indigo-900/10',
-        icon: IconCpuChip 
-    });
-
-    // 2. Memory Bank (Teal): Long-term facts
-    const memoryTokens = sys.memory?.tokens || 0;
-    if (memoryTokens > 0) parts.push({ 
-        label: 'Memory Bank', 
-        val: memoryTokens, 
-        color: 'bg-teal-500', 
-        text: 'text-teal-600', 
-        border: 'border-teal-200 dark:border-teal-900/50', 
-        bg: 'bg-teal-50/30 dark:bg-teal-900/10',
-        icon: IconThinking 
-    });
-
-    // 3. Context Zones (Amber): User Prefs + Discussion Zone + Personality data
-    const zoneTokens = (sys.user_data_zone?.tokens || 0) + (sys.discussion_data_zone?.tokens || 0) + (sys.personality_data_zone?.tokens || 0);
-    if (zoneTokens > 0) parts.push({ 
-        label: 'Context Zones', 
-        val: zoneTokens, 
-        color: 'bg-amber-500', 
-        text: 'text-amber-600', 
-        border: 'border-amber-200 dark:border-amber-900/50', 
-        bg: 'bg-amber-50/30 dark:bg-amber-900/10',
-        icon: IconDataZone 
-    });
-
-    // 4. Workspace Artefacts (Blue): Active documents in workspace
-    const artefactTokens = sys.artefacts?.tokens || 0;
-    if (artefactTokens > 0) parts.push({ 
-        label: 'Workspace Files', 
-        val: artefactTokens, 
-        color: 'bg-blue-600', 
-        text: 'text-blue-600', 
-        border: 'border-blue-200 dark:border-blue-900/50', 
-        bg: 'bg-blue-50/30 dark:bg-blue-900/10',
-        icon: IconFileText 
-    });
-
-    // 5. Conversation History (Emerald): Previous conversation text
-    const historyTextTokens = history.text_tokens || 0;
-    if (historyTextTokens > 0) parts.push({ 
-        label: 'Chat History', 
-        val: historyTextTokens, 
-        color: 'bg-emerald-600', 
-        text: 'text-emerald-600', 
-        border: 'border-emerald-200 dark:border-emerald-900/50', 
-        bg: 'bg-emerald-50/30 dark:bg-emerald-900/10',
-        icon: IconMessage 
-    });
-
-    // 6. Visual Data (Rose): Message attachments + Global images
-    const totalImageTokens = (history.image_tokens || 0) + globalImages.value;
-    if (totalImageTokens > 0) parts.push({ 
-        label: 'Visual Data', 
-        val: totalImageTokens, 
-        color: 'bg-rose-500', 
-        text: 'text-rose-600', 
-        border: 'border-rose-200 dark:border-rose-900/50', 
-        bg: 'bg-rose-50/30 dark:bg-rose-900/10',
-        icon: IconPhoto 
-    });
-
-    // 7. Agentic Scratchpad (Slate): Plan and thoughts
-    const scratchpadTokens = sys.scratchpad?.tokens || 0;
-    if (scratchpadTokens > 0) parts.push({ 
-        label: 'Agent Scratchpad', 
-        val: scratchpadTokens, 
-        color: 'bg-slate-500', 
-        text: 'text-slate-600', 
-        border: 'border-slate-200 dark:border-slate-900/50', 
-        bg: 'bg-slate-50/30 dark:bg-slate-900/10',
-        icon: IconSparkles 
-    });
-
-    return parts;
-});
+// Segments are built by the same helper as ChatInput.vue so the bar and the
+// diagnostic modal always reconcile with the backend's current_tokens.
+const contextParts = computed(() =>
+    buildContextParts(status.value).map(part => ({
+        ...part,
+        icon: CONTEXT_PART_ICONS[part.icon] || IconInfo,
+    }))
+);
 
 function formatTokens(val) {
     return (val || 0).toLocaleString();
@@ -228,7 +150,7 @@ function formatTokens(val) {
                                 <span class="text-3xl font-black text-emerald-600 dark:text-emerald-500 group-hover:scale-110 transition-transform">
                                     {{ historyBreakdown.message_count || 0 }}
                                 </span>
-                                <span class="text-[9px] font-black uppercase tracking-widest text-gray-400 mt-2">Total Turns</span>
+                                <span class="text-[9px] font-black uppercase tracking-widest text-gray-400 mt-2">Messages in context</span>
                             </div>
                             <div class="p-4 bg-white dark:bg-gray-800/50 border dark:border-gray-700 rounded-3xl flex flex-col justify-center items-center text-center group">
                                 <span class="text-3xl font-black text-rose-600 dark:text-rose-500 group-hover:scale-110 transition-transform">

@@ -132,6 +132,29 @@ def _get_scrapemaster():
 executor = ThreadPoolExecutor(max_workers=50)
 
 
+def _reconstruct_retrieved_chunks(chunks, store=None):
+    """Merge overlapping chunk fragments into contiguous passages.
+
+    ``safe_store.hybrid_query`` defaults to ``reconstruct_overlapping_chunks=False``
+    and ``GraphStore.query_graph_hybrid`` fuses raw chunk lists, so both can return
+    sparse fragments of the same document. Running the shared reconstruction pass
+    (when available) turns fragments from the same document into one contiguous
+    passage so the source viewer shows the whole passage, not a cropped slice.
+    """
+    if not chunks:
+        return chunks
+    try:
+        from safe_store.search.reconstruction import reconstruct_overlapping_chunks
+    except Exception:
+        return chunks
+    try:
+        merged = reconstruct_overlapping_chunks(list(chunks), store=store, add_metadata=True)
+        return merged if merged else chunks
+    except Exception as exc:  # never break retrieval on reconstruction issues
+        print(f"[RAG] chunk reconstruction skipped: {exc}")
+        return chunks
+
+
 def _safe_ensure_packages(*packages: str) -> bool:
     """Best-effort runtime dependency ensure via pipmaster.
 
@@ -213,6 +236,7 @@ def build_rag_tool(
                                 graph_weight=graph_weight
                             )
                             retrieved_chunks = hybrid_res.get("ranked_chunks", []) if isinstance(hybrid_res, dict) else hybrid_res
+                            retrieved_chunks = _reconstruct_retrieved_chunks(retrieved_chunks, store=ss)
                     except Exception as ge:
                         print(f"Graph hybrid retrieval fallback: {ge}")
 
@@ -224,21 +248,41 @@ def build_rag_tool(
                                 top_k=effective_top_k,
                                 dense_weight=dense_weight,
                                 bm25_weight=bm25_weight,
+                                rrf_k=rrf_k,
+                                reconstruct_overlapping_chunks=True,
+                                add_metadata=True
+                            )
+                        except TypeError:
+                            retrieved_chunks = ss.hybrid_query(
+                                query_text=query,
+                                top_k=effective_top_k,
+                                dense_weight=dense_weight,
+                                bm25_weight=bm25_weight,
                                 rrf_k=rrf_k
                             )
+                            retrieved_chunks = _reconstruct_retrieved_chunks(retrieved_chunks, store=ss)
                         except Exception as he:
                             print(f"Hybrid query fallback to dense: {he}")
                             retrieved_chunks = ss.query(
                                 query,
                                 top_k=effective_top_k,
-                                min_similarity_percent=effective_min_sim
+                                min_similarity_percent=effective_min_sim,
+                                reconstruct_overlapping_chunks=True
                             )
                     else:
-                        retrieved_chunks = ss.query(
-                            query,
-                            top_k=effective_top_k,
-                            min_similarity_percent=effective_min_sim
-                        )
+                        try:
+                            retrieved_chunks = ss.query(
+                                query,
+                                top_k=effective_top_k,
+                                min_similarity_percent=effective_min_sim,
+                                reconstruct_overlapping_chunks=True
+                            )
+                        except TypeError:
+                            retrieved_chunks = ss.query(
+                                query,
+                                top_k=effective_top_k,
+                                min_similarity_percent=effective_min_sim
+                            )
 
             revamped_chunks = []
             for entry in retrieved_chunks:
@@ -379,28 +423,24 @@ def sync_artefacts_to_workspace(discussion_obj, touched_artefacts=None):
     Materializes generated artefacts (images, documents, slides) into the
     discussion workspace so data zones and file listings reflect them.
     Returns the list of synced artefact titles.
-    """
-    synced_titles = []
-    try:
-        art_store = getattr(discussion_obj, "artefacts", None)
-        if art_store is None:
-            return synced_titles
 
+    IMPORTANT: lollms_client's ``ArtefactManager.sync_to_workspace(title)``
+    calls ``activate(title)`` whenever the record is not active, and
+    ``_set_active`` hard-sets ``visibility=FULL``.  Running it on every turn
+    therefore silently promotes any artefact the user deliberately demoted
+    (TREE_UNLOCKABLE / METADATA / TREE_LOCKED / HIDDEN) back to FULL.  We
+    snapshot the visibility tier per title and restore it after the sync so
+    materialising files never mutates the user's context-visibility choice.
+    """
+    try:
+        from backend.routers.discussion.artefacts import sync_artefacts_preserving_visibility
+        titles = None
         if touched_artefacts:
             titles = [a.get("title") for a in touched_artefacts if isinstance(a, dict) and a.get("title")]
-        else:
-            titles = [a.get("title") for a in (art_store.list() or []) if isinstance(a, dict) and a.get("title")]
-
-        for title in titles:
-            try:
-                if hasattr(art_store, "sync_to_workspace"):
-                    art_store.sync_to_workspace(title)
-                synced_titles.append(title)
-            except Exception as e:
-                print(f"[sync_artefacts_to_workspace] Failed to sync '{title}': {e}")
+        return sync_artefacts_preserving_visibility(discussion_obj, titles)
     except Exception as e:
         print(f"[sync_artefacts_to_workspace] Error: {e}")
-    return synced_titles
+        return []
 
 
 def build_data_zones_sync_payload(discussion_obj, owner_db_user, discussion_id, synced_titles=None):
@@ -427,15 +467,18 @@ def build_data_zones_sync_payload(discussion_obj, owner_db_user, discussion_id, 
         pass
 
     try:
-        payload["artefacts"] = [
-            {
+        from backend.routers.discussion.artefacts import _normalize_visibility
+        mapped_artefacts = []
+        for art in (discussion_obj.list_artefacts() or []):
+            visibility = _normalize_visibility(art)
+            mapped_artefacts.append({
                 "title": art.get("title"),
                 "version": art.get("version"),
                 "artefact_type": art.get("type", "document"),
-                "is_loaded": art.get("active", False)
-            }
-            for art in (discussion_obj.list_artefacts() or [])
-        ]
+                "visibility": visibility,
+                "is_loaded": visibility == "FULL",
+            })
+        payload["artefacts"] = mapped_artefacts
     except Exception:
         payload["artefacts"] = []
 
@@ -1992,6 +2035,85 @@ def build_llm_generation_router(router: APIRouter):
                 "callable": tool_generate_app_texture,
             }
 
+            # App icon: prefer a TTI-generated icon.png the model can inspect and
+            # iterate on; SVG stays available when text-to-image is unavailable or
+            # when a crisp vector mark is the better fit.
+            from backend.routers.apps_studio_icon import (
+                generate_app_icon_for_app as _generate_icon,
+                set_app_icon_svg as _set_icon_svg,
+            )
+
+            def tool_generate_app_icon(prompt: str, overwrite: bool = True):
+                """Generate icon.png with TTI and return the image for inspection."""
+                try:
+                    app_discussion, owner, _root, _settings = _app_asset_context()
+                    return _run_async_blocking(
+                        lambda: _generate_icon(
+                            app_discussion,
+                            owner,
+                            discussion_id,
+                            current_user,
+                            prompt=prompt,
+                            overwrite=bool(overwrite),
+                        )
+                    )
+                except Exception as ex:
+                    return {"success": False, "error": f"Icon generation failed: {ex}"}
+
+            def tool_set_app_icon_svg(svg: str):
+                """Write a hand-authored SVG as the app icon."""
+                try:
+                    app_discussion, owner, _root, _settings = _app_asset_context()
+                    written = _set_icon_svg(app_discussion, owner, discussion_id, svg)
+                    return {
+                        "success": True,
+                        "path": written["path"],
+                        "bytes": written["bytes"],
+                        "hint": "The SVG icon is saved as icon.svg and set as the app icon.",
+                    }
+                except Exception as ex:
+                    return {"success": False, "error": f"Could not set the SVG icon: {ex}"}
+
+            agentic_tools["generate_app_icon"] = {
+                "name": "generate_app_icon",
+                "description": (
+                    "Generate the app's icon (`icon.png`) with the platform's text-to-image "
+                    "binding and set it as the app icon. Returns the rendered image so a "
+                    "vision model can look at it and regenerate a clearer mark if needed. "
+                    "Use a single-subject, no-text description of the app's theme. When "
+                    "text-to-image is unavailable, author an SVG and call `set_app_icon_svg` "
+                    "instead — both formats are accepted, exported and published."
+                ),
+                "parameters": [
+                    {"name": "prompt", "type": "str", "description": "What the icon should depict (single subject, no text)."},
+                    {"name": "overwrite", "type": "bool", "optional": True, "description": "Replace an existing icon.png (default true)."},
+                ],
+                "output": [
+                    {"name": "success", "type": "bool"},
+                    {"name": "path", "type": "str"},
+                    {"name": "images", "type": "list"},
+                ],
+                "callable": tool_generate_app_icon,
+            }
+
+            agentic_tools["set_app_icon_svg"] = {
+                "name": "set_app_icon_svg",
+                "description": (
+                    "Set the app's icon to a hand-authored SVG (`icon.svg`). Use this when "
+                    "text-to-image is not available, or when a sharp vector mark is the "
+                    "better fit. Pass complete SVG markup (an `<svg>...</svg>` element); "
+                    "scripts are rejected. The icon is served, exported and published."
+                ),
+                "parameters": [
+                    {"name": "svg", "type": "str", "description": "Complete SVG markup for the icon."},
+                ],
+                "output": [
+                    {"name": "success", "type": "bool"},
+                    {"name": "path", "type": "str"},
+                ],
+                "callable": tool_set_app_icon_svg,
+            }
+
         # Get personality from DB if active.
         # App-companion discussions (Apps Studio) must NEVER inherit the user's global
         # active personality: doing so injects persona-builder tools (e.g. create/remove skill)
@@ -2027,7 +2149,7 @@ def build_llm_generation_router(router: APIRouter):
             bool(getattr(owner_db_user, 'rag_use_graph', False) or getattr(current_user, 'rag_use_graph', False))
         )
 
-        def make_store_query_fn(ss_instance, store_name: str, ds_description: str):
+        def make_store_query_fn(ss_instance, store_name: str, ds_description: str, datastore_id: str = None):
             """Builds a query function for an individual named knowledge base."""
             def query_kb(query_str: str, **kwargs) -> list:
                 if not query_str or not query_str.strip():
@@ -2047,6 +2169,7 @@ def build_llm_generation_router(router: APIRouter):
                                         graph_weight=graph_weight
                                     )
                                     retrieved_chunks = hybrid_res.get("ranked_chunks", []) if isinstance(hybrid_res, dict) else hybrid_res
+                                    retrieved_chunks = _reconstruct_retrieved_chunks(retrieved_chunks, store=ss_instance)
                             except Exception as ge:
                                 print(f"Graph hybrid retrieval fallback for {store_name}: {ge}")
 
@@ -2058,21 +2181,41 @@ def build_llm_generation_router(router: APIRouter):
                                         top_k=effective_top_k,
                                         dense_weight=dense_weight,
                                         bm25_weight=bm25_weight,
+                                        rrf_k=rrf_k,
+                                        reconstruct_overlapping_chunks=True,
+                                        add_metadata=True
+                                    )
+                                except TypeError:
+                                    retrieved_chunks = ss_instance.hybrid_query(
+                                        query_text=query_str,
+                                        top_k=effective_top_k,
+                                        dense_weight=dense_weight,
+                                        bm25_weight=bm25_weight,
                                         rrf_k=rrf_k
                                     )
+                                    retrieved_chunks = _reconstruct_retrieved_chunks(retrieved_chunks, store=ss_instance)
                                 except Exception as he:
                                     print(f"Hybrid query fallback for {store_name}: {he}")
                                     retrieved_chunks = ss_instance.query(
                                         query_str,
                                         top_k=effective_top_k,
-                                        min_similarity_percent=effective_min_sim
+                                        min_similarity_percent=effective_min_sim,
+                                        reconstruct_overlapping_chunks=True
                                     )
                             else:
-                                retrieved_chunks = ss_instance.query(
-                                    query_str,
-                                    top_k=effective_top_k,
-                                    min_similarity_percent=effective_min_sim
-                                )
+                                try:
+                                    retrieved_chunks = ss_instance.query(
+                                        query_str,
+                                        top_k=effective_top_k,
+                                        min_similarity_percent=effective_min_sim,
+                                        reconstruct_overlapping_chunks=True
+                                    )
+                                except TypeError:
+                                    retrieved_chunks = ss_instance.query(
+                                        query_str,
+                                        top_k=effective_top_k,
+                                        min_similarity_percent=effective_min_sim
+                                    )
 
                     sources = []
                     for entry in retrieved_chunks:
@@ -2110,7 +2253,19 @@ def build_llm_generation_router(router: APIRouter):
                             "content": chunk_text,
                             "score": score_val if score_val > 1.0 else (score_val * 100.0),
                             "source": f"{store_name} / {doc_title}",
-                            "metadata": entry.get('document_metadata', entry.get('metadata', {}))
+                            "metadata": entry.get('document_metadata', entry.get('metadata', {})),
+                            # Provenance survives lollms_client's source projection:
+                            # it keeps `url` and `datasource_name` (and `title`/`source`).
+                            # `url` carries the original file path so the viewer can
+                            # resolve the datastore (by name) and load the whole doc.
+                            "url": file_path,
+                            "datasource_name": store_name,
+                            "file_path": file_path,
+                            "filename": doc_title,
+                            "datastore_id": datastore_id,
+                            "doc_id": entry.get("doc_id"),
+                            "chunk_id": entry.get("chunk_id"),
+                            "chunk_seq": entry.get("chunk_seq"),
                         })
 
                     # Emit sources immediately so the frontend gets them before generation completes
@@ -2142,7 +2297,7 @@ def build_llm_generation_router(router: APIRouter):
 
                 kb_name = ds_record.name or f"datastore_{ds_id[:8]}"
                 kb_desc = ds_record.description or f"Indexed knowledge store: {kb_name}"
-                kb_query_fn = make_store_query_fn(ss, kb_name, kb_desc)
+                kb_query_fn = make_store_query_fn(ss, kb_name, kb_desc, datastore_id=ds_id)
 
                 if RAGDataSource:
                     kb_source = RAGDataSource(
@@ -2177,7 +2332,7 @@ def build_llm_generation_router(router: APIRouter):
                     if pers_ss:
                         pers_kb_name = pers_ds_record.name if pers_ds_record else f"{db_pers.name}_knowledge"
                         pers_kb_desc = pers_ds_record.description if pers_ds_record and pers_ds_record.description else f"Specialized domain knowledge base for personality: {db_pers.name}"
-                        pers_kb_query_fn = make_store_query_fn(pers_ss, pers_kb_name, pers_kb_desc)
+                        pers_kb_query_fn = make_store_query_fn(pers_ss, pers_kb_name, pers_kb_desc, datastore_id=db_pers.data_source)
 
                         if RAGDataSource:
                             pers_kb_source = RAGDataSource(
@@ -2479,12 +2634,23 @@ def build_llm_generation_router(router: APIRouter):
                                             top_k=rag_top_k,
                                             dense_weight=dense_weight,
                                             bm25_weight=bm25_weight,
+                                            rrf_k=rrf_k,
+                                            reconstruct_overlapping_chunks=True,
+                                            add_metadata=True
+                                        )
+                                    except TypeError:
+                                        retrieved_chunks = pers_ss.hybrid_query(
+                                            query_text=query,
+                                            top_k=rag_top_k,
+                                            dense_weight=dense_weight,
+                                            bm25_weight=bm25_weight,
                                             rrf_k=rrf_k
                                         )
+                                        retrieved_chunks = _reconstruct_retrieved_chunks(retrieved_chunks, store=pers_ss)
                                     except Exception:
-                                        retrieved_chunks = pers_ss.query(query, top_k=rag_top_k, min_similarity_percent=rag_min_sim_percent)
+                                        retrieved_chunks = pers_ss.query(query, top_k=rag_top_k, min_similarity_percent=rag_min_sim_percent, reconstruct_overlapping_chunks=True)
                                 else:
-                                    retrieved_chunks = pers_ss.query(query, top_k=rag_top_k, min_similarity_percent=rag_min_sim_percent)
+                                    retrieved_chunks = pers_ss.query(query, top_k=rag_top_k, min_similarity_percent=rag_min_sim_percent, reconstruct_overlapping_chunks=True)
 
                             if not retrieved_chunks:
                                 return ""
@@ -2645,6 +2811,25 @@ def build_llm_generation_router(router: APIRouter):
                 # Never block generation because the design brief failed: the
                 # doctrine below still keeps the app presentable.
                 trace_exception(_design_err)
+
+        # --- APPS STUDIO: APP ICON GUIDANCE ---
+        # The icon is part of the shipped product (studio card, sidebar, published
+        # menu). Nudge the model to produce one, steering the format by TTI
+        # availability while letting it choose: PNG via TTI (inspectable), or SVG.
+        if (discussion_obj.metadata or {}).get('app_project_kind') == 'app':
+            preamble_parts.append(
+                "## APP ICON\n"
+                "Every app should ship an icon (square, single centred subject, no text, "
+                "readable at 32px). It is shown in the Apps Studio list, the sidebar and "
+                "the published menu, and it travels with the app on export.\n"
+                "- Prefer `generate_app_icon(prompt)` (text-to-image): it saves `icon.png`, "
+                "sets it as the app icon and RETURNS the rendered image so you can look at "
+                "it and regenerate a clearer mark if needed.\n"
+                "- If text-to-image is unavailable, or a sharp vector mark fits better, "
+                "author SVG markup and call `set_app_icon_svg(svg)` to save `icon.svg`.\n"
+                "Both PNG and SVG are accepted, served, exported and published. The icon "
+                "you choose is the one used."
+            )
 
         # --- APPS STUDIO: SHIPPED-QUALITY UI DOCTRINE ---
         # An app project is not a scratch demo: it is a product the user ships to
@@ -3298,6 +3483,13 @@ def build_llm_generation_router(router: APIRouter):
 
                     chat_extra_kwargs = {}
 
+                    # The end-tag requirement is a hard contract, not an optional
+                    # extra: generation must NEVER finish a turn the model did not
+                    # explicitly terminate with an end tag. Drop any stray override
+                    # so `**chat_extra_kwargs` below can neither shadow nor collide
+                    # with the explicit `enforce_end_tag=True` argument.
+                    chat_extra_kwargs.pop("enforce_end_tag", None)
+
                     if effective_temp is not None:
                         chat_extra_kwargs["temperature"] = effective_temp
 
@@ -3401,6 +3593,10 @@ def build_llm_generation_router(router: APIRouter):
                             debug_export=owner_db_user.debug_export,
 
                             event_mode=EventMode.PROCESSING_TAG_MODE,
+                            # Always force the end-tag requirement (Apps Studio and all
+                            # discussions): the turn loop keeps going until the model
+                            # emits an explicit end tag, never ending mid-generation on
+                            # a bare text-only round.
                             enforce_end_tag=True,
                             
                             **chat_extra_kwargs

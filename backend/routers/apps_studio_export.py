@@ -103,8 +103,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import Body, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, HTMLResponse, Response
+import hashlib
+import hmac
+import secrets
+from fastapi import Body, Cookie, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 APP_TITLE = {json.dumps(title)}
 APP_SLUG = {json.dumps(slug)}
@@ -114,10 +117,12 @@ EXPORTED_FROM = {json.dumps(owner)}
 ROOT = Path(__file__).resolve().parent
 # Never served as app content.
 RESERVED_TOP_LEVEL = {"data", "__pycache__", ".git"}
-RESERVED_FILES = {"app.py", "requirements.txt", "app.backend.resolved.json"}
+RESERVED_FILES = {"app.py", "requirements.txt", "app.backend.resolved.json", "auth.db"}
 DATA_DIR = ROOT / "data"
 DB_PATH = DATA_DIR / "app.db"
+AUTH_DB_PATH = DATA_DIR / "auth.db"
 SCHEMA_PATH = ROOT / "app.backend.json"
+SESSION_COOKIE = "app_session"
 
 MAX_ROWS = 500
 IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]{{0,62}}$")
@@ -132,30 +137,132 @@ app = FastAPI(title=APP_TITLE)
 # --------------------------------------------------------------------------- #
 # Schema
 # --------------------------------------------------------------------------- #
+def _parse_auth(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Read the app's auth declaration from app.backend.json (opt-in)."""
+    value = raw.get("auth")
+    required = False
+    if isinstance(value, bool):
+        required = value
+    elif isinstance(value, str):
+        required = value.strip().lower() in ("required", "true", "on", "yes", "multi_user", "multi-user")
+    elif isinstance(value, dict):
+        required = bool(value.get("required"))
+    return {{"required": required}}
+
+
 def load_schema() -> Dict[str, Any]:
     if not SCHEMA_PATH.is_file():
-        return {{"scope": "user", "tables": {{}}}}
+        return {{"scope": "user", "tables": {{}}, "auth": {{"required": False}}}}
     try:
         raw = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {{"scope": "user", "tables": {{}}}}
+        return {{"scope": "user", "tables": {{}}, "auth": {{"required": False}}}}
     if not isinstance(raw, dict):
-        return {{"scope": "user", "tables": {{}}}}
+        return {{"scope": "user", "tables": {{}}, "auth": {{"required": False}}}}
     scope = "shared" if str(raw.get("scope") or "user").lower() == "shared" else "user"
     tables = raw.get("tables") if isinstance(raw.get("tables"), dict) else {{}}
-    return {{"scope": scope, "tables": tables}}
+    return {{"scope": scope, "tables": tables, "auth": _parse_auth(raw)}}
+
+
+AUTH_REQUIRED = load_schema()["auth"]["required"]
+SCOPE = load_schema()["scope"]
 
 
 def quote(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
 
-def ensure_database() -> None:
+# --------------------------------------------------------------------------- #
+# Accounts + sessions (opt-in: only when app.backend.json declares auth required)
+#
+# Zero external dependencies: PBKDF2-SHA256 (stdlib hashlib) with a per-user
+# salt, opaque session tokens stored in a small SQLite table, delivered in an
+# HttpOnly SameSite=Lax cookie. Passwords never leave the server in clear text.
+# --------------------------------------------------------------------------- #
+def _hash_password(password: str, salt: bytes) -> str:
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return salt.hex() + "$" + digest.hex()
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    try:
+        salt_hex, digest_hex = stored.split("$", 1)
+    except ValueError:
+        return False
+    candidate = _hash_password(password, bytes.fromhex(salt_hex)).split("$", 1)[1]
+    return hmac.compare_digest(candidate, digest_hex)
+
+
+def _auth_db() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(str(AUTH_DB_PATH), timeout=5.0)
+    connection.row_factory = sqlite3.Row
+    connection.executescript(
+        "CREATE TABLE IF NOT EXISTS users ("
+        " username TEXT PRIMARY KEY,"
+        " pw_hash TEXT NOT NULL,"
+        " is_admin INTEGER NOT NULL DEFAULT 0,"
+        " created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));"
+        "CREATE TABLE IF NOT EXISTS sessions ("
+        " token TEXT PRIMARY KEY,"
+        " username TEXT NOT NULL,"
+        " created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));"
+    )
+    return connection
+
+
+def current_user(request: Request) -> Optional[Dict[str, Any]]:
+    """Resolve the signed-in user from the session cookie, or None."""
+    if not AUTH_REQUIRED:
+        return {{"username": "local", "is_admin": True, "authenticated": False}}
+    token = request.cookies.get(SESSION_COOKIE)
+    if not token:
+        return None
+    connection = _auth_db()
+    try:
+        row = connection.execute(
+            "SELECT u.username AS username, u.is_admin AS is_admin FROM sessions s"
+            " JOIN users u ON u.username = s.username WHERE s.token = ?",
+            [token],
+        ).fetchone()
+    finally:
+        connection.close()
+    if not row:
+        return None
+    return {{"username": row["username"], "is_admin": bool(row["is_admin"]), "authenticated": True}}
+
+
+def require_user(request: Request) -> Dict[str, Any]:
+    user = current_user(request)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    return user
+
+
+def _safe_user_segment(username: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", username or "user").strip("._") or "user"
+
+
+def viewer_db_path(user: Dict[str, Any]) -> Path:
+    """
+    The SQLite file for ``user`` under the app's data scope.
+
+    * auth disabled      -> single data/app.db (unchanged standalone behaviour)
+    * scope == "shared"  -> single data/app.db (rows carry created_by)
+    * scope == "user"    -> data/users/<username>.db (per-viewer isolation)
+    """
+    if not AUTH_REQUIRED or SCOPE == "shared":
+        return DB_PATH
+    return DATA_DIR / "users" / (_safe_user_segment(user["username"]) + ".db")
+
+
+def ensure_database(user: Optional[Dict[str, Any]] = None) -> None:
     schema = load_schema()
     if not schema["tables"]:
         return
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(str(DB_PATH))
+    db_path = viewer_db_path(user) if user else DB_PATH
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(str(db_path))
     try:
         connection.execute("PRAGMA journal_mode = WAL")
         for name, spec in schema["tables"].items():
@@ -275,9 +382,10 @@ def validate_row(spec: Dict[str, Any], payload: Any, partial: bool) -> Dict[str,
     return row
 
 
-def connect() -> sqlite3.Connection:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(str(DB_PATH), timeout=5.0)
+def connect(user: Optional[Dict[str, Any]] = None) -> sqlite3.Connection:
+    db_path = viewer_db_path(user) if user else DB_PATH
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(str(db_path), timeout=5.0)
     connection.row_factory = sqlite3.Row
     return connection
 
@@ -286,17 +394,89 @@ def connect() -> sqlite3.Connection:
 # API
 # --------------------------------------------------------------------------- #
 @app.get("/api/me")
-def me() -> Dict[str, Any]:
-    """A standalone copy has no platform session: report the local viewer."""
+def me(request: Request) -> Dict[str, Any]:
+    """The signed-in user when auth is on; otherwise the local single viewer."""
+    user = current_user(request)
+    if AUTH_REQUIRED and user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    current = load_schema()
     return {{
         "id": None,
-        "username": "local",
-        "is_admin": True,
-        "viewer": "local",
-        "data_scope": load_schema()["scope"],
-        "has_backend": bool(load_schema()["tables"]),
+        "username": user["username"] if user else "local",
+        "is_admin": bool(user["is_admin"]) if user else True,
+        "authenticated": bool(user and user.get("authenticated")),
+        "viewer": "shared" if current["scope"] == "shared" else (user["username"] if user else "local"),
+        "data_scope": current["scope"],
+        "has_backend": bool(current["tables"]),
+        "auth_required": AUTH_REQUIRED,
         "app": {{"owner": EXPORTED_FROM, "slug": APP_SLUG, "title": APP_TITLE}},
     }}
+
+
+@app.post("/api/auth/register", status_code=201)
+def auth_register(payload: Dict[str, Any] = Body(...), response: Response = None) -> Dict[str, Any]:
+    """Create an account and start a session (only when auth is enabled)."""
+    if not AUTH_REQUIRED:
+        raise HTTPException(status_code=404, detail="This app does not use accounts.")
+    username = str(payload.get("username") or "").strip()
+    password = str(payload.get("password") or "")
+    if len(username) < 3 or len(username) > 60 or not re.match(r"^[A-Za-z0-9_.-]+$", username):
+        raise HTTPException(status_code=400, detail="Username must be 3-60 characters (letters, digits, _ . -).")
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
+    connection = _auth_db()
+    try:
+        if connection.execute("SELECT 1 FROM users WHERE username = ?", [username]).fetchone():
+            raise HTTPException(status_code=409, detail="That username is already taken.")
+        is_admin = 1 if not connection.execute("SELECT 1 FROM users LIMIT 1").fetchone() else 0
+        connection.execute(
+            "INSERT INTO users (username, pw_hash, is_admin) VALUES (?, ?, ?)",
+            [username, _hash_password(password, os.urandom(16)), is_admin],
+        )
+        token = secrets.token_urlsafe(32)
+        connection.execute("INSERT INTO sessions (token, username) VALUES (?, ?)", [token, username])
+        connection.commit()
+    finally:
+        connection.close()
+    if response is not None:
+        response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", path="/")
+    return {{"username": username, "is_admin": bool(is_admin), "authenticated": True}}
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: Dict[str, Any] = Body(...), response: Response = None) -> Dict[str, Any]:
+    if not AUTH_REQUIRED:
+        raise HTTPException(status_code=404, detail="This app does not use accounts.")
+    username = str(payload.get("username") or "").strip()
+    password = str(payload.get("password") or "")
+    connection = _auth_db()
+    try:
+        row = connection.execute("SELECT pw_hash, is_admin FROM users WHERE username = ?", [username]).fetchone()
+        if not row or not _verify_password(password, row["pw_hash"]):
+            raise HTTPException(status_code=401, detail="Invalid username or password.")
+        token = secrets.token_urlsafe(32)
+        connection.execute("INSERT INTO sessions (token, username) VALUES (?, ?)", [token, username])
+        connection.commit()
+    finally:
+        connection.close()
+    if response is not None:
+        response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", path="/")
+    return {{"username": username, "is_admin": bool(row["is_admin"]), "authenticated": True}}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response = None) -> Dict[str, Any]:
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        connection = _auth_db()
+        try:
+            connection.execute("DELETE FROM sessions WHERE token = ?", [token])
+            connection.commit()
+        finally:
+            connection.close()
+    if response is not None:
+        response.delete_cookie(SESSION_COOKIE, path="/")
+    return {{"ok": True}}
 
 
 @app.get("/api/schema")
@@ -314,20 +494,22 @@ def schema() -> Dict[str, Any]:
 
 @app.get("/api/tables/{{table}}")
 def list_rows(
+    request: Request,
     table: str,
     limit: int = Query(default=100, ge=1, le=MAX_ROWS),
     offset: int = Query(default=0, ge=0),
     order: Optional[str] = None,
     desc: bool = True,
 ) -> Dict[str, Any]:
+    user = require_user(request)
     spec = table_spec(table)
     order_column = order or "id"
     allowed = set(declared_columns(spec)) | {{"id", "created_at", "updated_at", "created_by"}}
     if order_column not in allowed:
         raise HTTPException(status_code=400, detail=f"Cannot order by '{{order_column}}'.")
-    ensure_database()
+    ensure_database(user)
     direction = "DESC" if desc else "ASC"
-    connection = connect()
+    connection = connect(user)
     try:
         total = connection.execute(f"SELECT COUNT(*) FROM {{quote(table)}}").fetchone()[0]
         cursor = connection.execute(
@@ -341,12 +523,15 @@ def list_rows(
 
 
 @app.post("/api/tables/{{table}}", status_code=201)
-def create_row(table: str, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+def create_row(request: Request, table: str, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    user = require_user(request)
     spec = table_spec(table)
     row = validate_row(spec, payload, partial=False)
-    ensure_database()
+    if SCOPE == "shared":
+        row["created_by"] = user["username"]
+    ensure_database(user)
     columns = list(row)
-    connection = connect()
+    connection = connect(user)
     try:
         cursor = connection.execute(
             f"INSERT INTO {{quote(table)}} ({{', '.join(quote(c) for c in columns)}}) "
@@ -363,10 +548,11 @@ def create_row(table: str, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any
 
 
 @app.get("/api/tables/{{table}}/{{row_id}}")
-def get_row(table: str, row_id: int) -> Dict[str, Any]:
+def get_row(request: Request, table: str, row_id: int) -> Dict[str, Any]:
+    user = require_user(request)
     table_spec(table)
-    ensure_database()
-    connection = connect()
+    ensure_database(user)
+    connection = connect(user)
     try:
         row = connection.execute(f"SELECT * FROM {{quote(table)}} WHERE id = ?", [row_id]).fetchone()
     finally:
@@ -377,12 +563,13 @@ def get_row(table: str, row_id: int) -> Dict[str, Any]:
 
 
 @app.patch("/api/tables/{{table}}/{{row_id}}")
-def update_row(table: str, row_id: int, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+def update_row(request: Request, table: str, row_id: int, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    user = require_user(request)
     spec = table_spec(table)
     row = validate_row(spec, payload, partial=True)
-    ensure_database()
+    ensure_database(user)
     assignments = ", ".join(f"{{quote(c)}} = ?" for c in row)
-    connection = connect()
+    connection = connect(user)
     try:
         cursor = connection.execute(
             f"UPDATE {{quote(table)}} SET {{assignments}}, "
@@ -399,10 +586,11 @@ def update_row(table: str, row_id: int, payload: Dict[str, Any] = Body(...)) -> 
 
 
 @app.delete("/api/tables/{{table}}/{{row_id}}")
-def delete_row(table: str, row_id: int) -> Dict[str, Any]:
+def delete_row(request: Request, table: str, row_id: int) -> Dict[str, Any]:
+    user = require_user(request)
     table_spec(table)
-    ensure_database()
-    connection = connect()
+    ensure_database(user)
+    connection = connect(user)
     try:
         cursor = connection.execute(f"DELETE FROM {{quote(table)}} WHERE id = ?", [row_id])
         connection.commit()
@@ -414,18 +602,20 @@ def delete_row(table: str, row_id: int) -> Dict[str, Any]:
 
 
 @app.post("/api/query")
-def run_query(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+def run_query(request: Request, payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
     """Read-only SELECT only, enforced the same way as the hosted service."""
+    user = require_user(request)
+    db_path = viewer_db_path(user)
     statement = str(payload.get("sql") or "").strip().rstrip(";").strip()
     if not statement or not re.match(r"^(select|with)\\b", statement, re.IGNORECASE):
         raise HTTPException(status_code=400, detail="Only SELECT queries are allowed.")
     params = payload.get("params") or []
     if not isinstance(params, list):
         raise HTTPException(status_code=400, detail="'params' must be a list.")
-    if not DB_PATH.is_file():
+    if not db_path.is_file():
         raise HTTPException(status_code=404, detail="This app has no data yet.")
 
-    uri = DB_PATH.resolve().as_uri() + "?mode=ro"
+    uri = db_path.resolve().as_uri() + "?mode=ro"
     allowed = {{sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
                getattr(sqlite3, "SQLITE_RECURSIVE", 33)}}
     connection = sqlite3.connect(uri, uri=True, timeout=5.0)
@@ -485,6 +675,18 @@ def powers_text(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
         "max_tokens": payload.get("maxTokens") or payload.get("max_tokens") or 1024,
     }}
     return _proxy_json(_require_powers() + "/text", body)
+
+
+@app.post("/api/powers/vision")
+def powers_vision(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any]:
+    body = {{
+        "prompt": str(payload.get("prompt") or ""),
+        "images": payload.get("images") or ([] if not payload.get("image") else [payload.get("image")]),
+        "system_prompt": payload.get("systemPrompt") or payload.get("system_prompt"),
+        "temperature": payload.get("temperature", 0.4),
+        "max_tokens": payload.get("maxTokens") or payload.get("max_tokens") or 1024,
+    }}
+    return _proxy_json(_require_powers() + "/vision", body)
 
 
 @app.post("/api/powers/image")
@@ -646,7 +848,19 @@ SDK_JS = r"""
     me: function (force) {{ if (!cachedMe || force) {{ cachedMe = request("GET", "/me"); }} return cachedMe; }},
     schema: function () {{ return request("GET", "/schema"); }},
     table: table,
-    query: function (sql, params) {{ return request("POST", "/query", {{ sql: sql, params: params || [] }}); }}
+    query: function (sql, params) {{ return request("POST", "/query", {{ sql: sql, params: params || [] }}); }},
+    // Account helpers (only meaningful when the app declares auth required).
+    register: function (username, password) {{
+      return request("POST", "/auth/register", {{ username: username, password: password }})
+        .then(function (u) {{ cachedMe = null; return u; }});
+    }},
+    login: function (username, password) {{
+      return request("POST", "/auth/login", {{ username: username, password: password }})
+        .then(function (u) {{ cachedMe = null; return u; }});
+    }},
+    logout: function () {{
+      return request("POST", "/auth/logout", {{}}).then(function (r) {{ cachedMe = null; return r; }});
+    }}
   }};
   // ---- LOLLMS powers: same surface as the hosted studio ----------------
   // The generated server proxies to a LoLLMs instance, so the app calls the
@@ -683,11 +897,29 @@ SDK_JS = r"""
       return response.blob();
     }});
   }}
+  function powersVision(prompt, options) {{
+    options = options || {{}};
+    var images = options.images || (options.image ? [options.image] : []);
+    return request("POST", "/powers/vision", {{
+      prompt: prompt,
+      images: images,
+      systemPrompt: options.systemPrompt,
+      temperature: options.temperature,
+      maxTokens: options.maxTokens
+    }}).then(function (r) {{ return r.text; }});
+  }}
   function powersReady() {{ return request("GET", "/powers"); }}
 
   window.lollmsPowers = {{
     status: powersReady,
     text: function (options) {{ return powersText(options).then(function (r) {{ return r.text; }}); }},
+    vision: powersVision,
+    visionStream: function (prompt, options, onDelta) {{
+      return powersVision(prompt, options).then(function (text) {{
+        if (typeof onDelta === "function" && text) {{ onDelta(text); }}
+        return text;
+      }});
+    }},
     image: function (options) {{ return powersImage(options); }},
     speech: powersSpeech,
     // A standalone copy has no per-user datastores to read.
@@ -701,7 +933,10 @@ SDK_JS = r"""
 
 @app.on_event("startup")
 def _startup() -> None:
-    ensure_database()
+    if AUTH_REQUIRED:
+        _auth_db().close()
+    if SCOPE == "shared" or not AUTH_REQUIRED:
+        ensure_database()
 
 
 if __name__ == "__main__":
@@ -745,12 +980,29 @@ await appDB.schema();
 await appDB.query('SELECT COUNT(*) FROM notes');
 ```
 
-This standalone copy has no platform session, so `appDB.me()` reports a local
-single user. Writes go to `data/app.db`; `/api/query` is read-only.
+`/api/query` is read-only. When the app does not declare accounts,
+`appDB.me()` reports a single local viewer and writes go to `data/app.db`.
+
+## Accounts & multi-user
+
+If `app.backend.json` declares `"auth": "required"` (or `"auth": {{"required": true}}`),
+the server ships a built-in account system (zero extra dependencies:
+
+* `POST /api/auth/register` — create an account (first user is admin), starts a session.
+* `POST /api/auth/login` / `POST /api/auth/logout` — session cookie (`app_session`,
+  HttpOnly, SameSite=Lax). Passwords are salted + PBKDF2-SHA256 hashed.
+* `appDB.register(username, password)`, `appDB.login(...)`, `appDB.logout()` in the SDK.
+
+Data scoping mirrors the platform (`app.backend.json` `scope`):
+
+* `"scope": "user"` (default) — each account gets its own database at
+  `data/users/<username>.db`; one user can never see another's rows.
+* `"scope": "shared"` — one database at `data/app.db`; every row carries
+  `created_by` (the authoring username).
 
 ## Notes
 
-* Only `fastapi` and `uvicorn` are required â€” no LoLLMs installation.
+* Only `fastapi` and `uvicorn` are required ǽ�'��?? no LoLLMs installation.
 * Per-user data is intentionally **not** exported.
 """
 

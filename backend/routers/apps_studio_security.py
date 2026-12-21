@@ -129,7 +129,7 @@ def enforce_power_rate_limit(viewer: str, owner: str, slug: str, power: str) -> 
 
 def enforce_data_rate_limit(viewer: str, owner: str, slug: str, kind: str = "read") -> None:
     """Raise 429 when this viewer is hammering the app's data service."""
-    defaults = {"read": (120, 60), "write": (60, 60), "query": (30, 60)}
+    defaults = {"read": (120, 60), "write": (60, 60), "query": (30, 60), "realtime": (240, 60)}
     max_requests, window = defaults.get(kind, (120, 60))
     max_requests = _limit(f"apps_studio_data_{kind}_max_requests", max_requests)
     window = _limit(f"apps_studio_data_{kind}_window_seconds", window)

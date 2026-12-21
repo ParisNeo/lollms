@@ -417,7 +417,15 @@ const filteredModels = computed(() => {
     if (isSmartRouter.value) return [];
     if (!Array.isArray(models.value)) return [];
     const aliasedKeys = new Set(configuredAliases.value.map(a => a.original_model_name));
-    const unaliased = models.value.filter(m => m && !aliasedKeys.has(m.original_model_name));
+    // Also treat a model as profiled when any profile entry targets it through
+    // its engine ``model_name`` (a custom-named profile whose dict key differs).
+    for (const a of configuredAliases.value) {
+        if (a?.alias?.model_name) aliasedKeys.add(a.alias.model_name);
+        if (a?.alias?.original_model_name) aliasedKeys.add(a.alias.original_model_name);
+    }
+    const unaliased = models.value.filter(
+        (m) => m && !(typeof m === 'object' && m.alias) && !aliasedKeys.has(m.original_model_name)
+    );
 
     if (!searchTerm.value) return unaliased;
     const lowerSearch = searchTerm.value.toLowerCase();

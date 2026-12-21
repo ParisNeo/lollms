@@ -23,17 +23,20 @@ DEFAULT_HELP_CONTENT = {
     "help_index.md": """# LoLLMs Help Center
 Welcome to the Documentation Portal. LoLLMs is a multi-modal AI orchestration platform.
 
-### 🚀 Getting Started
+###  Getting Started
 *   [**Beginner's Guide**](level_0_beginner.md) - The basics of chatting and basic settings.
 *   [**Understanding Personalities**](level_0_beginner.md#personalities) - How to use AI personas.
 
-### 🛠️ Core Features
+###  Apps Studio
+*   [**Apps Studio - Complete Guide**](apps_studio_guide.md) - Build apps with AI: templates, backend, AI powers, vision, multiplayer, export and publishing.
+
+###  Core Features
 *   [**Intermediate Guide**](level_2_intermediate.md) - RAG (Data Stores), Image Generation, and Social.
 
-### ⚡ Power Usage
+###  Power Usage
 *   [**Expert Guide**](level_4_expert.md) - For developers. Bindings, Models, and APIs.
 
-### 🛡️ Administration
+###  Administration
 *   [**Administrator Guide**](admin_specific_help.md) - Server management and security.
 """,
     "level_0_beginner.md": """# Beginner's Guide to LoLLMs
@@ -54,6 +57,50 @@ Ask the AI to "Draw a picture of..." if a TTI engine is configured.
 Increase Context Size in Settings > Bindings to remember longer chats.
 ## 2. API Access
 LoLLMs is OpenAI-compatible. Use your API Key at `http://[IP]:9642/v1`.
+""",
+    "apps_studio_guide.md": """# Apps Studio - Complete Guide
+
+Apps Studio turns a plain-language description into a real multi-file web app: live
+preview, SQLite backend, AI powers (text, vision, image, speech, RAG), multiplayer,
+and one-click export. You chat with the Companion and it writes the code.
+
+## 1. Create your first app
+Click + in the left panel, pick a Foundation (template), tick build Features, and confirm.
+The app opens in Companion + UI (chat on the left, live app on the right).
+
+## 2. The workspace
+Top bar: Companion, Open App, Export, Share, Test, Full Page, Publish, Refresh, ? Guide.
+Panes: Editor, Preview, Companion, Companion + UI.
+
+## 3. Backend: app.backend.json + appDB
+Declare tables in app.backend.json, then use window.appDB:
+  appDB.me(), appDB.table('notes').list()/create()/update()/remove(), appDB.query(sql)
+scope: \"user\" (private per viewer) or \"shared\" (one dataset, rows carry created_by).
+auth: \"required\" = the app needs its own accounts (studio uses appDB.me(); exports ship login).
+
+## 4. Platform powers (window.lollmsPowers)
+text, vision (images / webcam frames), image, speech, transcribe, rag, video, music.
+Live vision: getUserMedia -> canvas.toDataURL -> lollmsPowers.vision(prompt, { images: [frame] }).
+visionStream(prompt, options, onDelta) streams tokens where supported.
+
+## 5. Multiplayer
+WebSocket /api/apps-studio/rt/OWNER/SLUG/ws?room=ID - server sets identity in each frame.
+
+## 6. Publishing and sharing
+Publish adds the app to the app menu; Share (owner) grants a friend read-only use with
+per-viewer data; Zoo apps are usable by all but editable by admins only.
+
+## 7. Export
+Targets: FastAPI (default), Node.js, PHP, WordPress plugin. Every export runs without
+LoLLMs and keeps the window.appDB contract. Set LOLLMS_URL/LOLLMS_TOKEN to proxy AI powers.
+\"auth\": \"required\" makes FastAPI/Node/PHP ship a built-in register/login system;
+WordPress uses native WP users.
+
+## 8. Troubleshooting
+Blank preview -> ask the Companion to read the console or click Refresh.
+Power disabled -> enable it in the app's Design/Settings tab.
+Vision rejected -> bind a vision-capable model.
+Export has no model powers -> set LOLLMS_URL and LOLLMS_TOKEN.
 """,
     "admin_specific_help.md": """# Administrator Guide
 ## 1. Dashboard
@@ -132,7 +179,7 @@ async def search_help_topics(
     current_user: UserAuthDetails = Depends(get_current_active_user)
 ):
     results = [f"# Search Results: {query}\n"]
-    searchable = ["level_0_beginner.md", "level_2_intermediate.md", "level_4_expert.md"]
+    searchable = ["level_0_beginner.md", "level_2_intermediate.md", "level_4_expert.md", "apps_studio_guide.md"]
     if current_user.is_admin: searchable.append("admin_specific_help.md")
 
     found = False

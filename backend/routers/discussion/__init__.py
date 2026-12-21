@@ -289,8 +289,12 @@ def build_discussions_router():
                         or f"Discussion {disc_id[:8]}"
                     )
 
+                    # `disc_data` is the summary row from `list_discussions()` and
+                    # carries NO metadata column. Inject the real metadata we read
+                    # above so the serializer can populate promoted fields
+                    # (rag_datastore_ids, active_tools) and `discussion_metadata`.
                     info = _serialize_discussion_summary(
-                        disc_data,
+                        {**disc_data, 'discussion_metadata': metadata},
                         title=resolved_title,
                         is_starred=(disc_id in starred_ids),
                         permission_level="shared_by_me" if is_shared_by_me else None,

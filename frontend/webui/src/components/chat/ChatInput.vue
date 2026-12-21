@@ -6,6 +6,7 @@ import CodeMirrorEditor from '../ui/CodeMirrorComponent/index.vue';
 import { useDiscussionsStore } from '../../stores/discussions';
 import { useDataStore } from '../../stores/data';
 import { useUiStore } from '../../stores/ui';
+import { buildContextParts } from '../../services/contextStatusParts';
 import { useAuthStore } from '../../stores/auth';
 import { useTasksStore } from '../../stores/tasks';
 import { usePromptsStore } from '../../stores/prompts';
@@ -43,6 +44,8 @@ import IconSquares2x2 from '../../assets/icons/IconSquares2x2.vue';
 import IconCircle from '../../assets/icons/IconCircle.vue';
 import IconEye from '../../assets/icons/IconEye.vue';
 import IconEyeOff from '../../assets/icons/IconEyeOff.vue';
+import IconShieldCheck from '../../assets/icons/IconShieldCheck.vue';
+import ArtefactChipMenu from '../ui/ArtefactChipMenu.vue';
 import IconInfo from '../../assets/icons/IconInfo.vue';
 import IconWeb from '../../assets/icons/ui/IconWeb.vue';
 import IconServer from '../../assets/icons/IconServer.vue';
@@ -641,6 +644,40 @@ watch(user, (newUser) => {
 
 const attachedFiles = computed(() => activeDiscussionArtefacts.value || []);
 
+// Per-artefact version the user explicitly picked (title -> version). Persisted
+// across recomputes so a refresh of the artefact list never resets the choice.
+const selectedVersionsByTitle = ref({});
+
+// Visibility tiers of the artefact context state machine (mirrors the backend
+// ArtefactVisibility enum used by lollms_client).
+const ARTEFACT_VISIBILITY_LEVELS = [
+    { value: 'FULL',            label: 'Full',     hint: 'Full content is injected into the context.',               icon: IconEye,         activeClass: 'border-blue-500 bg-blue-50 text-blue-700 dark:border-blue-900/30' },
+    { value: 'METADATA',        label: 'Metadata', hint: 'Only descriptors (columns, size, schema) are injected.',     icon: IconShieldCheck, activeClass: 'border-teal-500 bg-teal-50 text-teal-700 dark:border-teal-900/30' },
+    { value: 'TREE_UNLOCKABLE', label: 'In tree',  hint: 'Not injected but visible in the workspace tree.',            icon: IconCircle,      activeClass: 'border-amber-500 bg-amber-50 text-amber-700 dark:border-amber-900/30' },
+    { value: 'TREE_LOCKED',     label: 'Locked',   hint: 'Excluded from active context and locked.',                   icon: IconLock,        activeClass: 'border-violet-500 bg-violet-50 text-violet-700 dark:border-violet-900/30' },
+    { value: 'HIDDEN',          label: 'Hidden',   hint: 'Hidden from the workspace tree entirely.',                   icon: IconEyeOff,      activeClass: 'border-gray-400 bg-gray-100 text-gray-600 dark:border-gray-700' },
+];
+const visibilityMeta = (value) =>
+    ARTEFACT_VISIBILITY_LEVELS.find(l => l.value === String(value || '').toUpperCase()) || ARTEFACT_VISIBILITY_LEVELS[2];
+
+// Last known explicit tier per artefact title. A payload that omits the
+// `visibility` field (e.g. a partial sync) must never silently flip the chip
+// back to FULL — we remember what the user chose.
+const visibilityMemoryByTitle = ref({});
+
+// Visibility of an artefact record: prefer the explicit tier, then the last
+// remembered tier, and only then fall back to the loaded flag.
+const artefactVisibility = (file) => {
+    const explicit = String(file?.visibility || '').toUpperCase();
+    if (ARTEFACT_VISIBILITY_LEVELS.some(l => l.value === explicit)) {
+        if (file?.title) visibilityMemoryByTitle.value[file.title] = explicit;
+        return explicit;
+    }
+    const remembered = visibilityMemoryByTitle.value[file?.title];
+    if (remembered && ARTEFACT_VISIBILITY_LEVELS.some(l => l.value === remembered)) return remembered;
+    return file?.is_loaded ? 'FULL' : 'TREE_UNLOCKABLE';
+};
+
 // Group artefacts by title, showing latest version by default with version selector
 const groupedAttachedFiles = computed(() => {
     const groups = {};
@@ -653,36 +690,51 @@ const groupedAttachedFiles = computed(() => {
                 artefact_type: file.artefact_type,
                 versions: [],
                 latest: null,
-                isAnyLoaded: false,
                 selectedVersion: file.version,
-                selectedFile: null
+                selectedFile: null,
+                visibility: artefactVisibility(file)
             };
         }
         groups[file.title].versions.push(file);
-        if (file.is_loaded) {
-            groups[file.title].isAnyLoaded = true;
-        }
     });
     
-    // Sort versions and determine latest
+    // Sort versions (highest first) and restore the pinned selection when valid
     Object.values(groups).forEach(group => {
-        // Sort by version desc (highest first)
         group.versions.sort((a, b) => b.version - a.version);
         group.latest = group.versions[0];
-        // Default to latest version selected
-        group.selectedVersion = group.latest.version;
-        group.selectedFile = group.latest;
+        const pinned = selectedVersionsByTitle.value[group.title];
+        const pinnedFile = pinned != null ? group.versions.find(v => v.version === pinned) : null;
+        group.selectedFile = pinnedFile || group.latest;
+        group.selectedVersion = group.selectedFile.version;
+        group.visibility = artefactVisibility(group.selectedFile);
     });
     
     return Object.values(groups);
 });
 
 function onVersionSelect(title, version) {
-    const group = groupedAttachedFiles.value.find(g => g.title === title);
-    if (group) {
-        group.selectedVersion = parseInt(version);
-        group.selectedFile = group.versions.find(v => v.version === parseInt(version));
+    const parsed = parseInt(version, 10);
+    if (Number.isFinite(parsed)) {
+        selectedVersionsByTitle.value = { ...selectedVersionsByTitle.value, [title]: parsed };
     }
+}
+
+// Options for the themed version popover of a grouped artefact chip.
+const versionMenuItems = (group) =>
+    group.versions.map(v => ({
+        value: v.version,
+        label: v.version === group.latest.version ? `v${v.version} · latest` : `v${v.version}`,
+        hint: v.version === group.latest.version ? 'Latest version (active)' : `View version ${v.version}`,
+    }));
+
+async function setArtefactVisibility(group, visibility) {
+    if (!activeDiscussion.value || !group?.selectedFile) return;
+    await discussionsStore.updateArtefactVisibility({
+        discussionId: activeDiscussion.value.id,
+        artefactTitle: group.title,
+        visibility,
+        version: group.selectedFile.version,
+    });
 }
 
 const isSttActive = computed(() => {
@@ -739,53 +791,15 @@ const totalCurrentTokens = computed(() => {
 const getPercentage = (tokens) => maxTokens.value > 0 ? (tokens / maxTokens.value) * 100 : 0;
 
 const contextParts = computed(() => {
-    if (!activeDiscussionContextStatus.value) return [];
-    
-    const zones = activeDiscussionContextStatus.value.zones || {};
-    const sys = zones.system_context?.breakdown || {};
-    const history = zones.message_history?.breakdown || {};
-    const globalImages = zones.discussion_images?.tokens || 0;
-    
-    const parts = [];
-
-    // 1. Directives (Indigo): System Prompt + Pruning Summaries
-    const directiveTokens = (sys.system_prompt?.tokens || 0) + (sys.pruning_summary?.tokens || 0);
-    if (directiveTokens > 0) parts.push({ label: 'Directives', value: directiveTokens, colorClass: 'bg-indigo-600' });
-
-    // 2. Memory (Teal): Long-term facts
-    const memoryTokens = sys.memory?.tokens || 0;
-    if (memoryTokens > 0) parts.push({ label: 'Memory Bank', value: memoryTokens, colorClass: 'bg-teal-500' });
-
-    // 3. Dynamic Data Zones (Amber): User Prefs + Discussion Zone + Personality data
-    const zoneTokens = (sys.user_data_zone?.tokens || 0) + (sys.discussion_data_zone?.tokens || 0) + (sys.personality_data_zone?.tokens || 0);
-    if (zoneTokens > 0) parts.push({ label: 'Context Zones', value: zoneTokens, colorClass: 'bg-amber-500' });
-
-    // 4. Workspace Artefacts (Blue): Active documents in workspace
-    // Zones expose artefacts at TOP-LEVEL zones.artefacts, not inside system_context.breakdown.
-    // Try both: zones.artefacts.tokens (correct path) and sys.artefacts (defensive legacy fallback).
-    const artefactTokens =
-        (zones.artefacts?.tokens ?? null) ??
-        (zones.loaded_artefacts?.tokens ?? null) ??
-        (sys.artefacts?.tokens ?? null) ??
-        0;
-    if (artefactTokens > 0) parts.push({ label: 'Workspace Files', value: artefactTokens, colorClass: 'bg-blue-600' });
-
-    // 5. Message Text History (Emerald): Previous conversation text
-    const historyTextTokens = history.text_tokens || 0;
-    if (historyTextTokens > 0) parts.push({ label: 'Conversation History', value: historyTextTokens, colorClass: 'bg-emerald-600' });
-
-    // 6. All Images (Rose): Message attachments + Global images
-    const totalImageTokens = (history.image_tokens || 0) + globalImages;
-    if (totalImageTokens > 0) parts.push({ label: 'Visual Data', value: totalImageTokens, colorClass: 'bg-rose-500' });
-
-    // 7. Agentic Scratchpad (Slate): Plan and thoughts
-    const scratchpadTokens = sys.scratchpad?.tokens || 0;
-    if (scratchpadTokens > 0) parts.push({ label: 'Agent Scratchpad', value: scratchpadTokens, colorClass: 'bg-slate-500' });
-
-    // 8. Live User Input (Violet): The text you are currently typing
-    if (inputTokenCount.value > 0) parts.push({ label: 'Current Message Draft', value: inputTokenCount.value, colorClass: 'bg-violet-600' });
-
-    return parts;
+    // Colour/segment mapping is shared with ContextViewModal via
+    // buildContextParts so the bar and the diagnostic modal can never drift.
+    return buildContextParts(activeDiscussionContextStatus.value, {
+        draftTokens: inputTokenCount.value,
+    }).map(part => ({
+        label: part.label,
+        value: part.val,
+        colorClass: part.color,
+    }));
 });
 
 const totalPercentage = computed(() => getPercentage(totalCurrentTokens.value));
@@ -1658,22 +1672,6 @@ async function handleExecuteGroup(group) {
     }
 }
 
-async function toggleArtefactLoad(file) { 
-    if (!activeDiscussion.value) return; 
-    if (file.is_loaded) 
-        await discussionsStore.unloadArtefactFromContext({ 
-            discussionId: activeDiscussion.value.id, 
-            artefactTitle: file.title, 
-            version: file.version,
-            artefactType: file.artefact_type
-        }); 
-    else 
-        await discussionsStore.loadArtefactToContext({ 
-            discussionId: activeDiscussion.value.id, 
-            artefactTitle: file.title, 
-            version: file.version 
-        }); 
-}
 async function removeArtefact(file) { 
     if (!activeDiscussion.value) return; 
     const confirmed = await uiStore.showConfirmation({ 
@@ -2018,15 +2016,9 @@ onUnmounted(() => {
                 <div v-for="group in groupedAttachedFiles" :key="group.title"
                      draggable="true"
                      @dragstart="$event.dataTransfer.setData('text/lollms-artefact-title', group.title)"
-                     class="flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] font-bold border-2 transition-all duration-200 shadow-sm group/file cursor-grab active:cursor-grabbing hover:scale-[1.02]"
-                     :class="[
-                        group.isAnyLoaded
-                            ? (group.artefact_type === 'note' ? 'border-amber-500 bg-amber-50 text-amber-700 dark:border-amber-900/30' : 
-                               group.artefact_type === 'skill' ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:border-emerald-900/30' :
-                               'border-blue-500 bg-blue-50 text-blue-700 dark:border-blue-900/30')
-                            : 'border-gray-300 bg-gray-50 dark:bg-gray-800 text-gray-400 opacity-50'
-                     ]"
-                     :title="`Drag to green RAG database chip to vectorize, or click title to open workspace`">
+                     class="artefact-chip flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] font-bold border-2 transition-all duration-200 shadow-sm group/file cursor-grab active:cursor-grabbing hover:scale-[1.02]"
+                     :class="visibilityMeta(group.visibility).activeClass"
+                     :title="`${visibilityMeta(group.visibility).hint} Drag to a green RAG database chip to vectorize, or click the title to open the workspace.`">
                     
                     <!-- Thumbnail for image artefacts, generic icon otherwise -->
                     <img v-if="isGroupImage(group) && artefactThumbnails[getThumbnailCacheKey(group)]"
@@ -2048,20 +2040,18 @@ onUnmounted(() => {
                         {{ group.title }}
                     </span>
 
-                    <!-- Version Selector (if multiple versions) -->
-                    <div v-if="group.versions.length > 1" class="relative flex items-center">
-                        <select 
-                            v-model="group.selectedVersion"
-                            @click.stop
-                            @change="onVersionSelect(group.title, $event.target.value)"
-                            class="bg-transparent border-none text-[9px] font-mono font-bold text-inherit focus:ring-0 p-0 pr-3 cursor-pointer opacity-80 hover:opacity-100 appearance-none"
-                        >
-                            <option v-for="v in group.versions" :key="v.version" :value="v.version" class="text-gray-800 dark:text-gray-200">
-                                v{{ v.version }}
-                            </option>
-                        </select>
-                        <span class="text-[8px] pointer-events-none opacity-60 ml-0.5 -mr-0.5">▼</span>
-                    </div>
+                    <!-- Version Selector (if multiple versions): themed popover, pins the pick -->
+                    <ArtefactChipMenu
+                        v-if="group.versions.length > 1"
+                        :items="versionMenuItems(group)"
+                        :model-value="group.selectedVersion"
+                        :title="group.selectedVersion === group.latest.version ? 'Latest version (active)' : `Viewing v${group.selectedVersion} (latest is v${group.latest.version})`"
+                        aria-label="Artefact version"
+                        @select="onVersionSelect(group.title, $event)"
+                    >
+                        <span class="text-[9px] font-mono font-bold opacity-80">v{{ group.selectedVersion }}</span>
+                        <span v-if="group.selectedVersion !== group.latest.version" class="ml-1 px-1 rounded text-[8px] font-black uppercase tracking-wider bg-amber-200 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200" title="You are viewing an older version; the latest is available">pinned</span>
+                    </ArtefactChipMenu>
                     <span v-else class="text-[9px] font-mono opacity-60">v{{ group.latest.version }}</span>
 
                     <div class="h-3 w-px bg-gray-300 dark:bg-gray-600 mx-1"></div>
@@ -2071,11 +2061,18 @@ onUnmounted(() => {
                         <IconPlayCircle class="w-4 h-4" />
                     </button>
 
-                    <!-- Load/Unload Toggle (applies to selected version) -->
-                    <button v-if="!isSavedLibraryItem" @click.stop="toggleArtefactLoad(group.selectedFile || group.latest)" :title="(group.selectedFile || group.latest).is_loaded ? 'Exclude from context' : 'Include in context'" class="cursor-pointer hover:scale-110 transition-transform">
-                        <IconCheckCircle v-if="(group.selectedFile || group.latest).is_loaded" class="w-4 h-4 text-green-500"/>
-                        <IconCircle v-else class="w-4 h-4" />
-                    </button>
+                    <!-- Visibility selector: FULL / METADATA / TREE_UNLOCKABLE / LOCKED / HIDDEN -->
+                    <ArtefactChipMenu
+                        v-if="!isSavedLibraryItem"
+                        :items="ARTEFACT_VISIBILITY_LEVELS"
+                        :model-value="group.visibility"
+                        :title="visibilityMeta(group.visibility).hint"
+                        aria-label="Artefact context visibility"
+                        @select="setArtefactVisibility(group, $event)"
+                    >
+                        <component :is="visibilityMeta(group.visibility).icon" class="w-3.5 h-3.5 shrink-0 opacity-80" />
+                        <span class="text-[9px] font-bold">{{ visibilityMeta(group.visibility).label }}</span>
+                    </ArtefactChipMenu>
 
                     <!-- Remove Button -->
                     <button @click.stop="removeArtefact(group.latest)" class="cursor-pointer text-gray-400 hover:text-red-500 transition-colors ml-1" title="Permanently delete">

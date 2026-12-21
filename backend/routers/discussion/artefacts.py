@@ -451,6 +451,78 @@ async def _resolve_asset_user(request: Request) -> UserAuthDetails:
     return user
 
 
+def _force_persist_artefact_metadata(discussion) -> None:
+    """Persist artefact metadata after an in-place visibility change.
+
+    lollms_client's ``ArtefactManager._save_all()`` short-circuits when handed
+    the very list object already stored in ``discussion.metadata['_artefacts']``
+    (``current is to_persist``), which is exactly what ``set_visibility()``
+    passes (it mutates the stored list in place). The change then only lives in
+    memory and is lost on the next reload. Re-assigning a fresh list makes the
+    SQLAlchemy JSON column dirty so ``commit()`` actually writes it.
+    """
+    meta = dict(getattr(discussion, 'metadata', None) or {})
+    arts = meta.get('_artefacts')
+    if isinstance(arts, list):
+        meta['_artefacts'] = [dict(a) if isinstance(a, dict) else a for a in arts]
+        discussion.metadata = meta
+    if hasattr(discussion, 'touch'):
+        discussion.touch()
+    discussion.commit()
+
+
+def _normalize_visibility(art: dict) -> str:
+    """Return the artefact visibility tier as a plain uppercase string.
+
+    The lollms_client record may expose it as an enum (``ArtefactVisibility``),
+    a plain string, or not at all (legacy records that only carry an
+    ``active``/``is_active`` flag). The UI needs an explicit tier, so we derive
+    one here rather than letting callers guess.
+    """
+    raw = art.get('visibility')
+    if raw is None:
+        raw = art.get('state')
+    name = getattr(raw, 'name', None) or (raw if isinstance(raw, str) else None)
+    if name:
+        normalized = str(name).strip().upper()
+        if normalized == 'LOCKED':
+            normalized = 'TREE_LOCKED'
+        if normalized in ('FULL', 'METADATA', 'TREE_UNLOCKABLE', 'TREE_LOCKED', 'HIDDEN', 'SINGLE_ROUND'):
+            return normalized
+    is_active = bool(art.get('active') or art.get('is_active'))
+    return 'FULL' if is_active else 'TREE_UNLOCKABLE'
+
+
+def sync_artefacts_preserving_visibility(discussion, titles=None) -> list:
+    """Materialise artefacts to the workspace WITHOUT touching visibility.
+
+    lollms_client's ``ArtefactManager.sync_to_workspace()`` is a pure
+    disk-heal by default since the upstream fix: the implicit ``activate()``
+    promotion is opt-in (``activate=True``) and ``_set_active()`` no longer
+    rewrites the visibility tier. We therefore simply call it with default
+    arguments — never ``activate=True`` — so the user's tier (TREE_UNLOCKABLE,
+    METADATA, TREE_LOCKED, HIDDEN, …) survives the per-turn sync.
+
+    Returns the list of synced titles.
+    """
+    art_store = getattr(discussion, 'artefacts', None)
+    if art_store is None or not hasattr(art_store, 'sync_to_workspace'):
+        return []
+
+    if titles is None:
+        titles = [a.get('title') for a in (art_store.list() or []) if isinstance(a, dict) and a.get('title')]
+    titles = [t for t in titles if t]
+
+    synced = []
+    for title in titles:
+        try:
+            art_store.sync_to_workspace(title)
+            synced.append(title)
+        except Exception as sync_ex:
+            print(f"[sync_artefacts_to_workspace] Failed to sync '{title}': {sync_ex}")
+    return synced
+
+
 def _map_artefact_for_ui(art: dict, discussion_id: str = None) -> dict:
     mapped = {k: v for k, v in art.items() if k not in ['content', 'images']}
     if 'discussion_id' not in mapped and discussion_id:
@@ -459,7 +531,11 @@ def _map_artefact_for_ui(art: dict, discussion_id: str = None) -> dict:
     if mapped_type in ('document', 'file') and _is_audio_filename(mapped.get('title', '')):
         mapped_type = 'audio'
     mapped['artefact_type'] = mapped_type
-    mapped['is_loaded'] = bool(art.get('active', False))
+    visibility = _normalize_visibility(art)
+    mapped['visibility'] = visibility
+    mapped['is_loaded'] = bool(
+        art.get('active') or art.get('is_active') or visibility == 'FULL'
+    )
     for date_key in ['created_at', 'updated_at']:
         if isinstance(mapped.get(date_key), datetime):
             mapped[date_key] = mapped[date_key].isoformat()
@@ -554,7 +630,7 @@ def build_artefacts_router(router: APIRouter):
             else:
                 print(f"INFO: Deleted last remaining version of '{decoded_title}'.")
 
-        discussion.commit()
+        _force_persist_artefact_metadata(discussion)
         return {"message": f"Version {version} deleted."}
 
     @router.delete("/{discussion_id}/artefacts/{artefact_title:path}/images/{index}")
@@ -883,10 +959,13 @@ def build_artefacts_router(router: APIRouter):
         try:
             # Resolves string visibility keys directly to the ArtefactVisibility enum
             from lollms_client.lollms_artefact import ArtefactVisibility
-            target_visibility = getattr(ArtefactVisibility, visibility.upper())
+            level = visibility.strip().upper()
+            if level == 'LOCKED':
+                level = 'TREE_LOCKED'
+            target_visibility = getattr(ArtefactVisibility, level)
 
             discussion.artefacts.set_visibility(decoded_title, target_visibility, version=version)
-            discussion.commit()
+            _force_persist_artefact_metadata(discussion)
 
             updated_record = discussion.get_artefact(title=decoded_title, version=version)
             return _map_artefact_for_ui(updated_record, discussion_id)
@@ -1152,7 +1231,7 @@ def build_artefacts_router(router: APIRouter):
             else:
                 discussion.artefacts.set_visibility(payload.title, ArtefactVisibility.TREE_UNLOCKABLE)
                 
-            discussion.commit()
+            _force_persist_artefact_metadata(discussion)
             artefacts = [
                 _map_artefact_for_ui(art, discussion_id)
                 for art in discussion.list_artefacts()
@@ -1314,7 +1393,7 @@ def build_artefacts_router(router: APIRouter):
             for art_info in all_artefacts_infos:
                 discussion.artefacts.set_visibility(art_info['title'], ArtefactVisibility.FULL, version=art_info['version'])
 
-            discussion.commit()
+            _force_persist_artefact_metadata(discussion)
             artefacts = [
                 _map_artefact_for_ui(art, discussion_id) 
                 for art in discussion.list_artefacts()
@@ -1348,7 +1427,7 @@ def build_artefacts_router(router: APIRouter):
                 pass
 
             discussion.artefacts.set_visibility(decoded_title, ArtefactVisibility.FULL, version=request.version)
-            discussion.commit()
+            _force_persist_artefact_metadata(discussion)
             
             artefacts = [
                 _map_artefact_for_ui(art, discussion_id)
@@ -1384,7 +1463,7 @@ def build_artefacts_router(router: APIRouter):
                 pass
 
             discussion.artefacts.set_visibility(decoded_title, ArtefactVisibility.TREE_UNLOCKABLE, version=request.version)
-            discussion.commit()
+            _force_persist_artefact_metadata(discussion)
             
             artefacts = [
                 _map_artefact_for_ui(art, discussion_id)
@@ -2583,7 +2662,7 @@ def build_artefacts_router(router: APIRouter):
         else:
             target_discussion.artefacts.set_visibility(decoded_title, ArtefactVisibility.FULL)
 
-        target_discussion.commit()
+        _force_persist_artefact_metadata(target_discussion)
 
         artefacts = [
             _map_artefact_for_ui(art, discussion_id)

@@ -3,6 +3,7 @@ import { ref, computed, watch, onMounted, nextTick, onUnmounted } from 'vue';
 import { parsedMarkdown as rawParsedMarkdown, getContentTokensWithMathProtection, isExternalSrc, TRANSPARENT_PIXEL } from '../../../services/markdownParser';
 import CodeBlock from './CodeBlock.vue';
 import ProcessingBlock from './ProcessingBlock.vue';
+import ThinkingBlock from './ThinkingBlock.vue';
 import MermaidViewer from '../../modals/InteractiveMermaid.vue';
 import StepDetail from '../../chat/StepDetail.vue';
 import InteractiveForm from '../../chat/InteractiveForm.vue';
@@ -504,15 +505,20 @@ function extractYouTubeEmbedInfo(input) {
     return null;
 }
 
+const INLINE_XML_TAG_CLASS = 'inline-xml-tag px-1 py-0.5 rounded font-mono text-xs bg-blue-100/80 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300 border border-blue-200 dark:border-blue-800/40';
+
+// Matches inline protocol tags (annotate, widgets, artefact_image, round, …) plus
+// the <end/> / <done/> control tags, so they get styled instead of leaked raw.
+const INLINE_XML_TAG_REGEX = /<\/?(?:annotate|edit_image|street_view|schedule_task|lollms_widget|lollms_building|lollms_form_anchor|lollms_working|artefact_image|owl|round)\b[^>]*>|<\/?(?:end|done)\s*\/?>/gi;
+
 const highlightInlineXmlTags = (text) => {
     if (!text) return '';
     const parts = text.split(/(`[^`\n]+`|```[\s\S]*?```)/g);
     return parts.map((part, index) => {
         if (index % 2 === 0) {
-            const xmlTagRegex = /<\/?(annotate|edit_image|street_view|schedule_task|lollms_widget|lollms_building|lollms_form_anchor|lollms_working|artefact_image|owl|round)\b[^>]*>/gi;
-            return part.replace(xmlTagRegex, (match) => {
+            return part.replace(INLINE_XML_TAG_REGEX, (match) => {
                 const escaped = match.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-                return `<code class="inline-xml-tag px-1 py-0.5 rounded font-mono text-xs bg-blue-100/80 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300 border border-blue-200 dark:border-blue-800/40">${escaped}</code>`;
+                return `<code class="${INLINE_XML_TAG_CLASS}">${escaped}</code>`;
             });
         }
         return part;
@@ -921,6 +927,19 @@ const parseSpecialBlock = (rawBlock, match = null) => {
         return { type: 'artefact_inline_image', src: inlineMatch[1], raw: rawBlock };
     }
 
+    // End/done control tag → renders as a discrete "end of turn" tile instead of
+    // leaking the raw markup into the transcript.
+    if (/^<\/?(?:end|done)\s*\/?>$/i.test(rawBlock.trim())) {
+        const isClosing = /^<\//.test(rawBlock.trim());
+        const tagName = rawBlock.trim().replace(/^<\/?|\/?>$/g, '').toLowerCase();
+        return {
+            type: 'end_tag',
+            tagName: tagName || 'end',
+            isClosing,
+            raw: rawBlock
+        };
+    }
+
     if (rawBlock.includes('<round')) {
         const idMatch = rawBlock.match(/id\s*=\s*["']([^"']*)["']/i);
         const roundId = idMatch ? idMatch[1] : '';
@@ -1123,7 +1142,8 @@ const getEventIcon = (eventType) => {
 };
 
 const messageParts = computed(() => {
-    const rawExplicitThoughts = (props.thoughts || props.metadata?.thoughts || props.metadata?.reasoning_content || '').trim();
+    const thoughtsSource = props.thoughts || props.metadata?.thoughts || props.metadata?.reasoning_content || '';
+    const rawExplicitThoughts = (Array.isArray(thoughtsSource) ? thoughtsSource.join('\n') : String(thoughtsSource)).trim();
     const hasForms = (props.forms && props.forms.length > 0) || (props.events && props.events.some(e => e.type === 'form_ready' || e.type === 46 || e.type === 'form'));
     if (!props.content && !rawExplicitThoughts && !hasForms) return [];
 
@@ -2145,44 +2165,17 @@ function onMermaidReady({ svg }, partIndex) {
               </div>
           </div>
 
-          <!-- Thinking block (Collapsed by default, with live sneak peek in header) -->
-          <details 
-            v-else-if="part.type === 'think'" 
-            class="think-block my-4 card overflow-hidden"
-            :open="isDetailOpen(part.id, false)"
-            @toggle="handleToggleDetail(part.id, $event)"
-            style="background-color: var(--brand-bg-card); border: 1px solid var(--brand-border-muted);"
-          >
-            <summary class="think-summary p-3 cursor-pointer hover:bg-opacity-10 hover:bg-black flex items-center justify-between" style="background-color: var(--brand-bg-elevated);">
-              <IconChevronRight class="w-3 h-3 text-blue-500 transition-transform duration-200 think-arrow shrink-0" />
-              <IconAnimateSpin v-if="!part.isClosed" class="w-4 h-4 text-blue-500 animate-spin shrink-0" />
-              <IconThinking class="h-4 w-4 text-blue-400 shrink-0" />
-              <IconCheckCircle v-if="part.isClosed" class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-              <div class="flex items-center justify-between w-full pr-2 min-w-0 gap-3">
-                  <div class="flex items-center gap-2 min-w-0">
-                      <span class="text-xs font-semibold text-blue-800 dark:text-blue-200 shrink-0">Thinking Process</span>
-                      <span v-if="!part.isClosed" class="flex gap-1 items-center shrink-0">
-                          <span class="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style="animation-delay: -0.3s"></span>
-                          <span class="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce" style="animation-delay: -0.15s"></span>
-                          <span class="w-1.5 h-1.5 rounded-full bg-blue-500 animate-bounce"></span>
-                      </span>
-                      <!-- Live sneak peek when collapsed -->
-                      <span 
-                          v-if="!isDetailOpen(part.id, false) && getThoughtSneakPeek(part.content, !part.isClosed || isStreaming)" 
-                          class="text-xs italic truncate opacity-85"
-                          style="color: var(--brand-text-dim); font-family: monospace;"
-                          :title="getThoughtSneakPeek(part.content, !part.isClosed || isStreaming)"
-                      >
-                          — {{ getThoughtSneakPeek(part.content, !part.isClosed || isStreaming) }}
-                      </span>
-                  </div>
-                  <span class="text-[10px] font-mono opacity-60 tracking-wider shrink-0 whitespace-nowrap" style="color: var(--brand-text-dim);">
-                      {{ part.isClosed ? `Thought for ${formatThinkingTime(thinkingTimers[part.id]?.elapsed)}` : `Thinking (${formatThinkingTime(thinkingTimers[part.id]?.elapsed)})` }}
-                  </span>
-              </div>
-            </summary>
-            <div class="think-content select-text p-4" style="color: var(--brand-text-main); background-color: var(--brand-bg-card);" v-html="parsedMarkdown(cleanThoughtContent(part.content))"></div>
-          </details>
+          <!-- Thinking block (themed card, collapsed by default, live sneak peek) -->
+          <ThinkingBlock
+            v-else-if="part.type === 'think'"
+            :id="part.id"
+            :content="parsedMarkdown(cleanThoughtContent(part.content))"
+            :is-closed="part.isClosed"
+            :is-open="isDetailOpen(part.id, false)"
+            :elapsed-label="formatThinkingTime(thinkingTimers[part.id]?.elapsed)"
+            :sneak-peek="getThoughtSneakPeek(part.content, !part.isClosed || isStreaming)"
+            @toggle="handleToggleDetail(part.id, { target: { open: $event } })"
+          />
 
           <!-- Image tool block -->
           <div v-else-if="part.type === 'image_tool'" class="my-4 card p-4" style="background-color: var(--brand-bg-card); border: 1px solid var(--brand-border-main);">
@@ -2418,6 +2411,18 @@ function onMermaidReady({ svg }, partIndex) {
                   </span>
                   <span v-if="part.content" class="text-[11px] font-normal truncate max-w-[10rem]" style="color: var(--brand-text-dim);">
                       — {{ part.content }}
+                  </span>
+              </div>
+              <div class="h-px grow" style="background-color: var(--brand-border-muted);"></div>
+          </div>
+
+          <!-- End-of-turn control tag tile (never leak raw <end/> / <done/> markup) -->
+          <div v-else-if="part.type === 'end_tag'" class="end-tag-tile my-6 not-prose select-none flex items-center gap-3">
+              <div class="h-px grow" style="background-color: var(--brand-border-muted);"></div>
+              <div class="flex items-center gap-2 px-3.5 py-1.5 rounded-full card border" style="background-color: var(--brand-bg-elevated); border-color: var(--brand-border-main);">
+                  <span class="flex items-center justify-center w-4 h-4 rounded-full" style="background-color: var(--brand-bg-subtle); color: var(--brand-success, #10b981); font-size: 10px; font-weight: bold;">&#10003;</span>
+                  <span class="text-[11px] font-black uppercase tracking-wider font-mono" style="color: var(--brand-text-dim);">
+                      {{ part.isClosing ? 'End of response' : 'End marker' }}
                   </span>
               </div>
               <div class="h-px grow" style="background-color: var(--brand-border-muted);"></div>
