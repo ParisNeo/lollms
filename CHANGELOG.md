@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-21 02:17]
+
+- feat: optimize assets import dependencies
+
 ## [2026-12-21 02:14]
 
 - feat(studio): add publish, security, and export target routers with enhanced discussion context tracking
