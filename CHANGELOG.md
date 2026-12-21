@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-21 03:04]
+
+- chore(deps): bump lollms-client from 1.24.1 to 1.24.2
+
 ## [2026-12-21 02:58]
 
 - chore(deps): bump safe_store from 3.8.0 to 3.9.2
