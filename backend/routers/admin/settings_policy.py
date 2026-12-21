@@ -167,7 +167,14 @@ _TYPE_OVERRIDES = {
 
 _ENUM_CHOICES = {
     "reasoning_effort": ["low", "medium", "high", "max"],
-    "first_page": ["feed", "chat", "last_discussion", "new_discussion"],
+    # Keep in lock-step with frontend/webui/src/utils/landingPages.js and
+    # user_defaults._ENUM_ALLOWED["first_page"].
+    "first_page": [
+        "feed", "chat", "last_discussion", "new_discussion",
+        "news", "notes", "skills", "artefacts", "notebooks", "datastores",
+        "image", "music", "video", "character", "comic", "voices",
+        "personality", "flow", "apps",
+    ],
 }
 
 

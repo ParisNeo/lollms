@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
 import apiClient from '../services/api';
 import { useUiStore } from './ui';
+import { landingRouteFor } from '../utils/landingPages';
 
 export const useAuthStore = defineStore('auth', () => {
     // --- State ---
@@ -628,6 +629,17 @@ export const useAuthStore = defineStore('auth', () => {
 
                 if (currentPath === '/' || currentPath === '') {
                     let targetView = user.value.first_page;
+                    // Studio landing pages (notes, image, flow, ...) navigate
+                    // straight to their route; the chat/feed family is handled
+                    // by setMainView below.
+                    const studioRoute = landingRouteFor(targetView);
+                    if (studioRoute) {
+                        const { default: router } = await import('../router');
+                        await router.push(studioRoute);
+                        loadingProgress.value = 100;
+                        loadingMessage.value = 'Done!';
+                        return true;
+                    }
                     uiStore.setMainView(targetView === 'feed' ? 'feed' : 'chat');
 
                     if (targetView === 'last_discussion') {

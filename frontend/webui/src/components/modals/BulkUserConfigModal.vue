@@ -5,6 +5,7 @@ import { storeToRefs } from 'pinia';
 import { useAdminStore } from '../../stores/admin';
 import { useUiStore } from '../../stores/ui';
 import apiClient from '../../services/api';
+import { groupLandingPages } from '../../utils/landingPages';
 import IconUserGroup from '../../assets/icons/IconUserGroup.vue';
 import IconXCircle from '../../assets/icons/IconXCircle.vue';
 import IconCog from '../../assets/icons/IconCog.vue';
@@ -34,12 +35,7 @@ const MODEL_MODALITIES = [
 ];
 const MODALITY_KEYS = new Set(MODEL_MODALITIES.map((m) => m.key));
 
-const LANDING_OPTIONS = [
-    { value: 'feed', label: 'Social Feed' },
-    { value: 'chat', label: 'Chat (empty)' },
-    { value: 'last_discussion', label: 'Last discussion' },
-    { value: 'new_discussion', label: 'New discussion' },
-];
+const landingGroups = groupLandingPages();
 
 // Enum columns the generic settings registry reports as plain strings.
 const ENUM_CHOICES = {
@@ -52,6 +48,7 @@ const isApplying = ref(false);
 const loadError = ref('');
 
 const modelsByKey = ref({});
+const isLoadingModels = ref(true);
 const seedUser = ref(null);
 const seedConfig = ref({});
 
@@ -130,6 +127,13 @@ function isStaged(key) {
 
 function stageValue(key, value) {
     staged.value[key] = value;
+}
+
+// Picking a model is itself the act of "forcing" that modality: an admin who
+// changes the LLM model has clearly changed it, so staging the value on change
+// keeps the select usable without a mandatory pre-click on the Force chip.
+function onModalityChange(key, value) {
+    stageValue(key, value || null);
 }
 
 function unstage(key) {
@@ -261,10 +265,36 @@ async function loadModels(endpoint) {
     }
 }
 
+// The currently-selected profile id for a modality picker: the staged override
+// when the admin forced the field, otherwise the seed user's live value.
+function modalitySelectValue(key) {
+    const raw = isStaged(key) ? staged.value[key] : seedConfig.value?.[key];
+    return raw ?? '';
+}
+
+// Option list for a modality picker. The live profile catalog is authoritative,
+// but the currently-selected value may point at a profile that is temporarily
+// unavailable or renamed (legacy id). Without a synthetic option the native
+// <select> would render blank even though a model is actually configured, so we
+// always surface the current value as a selectable entry when it is missing.
+function modalityOptions(key) {
+    const models = modelsByKey.value[key] || [];
+    const options = models.map((m) => ({ id: m.id, label: m.name || m.id }));
+    const current = modalitySelectValue(key);
+    if (current && !options.some((o) => o.id === current)) {
+        options.unshift({ id: current, label: `${current} (unavailable)` });
+    }
+    return options;
+}
+
 async function loadAllModels() {
-    await Promise.all(MODEL_MODALITIES.map(async (modality) => {
-        modelsByKey.value[modality.key] = await loadModels(modality.endpoint);
-    }));
+    try {
+        await Promise.all(MODEL_MODALITIES.map(async (modality) => {
+            modelsByKey.value[modality.key] = await loadModels(modality.endpoint);
+        }));
+    } finally {
+        isLoadingModels.value = false;
+    }
 }
 
 // Load the FIRST selected user's live configuration. It is used purely as a
@@ -400,18 +430,23 @@ onMounted(async () => {
                             <button v-if="isStaged('first_page')" type="button" @click="unstage('first_page')"
                                     class="text-[10px] font-bold uppercase text-amber-500">leave unchanged</button>
                         </div>
-                        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                            <button v-for="opt in LANDING_OPTIONS" :key="opt.value" type="button"
-                                    @click="stageValue('first_page', opt.value)"
-                                    class="px-3 py-2.5 rounded-xl border text-xs font-bold text-center transition-all"
-                                    :class="landingValue === opt.value ? 'ring-2 ring-indigo-400' : ''"
-                                    :style="{
-                                        borderColor: 'var(--border-main)',
-                                        backgroundColor: landingValue === opt.value ? 'var(--brand-primary)' : 'var(--bg-app)',
-                                        color: landingValue === opt.value ? 'var(--brand-text-on-primary)' : 'var(--text-main)'
-                                    }">
-                                {{ opt.label }}
-                            </button>
+                        <div class="space-y-2">
+                            <div v-for="group in landingGroups" :key="group.label" class="flex items-start gap-2">
+                                <span class="w-16 shrink-0 pt-2 text-[9px] font-black uppercase tracking-widest" style="color: var(--text-dim);">{{ group.label }}</span>
+                                <div class="flex flex-wrap gap-1.5">
+                                    <button v-for="opt in group.options" :key="opt.value" type="button"
+                                            @click="stageValue('first_page', opt.value)"
+                                            class="px-2.5 py-1.5 rounded-lg border text-[11px] font-bold text-center transition-all"
+                                            :class="landingValue === opt.value ? 'ring-2 ring-indigo-400' : ''"
+                                            :style="{
+                                                borderColor: 'var(--border-main)',
+                                                backgroundColor: landingValue === opt.value ? 'var(--brand-primary)' : 'var(--bg-app)',
+                                                color: landingValue === opt.value ? 'var(--brand-text-on-primary)' : 'var(--text-main)'
+                                            }">
+                                        {{ opt.label }}
+                                    </button>
+                                </div>
+                            </div>
                         </div>
                         <p class="text-[10px]" style="color: var(--text-dim);">
                             Seed value: <span class="font-mono">{{ formatSeed('first_page') }}</span>
@@ -440,14 +475,14 @@ onMounted(async () => {
                                     </button>
                                 </div>
                                 <select class="input-field text-xs"
-                                        :disabled="!isStaged(modality.key)"
-                                        :value="isStaged(modality.key) ? (staged[modality.key] || '') : (seedConfig[modality.key] || '')"
-                                        @change="stageValue(modality.key, $event.target.value || null)">
-                                    <option value="">— Binding default —</option>
-                                    <option v-for="model in modelsByKey[modality.key] || []" :key="model.id" :value="model.id">
-                                        {{ model.name || model.id }}
+                                        :value="modalitySelectValue(modality.key)"
+                                        @change="onModalityChange(modality.key, $event.target.value)">
+                                    <option value="">– Binding default –</option>
+                                    <option v-for="opt in modalityOptions(modality.key)" :key="opt.id" :value="opt.id">
+                                        {{ opt.label }}
                                     </option>
                                 </select>
+                                <span v-if="isLoadingModels" class="text-[9px]" style="color: var(--text-dim);">Loading models…</span>
                             </div>
                         </div>
                     </section>

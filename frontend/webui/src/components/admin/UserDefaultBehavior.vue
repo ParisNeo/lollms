@@ -4,6 +4,7 @@ import { computed, onMounted, ref } from 'vue';
 import { useAdminStore } from '../../stores/admin';
 import { useUiStore } from '../../stores/ui';
 import apiClient from '../../services/api';
+import { groupLandingPages } from '../../utils/landingPages';
 import IconCpuChip from '../../assets/icons/IconCpuChip.vue';
 import IconHome from '../../assets/icons/IconHome.vue';
 import IconCog from '../../assets/icons/IconCog.vue';
@@ -29,12 +30,7 @@ const MODEL_MODALITIES = [
 ];
 const MODALITY_KEYS = new Set(MODEL_MODALITIES.map((m) => m.key));
 
-const LANDING_OPTIONS = [
-    { value: 'feed', label: 'Social Feed' },
-    { value: 'chat', label: 'Chat (empty)' },
-    { value: 'last_discussion', label: 'Last discussion' },
-    { value: 'new_discussion', label: 'New discussion' },
-];
+const landingGroups = groupLandingPages();
 
 // ── Loading / saving state ──────────────────────────────────────────────────
 const loading = ref(true);
@@ -131,6 +127,20 @@ function currentDefault(key) {
 }
 function setDefault(key, value) {
     defaultsDraft.value[key] = value;
+}
+
+// Option list for a default-model picker. The live profile catalog is
+// authoritative, but a persisted value may reference a profile that is
+// temporarily unavailable or renamed; without a synthetic option the native
+// <select> would render blank even though a model IS configured.
+function defaultModelOptions(key) {
+    const models = modelsByKey.value[key] || [];
+    const options = models.map((m) => ({ id: m.id, label: m.name || m.id }));
+    const current = currentDefault(key);
+    if (current && !options.some((o) => o.id === current)) {
+        options.unshift({ id: current, label: `${current} (unavailable)` });
+    }
+    return options;
 }
 
 // ── Policy draft helpers ────────────────────────────────────────────────────
@@ -397,18 +407,23 @@ onMounted(loadAll);
                         <IconHome class="w-4 h-4 text-emerald-500" />
                         <h4 class="text-sm font-black uppercase tracking-wider" style="color: var(--text-main);">Landing page</h4>
                     </header>
-                    <div class="p-4 grid grid-cols-2 sm:grid-cols-4 gap-2">
-                        <button v-for="opt in LANDING_OPTIONS" :key="opt.value"
-                                @click="setDefault('first_page', opt.value)"
-                                class="px-3 py-3 rounded-xl border text-xs font-bold text-center transition-all"
-                                :class="landingValue === opt.value ? 'ring-2 ring-indigo-400' : ''"
-                                :style="{
-                                    borderColor: 'var(--border-main)',
-                                    backgroundColor: landingValue === opt.value ? 'var(--brand-primary)' : 'var(--bg-app)',
-                                    color: landingValue === opt.value ? 'var(--brand-text-on-primary)' : 'var(--text-main)'
-                                }">
-                            {{ opt.label }}
-                        </button>
+                    <div class="p-4 space-y-2">
+                        <div v-for="group in landingGroups" :key="group.label" class="flex items-start gap-2">
+                            <span class="w-16 shrink-0 pt-2 text-[9px] font-black uppercase tracking-widest" style="color: var(--text-dim);">{{ group.label }}</span>
+                            <div class="flex flex-wrap gap-1.5">
+                                <button v-for="opt in group.options" :key="opt.value"
+                                        @click="setDefault('first_page', opt.value)"
+                                        class="px-2.5 py-1.5 rounded-lg border text-[11px] font-bold text-center transition-all"
+                                        :class="landingValue === opt.value ? 'ring-2 ring-indigo-400' : ''"
+                                        :style="{
+                                            borderColor: 'var(--border-main)',
+                                            backgroundColor: landingValue === opt.value ? 'var(--brand-primary)' : 'var(--bg-app)',
+                                            color: landingValue === opt.value ? 'var(--brand-text-on-primary)' : 'var(--text-main)'
+                                        }">
+                                    {{ opt.label }}
+                                </button>
+                            </div>
+                        </div>
                     </div>
                 </section>
 
@@ -426,9 +441,9 @@ onMounted(loadAll);
                             <select class="input-field text-xs flex-1"
                                     :value="currentDefault(m.key) || ''"
                                     @change="setDefault(m.key, $event.target.value || null)">
-                                <option value="">— Binding default —</option>
-                                <option v-for="model in modelsByKey[m.key] || []" :key="model.id" :value="model.id">
-                                    {{ model.name || model.id }}
+                                <option value="">- Binding default -</option>
+                                <option v-for="opt in defaultModelOptions(m.key)" :key="opt.id" :value="opt.id">
+                                    {{ opt.label }}
                                 </option>
                             </select>
                         </div>

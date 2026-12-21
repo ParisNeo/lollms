@@ -80,8 +80,15 @@ _EXTRA_CONFIG_FIELDS = _MODEL_POINTER_FIELDS | frozenset({
 # String columns whose value must be one of a small fixed set. Validated on the
 # bulk/defaults write path so a stale or hand-crafted payload cannot store an
 # out-of-range destination that the frontend would then fail to route.
+# Landing-page values must stay in lock-step with the frontend shared list
+# (frontend/webui/src/utils/landingPages.js).
 _ENUM_ALLOWED: Dict[str, frozenset] = {
-    "first_page": frozenset({"feed", "chat", "last_discussion", "new_discussion"}),
+    "first_page": frozenset({
+        "feed", "chat", "last_discussion", "new_discussion",
+        "news", "notes", "skills", "artefacts", "notebooks", "datastores",
+        "image", "music", "video", "character", "comic", "voices",
+        "personality", "flow", "apps",
+    }),
     "reasoning_effort": frozenset({"low", "medium", "high", "max"}),
 }
 

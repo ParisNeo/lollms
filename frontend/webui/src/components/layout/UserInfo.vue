@@ -28,6 +28,8 @@ import IconShare from '../../assets/icons/IconShare.vue';
 import IconPencil from '../../assets/icons/IconPencil.vue';
 import IconSparkles from '../../assets/icons/IconSparkles.vue';
 import IconFileText from '../../assets/icons/IconFileText.vue';
+import IconMusicalNote from '../../assets/icons/IconMusicalNote.vue';
+import IconVideoCamera from '../../assets/icons/IconVideoCamera.vue';
 
 const authStore = useAuthStore();
 const uiStore = useUiStore();
@@ -44,6 +46,7 @@ const isAdmin = computed(() => authStore.isAdmin);
 const isTtsConfigured = computed(() => !!user.value?.tts_binding_model_name);
 const isSttConfigured = computed(() => !!user.value?.stt_binding_model_name);
 const isTtiConfigured = computed(() => !!user.value?.tti_binding_model_name);
+const isTtmConfigured = computed(() => !!user.value?.ttm_binding_model_name);
 
 // Highlight Logic
 const isDiscussionActive = computed(() => route.path === '/' && uiStore.mainView === 'chat');
@@ -54,6 +57,8 @@ const isAppsStudioActive = computed(() => route.path.startsWith('/apps-studio'))
 const isNewsStudioActive = computed(() => route.path.startsWith('/news'));
 const isNotebooksActive = computed(() => route.path.startsWith('/notebooks') || route.path.startsWith('/notebook-studio'));
 const isImageStudioActive = computed(() => route.path.startsWith('/image-studio'));
+const isMusicStudioActive = computed(() => route.path.startsWith('/music-studio'));
+const isVideoStudioActive = computed(() => route.path.startsWith('/video-studio'));
 const isCharacterStudioActive = computed(() => route.path.startsWith('/character-studio'));
 const isComicStudioActive = computed(() => route.path.startsWith('/comic-studio'));
 const isVoicesStudioActive = computed(() => route.path.startsWith('/voices-studio'));
@@ -316,38 +321,56 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Image Studio -->
-                            <router-link v-if="isTtiConfigured" to="/image-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isImageStudioActive}">
+                            <router-link to="/image-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isImageStudioActive}">
                                 <IconPhoto class="h-5 w-5 text-pink-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Image Studio</span>
-                                    <span class="text-[10px] opacity-60">Visual Creation</span>
+                                    <span class="text-[10px] opacity-60">{{ isTtiConfigured ? 'Visual Creation' : 'Visual Creation (needs TTI binding)' }}</span>
                                 </div>
                             </router-link>
 
                             <!-- Character Studio -->
-                            <router-link v-if="isTtiConfigured" to="/character-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isCharacterStudioActive}">
+                            <router-link to="/character-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isCharacterStudioActive}">
                                 <IconUserCircle class="h-5 w-5 text-purple-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Character Studio</span>
-                                    <span class="text-[10px] opacity-60">Consistent Character Design</span>
+                                    <span class="text-[10px] opacity-60">{{ isTtiConfigured ? 'Consistent Character Design' : 'Character Design (needs TTI binding)' }}</span>
                                 </div>
                             </router-link>
 
                             <!-- Comic Book Studio -->
-                            <router-link v-if="isTtiConfigured" to="/comic-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isComicStudioActive}">
+                            <router-link to="/comic-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isComicStudioActive}">
                                 <IconBookOpen class="h-5 w-5 text-indigo-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Comic Book Studio</span>
-                                    <span class="text-[10px] opacity-60">Storyboards & Comic Pages</span>
+                                    <span class="text-[10px] opacity-60">{{ isTtiConfigured ? 'Storyboards & Comic Pages' : 'Comic Pages (needs TTI binding)' }}</span>
                                 </div>
                             </router-link>
 
                             <!-- Voices Studio -->
-                            <router-link v-if="isTtsConfigured || isSttConfigured" to="/voices-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isVoicesStudioActive}">
+                            <router-link to="/voices-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isVoicesStudioActive}">
                                 <IconMicrophone class="w-5 h-5 text-pink-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Voices Studio</span>
-                                    <span class="text-[10px] opacity-60">TTS & Audio</span>
+                                    <span class="text-[10px] opacity-60">{{ (isTtsConfigured || isSttConfigured) ? 'TTS & Audio' : 'TTS & Audio (needs TTS/STT binding)' }}</span>
+                                </div>
+                            </router-link>
+
+                            <!-- Music Studio -->
+                            <router-link to="/music-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isMusicStudioActive}">
+                                <IconMusicalNote class="h-5 w-5 text-amber-500 shrink-0" />
+                                <div class="flex flex-col text-left min-w-0">
+                                    <span class="font-bold truncate">Music Studio</span>
+                                    <span class="text-[10px] opacity-60">{{ isTtmConfigured ? 'Compose & Generate Music' : 'Music Generation (needs TTM binding)' }}</span>
+                                </div>
+                            </router-link>
+
+                            <!-- Video Studio -->
+                            <router-link to="/video-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isVideoStudioActive}">
+                                <IconVideoCamera class="h-5 w-5 text-red-500 shrink-0" />
+                                <div class="flex flex-col text-left min-w-0">
+                                    <span class="font-bold truncate">Video Studio</span>
+                                    <span class="text-[10px] opacity-60">Video & Motion</span>
                                 </div>
                             </router-link>
 

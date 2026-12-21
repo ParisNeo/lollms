@@ -1781,7 +1781,16 @@ async def get_server_info(request: Request, db: Session = Depends(get_db)):
     running_apps = db.query(DBApp).filter(DBApp.status == 'running', DBApp.port != None).all()
     active_ports = [AppPortInfo(port=app.port, app_name=app.name, app_id=app.id) for app in running_apps]
 
-    allowed_origins = next((m.options.get('allow_origins', []) for m in request.app.user_middleware if "CORSMiddleware" in str(m)), [])
+    # Starlette's ``user_middleware`` entries are ``Middleware`` objects whose
+    # options live in ``kwargs`` (newer Starlette dropped ``.options``). Read
+    # defensively so /server-info never 500s on a framework upgrade.
+    allowed_origins = []
+    for middleware in request.app.user_middleware:
+        if "CORSMiddleware" not in str(middleware):
+            continue
+        options = getattr(middleware, "options", None) or getattr(middleware, "kwargs", None) or {}
+        allowed_origins = options.get("allow_origins", [])
+        break
     
     host = settings.get("host", SERVER_CONFIG.get("host", "localhost"))
     port = settings.get("port", SERVER_CONFIG.get("port", 9642))

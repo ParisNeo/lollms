@@ -1064,6 +1064,50 @@ def _generate_model_icon_task(task: Task, username: str, prompt: str):
 
 # --- Admin API Routes ---
 
+# Per-binding model-list probe timeout (seconds). A slow or unreachable remote
+# engine must not stall /universal-profiles (and therefore /api/config/*-models
+# and the admin model pickers), so each probe is off-thread and hard-capped.
+_MODEL_PROBE_TIMEOUT_S = 3.0
+
+
+async def _probe_binding_model_list_safe(binding, mod: str):
+    """
+    Return the raw live model list for ``binding`` on modality ``mod``.
+
+    Runs the synchronous lollms_client ``list_binding_models`` helper in a
+    worker thread guarded by ``asyncio.wait_for`` so network I/O can never block
+    the event loop. Any failure/timeout degrades to an empty list.
+    """
+    if binding.name == "smart_router" or binding.alias == "smart_router":
+        return []
+    try:
+        from lollms_client.lollms_llm_binding import list_binding_models as list_llm_binding_models
+
+        config = binding.config or {}
+        loop = asyncio.get_running_loop()
+
+        if mod == "llm":
+            fn = lambda: list_llm_binding_models(llm_binding_name=binding.name, llm_binding_config=config)
+        elif mod == "tti":
+            from lollms_client.lollms_tti_binding import list_binding_models as list_tti_binding_models
+            fn = lambda: list_tti_binding_models(tti_binding_name=binding.name, tti_binding_config=config)
+        elif mod == "tts":
+            from lollms_client.lollms_tts_binding import list_binding_models as list_tts_binding_models
+            fn = lambda: list_tts_binding_models(tts_binding_name=binding.name, tts_binding_config=config)
+        elif mod == "stt":
+            from lollms_client.lollms_stt_binding import list_binding_models as list_stt_binding_models
+            fn = lambda: list_stt_binding_models(stt_binding_name=binding.name, stt_binding_config=config)
+        else:
+            return []
+
+        raw = await asyncio.wait_for(
+            loop.run_in_executor(None, fn), timeout=_MODEL_PROBE_TIMEOUT_S
+        )
+        return raw if isinstance(raw, list) else []
+    except Exception:
+        return []
+
+
 @bindings_management_router.get("/universal-profiles", response_model=Dict[str, Any])
 async def get_all_universal_profiles(
     modality: str = Query("llm", description="Modality type: 'llm', 'tti', 'tts', 'stt', 'ttv', 'ttm', 'rag'"),
@@ -1095,34 +1139,17 @@ async def get_all_universal_profiles(
         is_online = True
         raw_models = []
         try:
-            if mod == "llm":
-                from lollms_client.lollms_llm_binding import list_binding_models as list_llm_binding_models
-                raw_list = list_llm_binding_models(llm_binding_name=binding.name, llm_binding_config=binding.config or {})
-                if isinstance(raw_list, list):
-                    for r in raw_list:
-                        mid = r if isinstance(r, str) else (r.get("name") or r.get("id") or r.get("model_name"))
-                        if mid: raw_models.append(str(mid))
-            elif mod == "tti":
-                from lollms_client.lollms_tti_binding import list_binding_models as list_tti_binding_models
-                raw_list = list_tti_binding_models(tti_binding_name=binding.name, tti_binding_config=binding.config or {})
-                if isinstance(raw_list, list):
-                    for r in raw_list:
-                        mid = r if isinstance(r, str) else (r.get("name") or r.get("id") or r.get("model_name"))
-                        if mid: raw_models.append(str(mid))
-            elif mod == "tts":
-                from lollms_client.lollms_tts_binding import list_binding_models as list_tts_binding_models
-                raw_list = list_tts_binding_models(tts_binding_name=binding.name, tts_binding_config=binding.config or {})
-                if isinstance(raw_list, list):
-                    for r in raw_list:
-                        mid = r if isinstance(r, str) else (r.get("name") or r.get("id") or r.get("model_name"))
-                        if mid: raw_models.append(str(mid))
-            elif mod == "stt":
-                from lollms_client.lollms_stt_binding import list_binding_models as list_stt_binding_models
-                raw_list = list_stt_binding_models(stt_binding_name=binding.name, stt_binding_config=binding.config or {})
-                if isinstance(raw_list, list):
-                    for r in raw_list:
-                        mid = r if isinstance(r, str) else (r.get("name") or r.get("id") or r.get("model_name"))
-                        if mid: raw_models.append(str(mid))
+            # The lollms_client ``list_binding_models`` helpers are SYNCHRONOUS
+            # and may perform network I/O (remote Ollama/LoLLMs servers, llama.cpp
+            # servers...). Calling them directly on the event loop froze the whole
+            # server whenever a binding was slow/unreachable (boot splash stuck,
+            # /api/config/*-models timing out, admin model pickers empty). Probe
+            # off-thread with a hard timeout instead.
+            raw_list = await _probe_binding_model_list_safe(binding, mod)
+            if isinstance(raw_list, list):
+                for r in raw_list:
+                    mid = r if isinstance(r, str) else (r.get("name") or r.get("id") or r.get("model_name"))
+                    if mid: raw_models.append(str(mid))
 
             if not raw_models and binding.name != 'smart_router':
                 # Avoid freezing the event loop if the underlying engine is building an environment

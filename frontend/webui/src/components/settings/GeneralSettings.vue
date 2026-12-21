@@ -3,6 +3,7 @@ import { ref, computed, watch, onMounted } from 'vue';
 import { useAuthStore } from '../../stores/auth';
 import { useDataStore } from '../../stores/data';
 import { storeToRefs } from 'pinia';
+import { LANDING_PAGES } from '../../utils/landingPages';
 
 const authStore = useAuthStore();
 const dataStore = useDataStore();
@@ -24,11 +25,7 @@ const isSaving = ref(false);
 const hasChanges = ref(false);
 let pristineState = '{}';
 
-const homePages = [
-    { value: 'feed', label: 'Social Feed' },
-    { value: 'last_discussion', label: 'Last Used Discussion' },
-    { value: 'new_discussion', label: 'New Discussion' }
-];
+const homePages = LANDING_PAGES.map(({ value, label, group }) => ({ value, label, group }));
 
 function populateForm() {
     if (!user.value) return;
