@@ -344,27 +344,23 @@ def build_discussions_router():
         current_user: UserAuthDetails = Depends(get_current_active_user),
         db: Session = Depends(get_db)
     ):
-        dm = get_user_discussion_manager(current_user.username)
-        owner_id = current_user.id
-
-        if not dm.discussion_exists(discussion_id):
-            shared_link = db.query(SharedDiscussionLink).filter(
-                SharedDiscussionLink.discussion_id == discussion_id,
-                SharedDiscussionLink.shared_with_user_id == current_user.id
-            ).first()
-            if not shared_link:
-                raise HTTPException(status_code=404, detail="Discussion not found or you don't have access.")
-            owner_id = shared_link.owner_user_id
+        # Resolve through the shared access helper so a zoo (system) app's
+        # studio discussion is reachable for every administrator, not only the
+        # one account its project lives in.
+        _, owner_username, _, owner_user = await get_discussion_and_owner_for_request(
+            discussion_id, current_user, db
+        )
+        owner_id = owner_user.id if owner_user is not None else current_user.id
 
         shared_links = db.query(SharedDiscussionLink).filter(
             SharedDiscussionLink.discussion_id == discussion_id,
             SharedDiscussionLink.owner_user_id == owner_id
         ).all()
-        
+
         participant_ids = {owner_id}
         for link in shared_links:
             participant_ids.add(link.shared_with_user_id)
-            
+
         return db.query(DBUser).filter(DBUser.id.in_(list(participant_ids))).all()
 
     @router.get("/{discussion_id}", response_model=List[MessageOutput])

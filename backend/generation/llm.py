@@ -1557,6 +1557,19 @@ def build_llm_generation_router(router: APIRouter):
             # It is the loop that closes "I wrote it but cannot see it run".
             import asyncio as _asyncio
 
+            def _load_app_discussion():
+                """Resolve the app project whatever account actually owns it."""
+                app_discussion = get_user_discussion(
+                    owner_username, discussion_id, create_if_missing=False
+                )
+                if app_discussion is None and owner_username != current_user.username:
+                    app_discussion = get_user_discussion(
+                        current_user.username, discussion_id, create_if_missing=False
+                    )
+                if not app_discussion:
+                    raise RuntimeError("This app project is no longer available.")
+                return app_discussion
+
             def _app_serve_info():
                 """Resolve owner/slug/url for the current app project."""
                 from backend.routers.apps_studio import (
@@ -1565,11 +1578,7 @@ def build_llm_generation_router(router: APIRouter):
                     app_serve_url,
                 )
 
-                app_discussion = get_user_discussion(
-                    current_user.username, discussion_id, create_if_missing=False
-                )
-                if not app_discussion:
-                    raise RuntimeError("This app project is no longer available.")
+                app_discussion = _load_app_discussion()
                 owner = _owner_of(app_discussion)
                 settings = _read_settings(app_discussion)
                 slug = settings.get("slug", "")
@@ -1908,11 +1917,7 @@ def build_llm_generation_router(router: APIRouter):
                     _read_settings,
                 )
 
-                app_discussion = get_user_discussion(
-                    current_user.username, discussion_id, create_if_missing=False
-                )
-                if not app_discussion:
-                    raise RuntimeError("This app project is no longer available.")
+                app_discussion = _load_app_discussion()
                 owner = _owner_of(app_discussion)
                 root = _materialize_files(owner, app_discussion, discussion_id)
                 return app_discussion, owner, root, _read_settings(app_discussion)

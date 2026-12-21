@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-21 02:39]
+
+- feat(discussion): add helper utilities and llm generation tweaks, update companion overlay
+
 ## [2026-12-21 02:17]
 
 - feat: optimize assets import dependencies

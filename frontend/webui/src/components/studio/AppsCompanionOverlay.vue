@@ -629,9 +629,12 @@ watch(
     }
 );
 
-async function ensureDiscussion() {
+async function ensureDiscussion(force = true) {
     const id = activeAppId.value;
     if (!id) return;
+    // Never reload (and thereby stop an in-flight generation) when the store
+    // is already bound to this app's discussion.
+    if (!force && discussionsStore.currentDiscussionId === id) return;
     // The app's discussion is tagged `app_project_kind`, so it never appears in
     // the normal chat list while the full generation pipeline stays available.
     isLoadingDiscussion.value = true;
@@ -641,6 +644,27 @@ async function ensureDiscussion() {
         isLoadingDiscussion.value = false;
     }
 }
+
+// The panel stays mounted while the admin browses the studio, so selecting a
+// different app (e.g. opening a zoo app to edit it) must rebind the companion
+// to THAT app's discussion: otherwise the chat keeps the previous project's
+// discussion — or none — and the app's discussion appears impossible to open.
+watch(activeAppId, async (id, previousId) => {
+    if (id === previousId) return;
+    prompt.value = '';
+    pastedImage.value = null;
+    changedPaths.value = [];
+    generationSnapshot.value = null;
+    if (!id) return;
+    await ensureDiscussion();
+});
+
+// Opening the panel must also bind the discussion when the app was selected
+// while the companion was closed.
+watch(isOpen, async (open) => {
+    if (!open) return;
+    await ensureDiscussion(false);
+});
 
 function _versionSnapshot() {
     const snapshot = new Map();
