@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
 import apiClient from '../services/api';
+import router from '../router';
 import { useUiStore } from './ui';
 import { useDataStore } from './data';
 /**
@@ -356,6 +357,46 @@ function _encodePath(path) {
         }
     }
 
+    /**
+     * Encode an artefact title for the `{artefact_title:path}` route segment.
+     * Mirrors the main-chat store: dots are percent-escaped twice so a static
+     * file handler never mistakes `icon.png` for a file path.
+     */
+    function _encodeArtefactTitle(title) {
+        return encodeURIComponent(title).replace(/\./g, '%2E').replace(/%/g, '%25');
+    }
+
+    /** Rename an app file (an artefact of the app's discussion). */
+    async function renameFile(path, newTitle) {
+        const next = String(newTitle || '').trim();
+        if (!activeAppId.value || !path || !next || next === path) return;
+        try {
+            const encoded = _encodeArtefactTitle(path);
+            await apiClient.put(
+                `/api/discussions/${activeAppId.value}/artefacts/${encoded}/rename`,
+                { new_title: next, new_type: null }
+            );
+            await refreshFiles(activeAppId.value);
+            _notify(`Renamed to '${next}'.`, 'success');
+        } catch (e) {
+            _notify(e?.response?.data?.detail || `Failed to rename ${path}.`, 'error');
+            throw e;
+        }
+    }
+
+    /** Set a file's multi-tier visibility (FULL / METADATA / TREE_UNLOCKABLE / TREE_LOCKED / HIDDEN). */
+    async function setFileVisibility(path, visibility) {
+        if (!activeAppId.value || !path || !visibility) return;
+        const encoded = _encodeArtefactTitle(path);
+        await apiClient.put(
+            `/api/discussions/${activeAppId.value}/artefacts/${encoded}/visibility`,
+            null,
+            { params: { visibility } }
+        );
+        await refreshFiles(activeAppId.value);
+        _notify(`Visibility set to ${visibility}.`, 'success');
+    }
+
     async function uploadAsset(file, path = '') {
         if (!activeAppId.value || !file) return;
         const formData = new FormData();
@@ -390,6 +431,18 @@ function _encodePath(path) {
             _notify(e?.response?.data?.detail || 'Failed to save the settings.', 'error');
             throw e;
         }
+    }
+
+    /**
+     * Jump straight to a studio project from anywhere (e.g. an installed zoo
+     * app card): navigate first so the workspace mounts, then load the bundle.
+     */
+    async function openAppInStudio(appId) {
+        if (!appId) return null;
+        if (router.currentRoute.value.name !== 'AppsStudio') {
+            await router.push({ name: 'AppsStudio' });
+        }
+        return loadApp(appId);
     }
 
     async function syncFromZoo() {
@@ -766,6 +819,90 @@ function _encodePath(path) {
     const publishState = ref({ published: false, public: false, can_publish: false, db_app_id: null });
     const isPublishing = ref(false);
 
+    // ── GitHub fork / submit ──
+    const githubStatus = ref({
+        has_github_source: false,
+        upstream: null,
+        fork: null,
+        has_token: false,
+        is_zoo_owner: false,
+        can_submit: false,
+        direct_push: false,
+    });
+    const isGithubBusy = ref(false);
+
+    async function fetchGitHubStatus(appId = null) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        try {
+            const { data } = await apiClient.get(`/api/apps-studio/apps/${target}/github/status`);
+            githubStatus.value = data;
+            return data;
+        } catch (e) {
+            githubStatus.value = {
+                has_github_source: false,
+                upstream: null,
+                fork: null,
+                has_token: false,
+                is_zoo_owner: false,
+                can_submit: false,
+                direct_push: false,
+            };
+            return null;
+        }
+    }
+
+    /**
+     * Fork a zoo app into a private studio project owned by the caller.
+     * Returns the created project payload (including any GitHub fork info).
+     */
+    async function forkZooApp(appId = null, { title = null } = {}) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        isGithubBusy.value = true;
+        try {
+            const { data } = await apiClient.post(
+                `/api/apps-studio/apps/${target}/github/fork`,
+                { title }
+            );
+            _notify('Forked into a new studio project.', 'success');
+            return data;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Could not fork the app.', 'error');
+            throw e;
+        } finally {
+            isGithubBusy.value = false;
+        }
+    }
+
+    /**
+     * Submit the active project's files to GitHub: a direct push for the zoo
+     * owner, a pull request for any other administrator.
+     */
+    async function submitGitHubChanges(appId = null, payload = {}) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        isGithubBusy.value = true;
+        try {
+            const { data } = await apiClient.post(
+                `/api/apps-studio/apps/${target}/github/submit`,
+                payload
+            );
+            _notify(
+                data.direct_push
+                    ? 'Changes pushed to the zoo repository.'
+                    : 'Pull request opened against the zoo repository.',
+                'success'
+            );
+            return data;
+        } catch (e) {
+            _notify(e?.response?.data?.detail || 'Could not submit the changes.', 'error');
+            throw e;
+        } finally {
+            isGithubBusy.value = false;
+        }
+    }
+
     async function fetchPublishState(appId = null) {
         const target = appId || activeAppId.value;
         if (!target) return null;
@@ -877,8 +1014,8 @@ function _encodePath(path) {
         activeApp, files, fileList, canEdit, isLoadingApp, dirtyPaths, isSaving,
         serveUrl, entryUrl, isSystemApp,
         fetchApps, createApp, deleteApp, renameApp, duplicateApp,
-        loadApp, refreshFiles, updateFileContent, isDirty,
-        saveFile, saveAllDirty, createFile, deleteFile, uploadAsset,
+        loadApp, openAppInStudio, refreshFiles, updateFileContent, isDirty,
+        saveFile, saveAllDirty, createFile, deleteFile, renameFile, setFileVisibility, uploadAsset,
         updateSettings, syncFromZoo,
         fetchShares, saveShares, revokeShare, exportApp, fetchExportTargets,
         fetchFileHistory, fetchFileVersion, revertFile,
@@ -889,5 +1026,7 @@ function _encodePath(path) {
         fetchDesignCatalog, fetchAppConfig, saveDesignChoice, applyTemplate, restyleApp, saveCompanionConfig,
         fetchConsole, clearConsole,
         fetchPublishState, publishApp, unpublishApp, publishState, isPublishing,
+        githubStatus, isGithubBusy,
+        fetchGitHubStatus, forkZooApp, submitGitHubChanges,
     };
 });

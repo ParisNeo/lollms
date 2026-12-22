@@ -33,6 +33,12 @@ export default defineConfig({
     },
   },
   build: {
+    // The backend serves the SPA from `frontend/dist` (see STATIC_DIR in
+    // `backend/routers/ui.py`). Vite's default (`frontend/webui/dist`) is NOT
+    // served, so builds previously landed in an untracked folder and the
+    // browser kept loading a stale bundle. Emit straight into the served dir.
+    outDir: path.resolve(__dirname, '../dist'),
+    emptyOutDir: true,
     chunkSizeWarningLimit: 1200,
     rollupOptions: {
       onwarn(warning, warn) {

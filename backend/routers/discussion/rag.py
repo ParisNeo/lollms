@@ -81,6 +81,33 @@ except ImportError:
 
 def build_rag_router(router: APIRouter):
     ## -- rag datastores ----
+    @router.get("/{discussion_id}/rag_datastore")
+    async def get_discussion_rag_datastores(
+        discussion_id: str,
+        current_user: UserAuthDetails = Depends(get_current_active_user),
+        db: Session = Depends(get_db)
+    ) -> Dict[str, Any]:
+        """Return the RAG datastores (and active tools) bound to a discussion.
+
+        Studio projects (Apps Studio, voice, comic, …) never appear in the
+        standard `/api/discussions` list, so the companion has no way to learn
+        its persisted selection from that payload. This focused read lets the
+        UI hydrate the selection on open without listing the discussion.
+        """
+        from backend.routers.discussion.helpers import get_discussion_and_owner_for_request
+
+        discussion_obj, _, _, _ = await get_discussion_and_owner_for_request(
+            discussion_id, current_user, db
+        )
+        metadata = discussion_obj.metadata or {}
+        rag_ids = metadata.get('rag_datastore_ids')
+        active_tools = metadata.get('active_tools')
+        return {
+            "discussion_id": discussion_id,
+            "rag_datastore_ids": rag_ids if isinstance(rag_ids, list) else [],
+            "active_tools": active_tools if isinstance(active_tools, list) else [],
+        }
+
     @router.put("/{discussion_id}/rag_datastore", response_model=DiscussionInfo)
     async def update_discussion_rag_datastores(
         discussion_id: str,

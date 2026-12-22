@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-22 00:21]
+
+- feat: add app workspace enhancements and voice studio updates
+
 ## [2026-12-21 11:19]
 
 - feat(admin): add user default behavior configuration

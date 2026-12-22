@@ -104,6 +104,7 @@ def serialize_app_to_public(app: DBApp, db: Session) -> dict:
     public_model = AppPublic.model_validate(app, from_attributes=True)
     public_model.owner_username = app.owner.username if app.owner else "System"
     public_model.item_type = item_type
+    public_model.studio_project_id = app_metadata.get("studio_discussion_id")
 
     if item_type == "app":
         # Apps have no process and no port. They are reachable whenever they
@@ -1319,6 +1320,23 @@ def install_item_task(
             metadata["repository"] = repository
             metadata["folder_name"] = folder_name
 
+            # Re-installing an already installed zoo item must not create a
+            # duplicate DB row (the ``(owner_user_id, name)`` constraint would
+            # reject it) nor a second Apps Studio project. Find any existing
+            # row linked to the same zoo source and refresh it in place.
+            owner_row = (
+                db_session.query(DBUser).filter(DBUser.username == owner).first()
+                if owner else None
+            )
+            owner_user_id = owner_row.id if owner_row else None
+            existing_app = None
+            for candidate in db_session.query(DBApp).filter(DBApp.is_installed == True).all():
+                cand_meta = candidate.app_metadata if isinstance(candidate.app_metadata, dict) else {}
+                if (cand_meta.get("repository") == repository
+                        and cand_meta.get("folder_name") == folder_name):
+                    existing_app = candidate
+                    break
+
             if is_mcp:
                 task.log(f"Copying MCP files to '{dest_path}'.")
                 shutil.copytree(source_item_path, dest_path, dirs_exist_ok=True)
@@ -1356,9 +1374,49 @@ def install_item_task(
                     repository=repository,
                     folder_name=folder_name,
                     entry=entry,
+                    existing_project_id=(
+                        (existing_app.app_metadata or {}).get("studio_discussion_id")
+                        if existing_app else None
+                    ),
                 )
                 metadata.update(linkage)
                 task.set_progress(80)
+
+            if existing_app is not None:
+                # Refresh the existing row in place (idempotent re-install).
+                task.log(f"Updating the existing installation of '{item_name}'.")
+                existing_app.name = item_name
+                existing_app.folder_name = folder_name
+                existing_app.icon = _icon_base64(dest_path) or _icon_base64(source_item_path) or existing_app.icon
+                existing_app.is_installed = True
+                existing_app.status = "stopped" if is_mcp else "running"
+                existing_app.port = (port or existing_app.port or _next_mcp_port(db_session)) if is_mcp else None
+                existing_app.autostart = bool(autostart) and is_mcp
+                existing_app.version = str(item_info.get("version", "N/A"))
+                existing_app.author = item_info.get("author")
+                existing_app.description = item_info.get("description")
+                existing_app.category = item_info.get("category")
+                existing_app.tags = item_info.get("tags")
+                existing_app.app_metadata = metadata
+                existing_app.url = app_public_url(metadata) if not is_mcp else existing_app.url
+                if owner_user_id and not existing_app.owner_user_id:
+                    existing_app.owner_user_id = owner_user_id
+                db_session.commit()
+                db_session.refresh(existing_app)
+
+                if is_mcp and autostart:
+                    start_app_task(task, existing_app.id)
+
+                task.log("Refreshing the Zoo cache after installation...")
+                force_build_full_cache()
+                task.set_progress(100)
+                return {
+                    "success": True,
+                    "message": "Installation refreshed.",
+                    "app_id": existing_app.id,
+                    "item_type": metadata[_ITEM_TYPE_KEY],
+                    "url": app_public_url(metadata) if not is_mcp else None,
+                }
 
             new_app = DBApp(
                 name=item_name,
@@ -1376,6 +1434,7 @@ def install_item_task(
                 tags=item_info.get("tags"),
                 app_metadata=metadata,
                 url=app_public_url(metadata) if not is_mcp else None,
+                owner_user_id=owner_user_id,
             )
             db_session.add(new_app)
             db_session.commit()

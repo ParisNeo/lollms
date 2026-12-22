@@ -21,7 +21,9 @@ import { useDiscussionsStore } from '../../stores/discussions';
 import { useSkillsStore } from '../../stores/skills';
 import { useDataStore } from '../../stores/data';
 import { useUiStore } from '../../stores/ui';
+import { useAuthStore } from '../../stores/auth';
 import useEventBus from '../../services/eventBus';
+import { buildContextParts } from '../../services/contextStatusParts';
 
 import IconChatBubbleLeftRight from '../../assets/icons/IconChatBubbleLeftRight.vue';
 import IconClock from '../../assets/icons/IconClock.vue';
@@ -69,9 +71,15 @@ const discussionsStore = useDiscussionsStore();
 const skillsStore = useSkillsStore();
 const dataStore = useDataStore();
 const uiStore = useUiStore();
+const authStore = useAuthStore();
 
 const { activeAppId, activeApp, files, fileList, canEdit } = storeToRefs(appsStore);
-const { messages: storeMessages, generationInProgress, currentDiscussionId } = storeToRefs(discussionsStore);
+const {
+    messages: storeMessages,
+    generationInProgress,
+    currentDiscussionId,
+    activeDiscussionContextStatus,
+} = storeToRefs(discussionsStore);
 /**
  * Render-safe view of the discussion.
  *
@@ -89,7 +97,7 @@ const { skills: availableSkills } = storeToRefs(skillsStore);
 // a full transcript reload (see `handleGenerationStatus` in the discussions
 // store). This overlay owns the light refresh: code bundle + preview only.
 const { on: onBus, off: offBus } = useEventBus();
-const { userMcps, systemMcps } = storeToRefs(dataStore);
+const { userMcps, systemMcps, availableRagStores } = storeToRefs(dataStore);
 const activeDiscussion = computed(() => discussionsStore.activeDiscussion || null);
 const availableMcps = computed(() => [
     ...(userMcps.value || []),
@@ -258,6 +266,49 @@ const MASCOT_HINTS = {
 };
 
 const mascotHint = computed(() => MASCOT_HINTS[mascotMood.value]);
+
+// -- Context usage bar -------------------------------------------------------
+// Mirrors the main composer's context bar (ChatInput.vue): the store already
+// holds the server's `get_context_status()` report for the bound discussion,
+// and the shared `buildContextParts` maps it to coloured segments so the two
+// surfaces can never drift.
+const showContextBar = computed(
+    () => Boolean(authStore.user?.show_token_counter) && Boolean(activeDiscussionContextStatus.value)
+);
+
+const contextMaxTokens = computed(() => {
+    const rawMax = activeDiscussionContextStatus.value?.max_tokens;
+    if (rawMax && Number(rawMax) > 1) return Number(rawMax);
+    return 4096;
+});
+
+const contextCurrentTokens = computed(() =>
+    Number(activeDiscussionContextStatus.value?.current_tokens) || 0
+);
+
+function contextPercentage(tokens) {
+    return contextMaxTokens.value > 0 ? (tokens / contextMaxTokens.value) * 100 : 0;
+}
+
+const contextTotalPercentage = computed(() => contextPercentage(contextCurrentTokens.value));
+
+const contextParts = computed(() =>
+    buildContextParts(activeDiscussionContextStatus.value, {}).map(part => ({
+        label: part.label,
+        value: part.val,
+        colorClass: part.color,
+    }))
+);
+
+async function refreshContextStatus(discussionId = null) {
+    const id = discussionId || activeAppId.value;
+    if (!id || typeof discussionsStore.fetchContextStatus !== 'function') return;
+    try {
+        await discussionsStore.fetchContextStatus(id);
+    } catch (e) {
+        // Context telemetry is best-effort: never block the companion.
+    }
+}
 
 // -- Clipboard ---------------------------------------------------------------
 /** Message id that was most recently copied, so its button can confirm. */
@@ -640,6 +691,7 @@ async function ensureDiscussion(force = true) {
     isLoadingDiscussion.value = true;
     try {
         await discussionsStore.selectDiscussion(id, null, true);
+        await refreshContextStatus(id);
     } finally {
         isLoadingDiscussion.value = false;
     }
@@ -807,6 +859,7 @@ async function syncAfterGeneration(appId = activeAppId.value) {
     syncInFlight = (async () => {
         try {
             await appsStore.refreshFiles(appId);
+            await refreshContextStatus(appId);
             const snapshot = generationSnapshot.value;
             if (snapshot) {
                 changedPaths.value = [..._versionSnapshot().entries()]
@@ -991,6 +1044,94 @@ const EFFORT_LEVELS = [
 const isSkillPickerOpen = ref(false);
 const isToolPickerOpen = ref(false);
 
+// -- RAG datastores (mirrors the main composer / attach menu) ----------------
+// The FULL `availableRagStores` list (owned + shared) is always visible, and
+// every datastore is active by default: a discussion that has never had a RAG
+// selection is treated as "all selected" until the user changes it.
+const ragTouchedDiscussions = new Set();
+
+const activeDiscussionId = computed(
+    () => discussionsStore.currentDiscussionId || activeAppId.value
+);
+
+/** Raw persisted selection (never the default-all fallback). */
+const persistedRagIds = computed(() => {
+    const raw = activeDiscussion.value?.rag_datastore_ids;
+    return Array.isArray(raw) ? raw : [];
+});
+
+const ragSelectionTouched = computed(() => {
+    const id = activeDiscussionId.value;
+    return Boolean(id) && ragTouchedDiscussions.has(id);
+});
+
+/**
+ * Effective selection shown in the list: the persisted ids when there are any,
+ * otherwise ALL available datastores (checked-by-default) unless the user has
+ * explicitly cleared the selection in this session.
+ */
+const ragStoreSelection = computed(() => {
+    if (persistedRagIds.value.length > 0) return persistedRagIds.value;
+    if (ragSelectionTouched.value) return [];
+    return availableRagStores.value.map(store => store.id);
+});
+
+function isRagSelected(storeId) {
+    return ragStoreSelection.value.includes(storeId);
+}
+
+async function persistRagSelection(ids) {
+    const discussionId = activeDiscussionId.value;
+    if (!discussionId) return;
+    ragTouchedDiscussions.add(discussionId);
+    try {
+        await discussionsStore.updateDiscussionRagStores({
+            discussionId,
+            ragDatastoreIds: ids,
+        });
+    } catch (e) {
+        // The store already surfaced the failure.
+    }
+}
+
+async function toggleRagStore(storeId) {
+    const current = new Set(ragStoreSelection.value);
+    if (current.has(storeId)) current.delete(storeId);
+    else current.add(storeId);
+    await persistRagSelection(Array.from(current));
+}
+
+async function selectAllRagStores() {
+    await persistRagSelection(availableRagStores.value.map(store => store.id));
+}
+
+async function clearAllRagStores() {
+    await persistRagSelection([]);
+}
+
+/**
+ * Seed every available datastore into a discussion that has never had a RAG
+ * selection, so the backend also sees the default-all choice.
+ */
+async function ensureDefaultRagSelection() {
+    const discussion = activeDiscussion.value;
+    const discussionId = activeDiscussionId.value;
+    if (!discussion || !discussionId) return;
+    if (availableRagStores.value.length === 0) return;
+    if (ragTouchedDiscussions.has(discussionId)) return;
+    if (persistedRagIds.value.length > 0) return;
+
+    const allIds = availableRagStores.value.map(store => store.id);
+    try {
+        await discussionsStore.updateDiscussionRagStores({
+            discussionId,
+            ragDatastoreIds: allIds,
+        });
+    } catch (e) {
+        // The store already surfaced the failure; keep the UI usable.
+    }
+}
+
 const capabilities = computed(() => companionConfig.value?.capabilities || {});
 const companionEffort = computed(() => companionConfig.value?.effort - null);
 const attachedSkillNames = computed(() => companionConfig.value?.skills || []);
@@ -1037,6 +1178,10 @@ async function loadDesignPanel() {
     if (availableMcps.value.length === 0) {
         await dataStore.fetchMcps();
     }
+    if (availableRagStores.value.length === 0) {
+        await dataStore.fetchDataStores();
+    }
+    await ensureDefaultRagSelection();
 }
 
 async function toggleCapability(key) {
@@ -1069,6 +1214,21 @@ async function toggleSkill(skillName) {
 }
 
 // -- Lifecycle ---------------------------------------------------------------
+// Opening the settings tab (or having the datastore list arrive while it is
+// open) must re-run the default-all seeding: the creation flow can bind the
+// discussion after the panel was first loaded.
+watch(activeTab, async (tab) => {
+    if (tab !== 'settings') return;
+    await loadDesignPanel();
+});
+
+watch(availableRagStores, async (stores) => {
+    if (!stores?.length) return;
+    if (activeTab.value === 'settings' || props.open) {
+        await ensureDefaultRagSelection();
+    }
+});
+
 watch(
     () => props.open,
     async (open) => {
@@ -1598,6 +1758,47 @@ function openVersionsFor(path) {
                 </div>
             </div>
 
+            <!-- Context usage bar: same segments/total as the main composer. -->
+            <div
+                v-if="showContextBar"
+                class="shrink-0 px-2.5 py-1.5 border-t border-border-main bg-bg-card/40"
+            >
+                <div class="flex items-center gap-2">
+                    <span class="text-[9px] font-black uppercase tracking-widest text-gray-400 shrink-0">
+                        Context
+                    </span>
+                    <div
+                        class="grow h-2 rounded-full overflow-hidden flex border transition-all shadow-inner"
+                        :class="contextTotalPercentage >= 100
+                            ? 'bg-red-600/20 border-red-500'
+                            : (contextTotalPercentage >= 90
+                                ? 'bg-gray-200 dark:bg-gray-800 border-red-400'
+                                : (contextTotalPercentage >= 75
+                                    ? 'bg-gray-200 dark:bg-gray-800 border-yellow-500'
+                                    : 'bg-gray-200 dark:bg-gray-800 border-border-main'))"
+                        :title="`${contextCurrentTokens.toLocaleString()} / ${contextMaxTokens.toLocaleString()} tokens (${Math.round(contextTotalPercentage)}%)`"
+                    >
+                        <div
+                            v-for="part in contextParts"
+                            :key="part.label"
+                            :class="[part.colorClass, 'h-full transition-all duration-300 border-r border-black/10 last:border-0 shrink-0']"
+                            :style="{ width: `${Math.max(part.value > 0 ? 2 : 0, Math.min(100, contextPercentage(part.value)))}%` }"
+                            :title="`${part.label}: ${Number(part.value).toLocaleString()} tokens`"
+                        ></div>
+                    </div>
+                    <span
+                        class="font-mono text-[9.5px] whitespace-nowrap shrink-0"
+                        :class="contextTotalPercentage >= 90
+                            ? 'text-red-500'
+                            : (contextTotalPercentage >= 75 ? 'text-amber-500' : 'text-gray-500')"
+                    >
+                        <span class="font-bold">{{ Math.round(contextTotalPercentage) }}%</span>
+                        <span class="opacity-40 mx-1">·</span>
+                        <span>{{ contextCurrentTokens.toLocaleString() }}/{{ contextMaxTokens.toLocaleString() }}</span>
+                    </span>
+                </div>
+            </div>
+
             <div class="shrink-0 p-2 border-t border-border-main">
                 <!-- Pasted image waiting for the next turn. -->
                 <div v-if="pastedImage" class="mb-1.5 flex items-center gap-2 rounded-lg border border-border-main bg-bg-main p-1.5">
@@ -1840,6 +2041,65 @@ function openVersionsFor(path) {
                             <span class="text-[8px] uppercase tracking-wider text-gray-400">
                                 {{ skill.is_system ? 'system' : 'mine' }}
                             </span>
+                        </button>
+                    </div>
+                </section>
+
+                <!-- RAG datastores: full list, all checked by default -->
+                <section>
+                    <div class="flex items-center justify-between gap-2">
+                        <h4 class="design-section-title !mb-0">
+                            RAG datastores
+                            <span class="text-[9px] font-bold normal-case tracking-normal text-gray-400 ml-1">
+                                {{ ragStoreSelection.length }}/{{ availableRagStores.length }}
+                            </span>
+                        </h4>
+                        <div v-if="canEdit && availableRagStores.length" class="flex items-center gap-2">
+                            <button
+                                @click="selectAllRagStores"
+                                class="text-[9px] font-black uppercase tracking-wider text-gray-500 hover:text-blue-600 dark:hover:text-blue-400 hover:underline"
+                                title="Select every datastore"
+                            >All</button>
+                            <button
+                                @click="clearAllRagStores"
+                                class="text-[9px] font-black uppercase tracking-wider text-gray-500 hover:text-red-600 dark:hover:text-red-400 hover:underline"
+                                title="Clear every datastore"
+                            >None</button>
+                        </div>
+                    </div>
+
+                    <p v-if="availableRagStores.length === 0" class="design-note">
+                        No datastores yet. Create one in the Data Studio to ground the companion in your knowledge.
+                    </p>
+
+                    <div
+                        v-else
+                        class="mt-1 max-h-48 overflow-y-auto custom-scrollbar rounded-lg border border-border-main divide-y divide-border-main"
+                    >
+                        <button
+                            v-for="store in availableRagStores"
+                            :key="store.id"
+                            :disabled="!canEdit"
+                            @click="toggleRagStore(store.id)"
+                            class="w-full text-left px-2 py-1.5 flex items-center gap-1.5 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-60"
+                            :class="isRagSelected(store.id) ? 'bg-green-50 dark:bg-green-950/40' : ''"
+                        >
+                            <span
+                                class="w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0"
+                                :class="isRagSelected(store.id)
+                                    ? 'bg-green-500 border-green-500 text-white'
+                                    : 'border-gray-300 dark:border-gray-600'"
+                                aria-hidden="true"
+                            >
+                                <svg v-if="isRagSelected(store.id)" viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="4">
+                                    <path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round" />
+                                </svg>
+                            </span>
+                            <span class="text-[10px] font-semibold truncate flex-1">{{ store.name }}</span>
+                            <span
+                                class="text-[8px] uppercase tracking-wider"
+                                :class="isRagSelected(store.id) ? 'text-green-600 dark:text-green-400' : 'text-gray-400'"
+                            >{{ isRagSelected(store.id) ? 'On' : 'Off' }}</span>
                         </button>
                     </div>
                 </section>

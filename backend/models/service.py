@@ -373,6 +373,9 @@ class ZooAppInfo(BaseModel):
     autostart: bool = False
     has_config_schema: bool = False
     has_dot_env_config: bool = False
+    # App Studio project id backing an installed app (admin-only fields; the
+    # zoo endpoints require an admin). Lets the card open the app in Studio.
+    studio_project_id: Optional[str] = None
     
     @field_validator('version', 'creation_date', 'last_update_date', mode='before')
     def coerce_to_string(cls, v):
@@ -464,7 +467,10 @@ class ZooPromptInfoResponse(BaseModel):
 class AppInstallRequest(BaseModel):
     repository: str
     folder_name: str
-    port: int = Field(..., gt=1024, lt=65536)
+    # Apps are served by the platform under their studio sub-path: no port is
+    # allocated for them. The field stays optional so the admin UI can install
+    # an app without one; MCP servers still require a valid port.
+    port: Optional[int] = Field(None, gt=1024, lt=65536)
     autostart: bool = False
 
 class PromptInstallRequest(BaseModel):
@@ -543,6 +549,9 @@ class AppPublic(AppBase):
     has_config_schema: bool = False
     has_dot_env_config: bool = False
     item_type: Optional[str] = 'app'
+    # App Studio project id backing an installed/published app (used by the
+    # admin screens to jump straight into the Studio workspace).
+    studio_project_id: Optional[str] = None
 
 class ToolInfo(BaseModel):
     name: str

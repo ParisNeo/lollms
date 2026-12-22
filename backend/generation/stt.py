@@ -45,6 +45,57 @@ def _call_transcribe(method, payload, language=None, progress_callback=None):
     return method(payload)
 
 
+def _looks_like_wav(audio_bytes: bytes) -> bool:
+    return isinstance(audio_bytes, (bytes, bytearray)) and len(audio_bytes) >= 12 \
+        and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE"
+
+
+def _normalize_wav_bytes(audio_bytes: bytes) -> bytes:
+    """Convert arbitrary audio (webm/ogg/mp3/wav) to a 16 kHz mono 16-bit PCM WAV.
+
+    The audio.cpp STT daemon requires 16 kHz mono PCM WAV. Recorded webm/mp3
+    uploads must therefore be transcoded. Uses ``pydub`` when available; returns
+    the original bytes untouched when conversion is impossible so the engine can
+    still attempt a best-effort decode and report its own error. The shortcut
+    keeps an already-16k-mono WAV from being re-encoded unnecessarily.
+    """
+    try:
+        if _looks_like_wav(audio_bytes) and _is_16k_mono_pcm_wav(audio_bytes):
+            return bytes(audio_bytes)
+    except Exception:
+        pass
+    try:
+        from pydub import AudioSegment  # local import; pydub is optional
+        import io as _io
+        segment = AudioSegment.from_file(_io.BytesIO(audio_bytes))
+        segment = segment.set_frame_rate(16000).set_channels(1).set_sample_width(2)
+        out = _io.BytesIO()
+        segment.export(out, format="wav")
+        return out.getvalue()
+    except Exception:
+        # ffmpeg/pydub unavailable or the container is unrecognised: hand the
+        # bytes over as-is and let the engine decide.
+        return audio_bytes
+
+
+def _is_16k_mono_pcm_wav(audio_bytes: bytes) -> bool:
+    """Read the WAV fmt chunk (no external deps) and verify 16 kHz / mono / PCM."""
+    if len(audio_bytes) < 44:
+        return False
+    import struct
+    pos = 12  # skip RIFF header
+    while pos + 8 <= len(audio_bytes):
+        chunk_id = audio_bytes[pos:pos + 4]
+        chunk_size = struct.unpack("<I", audio_bytes[pos + 4:pos + 8])[0]
+        if chunk_id == b"fmt " and pos + 8 + 16 <= len(audio_bytes):
+            fmt = pos + 8
+            audio_format, channels, sample_rate = struct.unpack("<HHI", audio_bytes[fmt:fmt + 8])
+            bits_per_sample = struct.unpack("<H", audio_bytes[fmt + 14:fmt + 16])[0]
+            return audio_format == 1 and channels == 1 and sample_rate == 16000 and bits_per_sample == 16
+        pos += 8 + chunk_size + (chunk_size & 1)
+    return False
+
+
 def _execute_transcription(stt_engine, audio_bytes: bytes, language: str = None,
                            progress_callback=None) -> str:
     """Transcribe raw ``audio_bytes`` using the given STT engine.
@@ -54,7 +105,11 @@ def _execute_transcription(stt_engine, audio_bytes: bytes, language: str = None,
     which is what several backends require. An optional ``language`` hint and a
     ``progress_callback`` (``fn(fraction, info)``) are forwarded when the
     backend supports them.
+
+    Audio is normalised to 16 kHz mono PCM WAV first so local daemons (audio.cpp)
+    accept recorded webm/mp3 uploads without a manual ffmpeg step.
     """
+    audio_bytes = _normalize_wav_bytes(audio_bytes)
     in_memory_error = None
     for method_name in ("transcribe_audio", "transcribe"):
         method = getattr(stt_engine, method_name, None)

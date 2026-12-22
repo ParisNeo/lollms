@@ -83,7 +83,9 @@ async function verifyPort() {
 }
 
 async function handleInstall() {
-    if (!app.value) return;
+    if (!app.value) {
+        return;
+    }
 
     if (isMcp.value && portStatus.value !== 'available') {
         uiStore.addNotification('Please verify an available port before installing.', 'warning');
@@ -133,6 +135,7 @@ function handleClose() {
 <template>
     <GenericModal
         v-if="app"
+        modalName="appInstall"
         title="Install"
         @close="handleClose"
     >

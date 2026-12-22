@@ -1,9 +1,11 @@
 <script setup>
-import { onMounted, computed, watch, ref } from 'vue';
+import { onMounted, onUnmounted, computed, watch, ref } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useAdminStore } from '../../../stores/admin';
 import { useTasksStore } from '../../../stores/tasks';
 import { useUiStore } from '../../../stores/ui';
+import { useAppsStore } from '../../../stores/apps';
+import useEventBus from '../../../services/eventBus';
 import IconRefresh from '../../../assets/icons/IconRefresh.vue';
 import IconTrash from '../../../assets/icons/IconTrash.vue';
 import IconArrowUp from '../../../assets/icons/IconArrowUp.vue';
@@ -19,6 +21,8 @@ import AppCardSkeleton from '../../ui/Cards/AppCardSkeleton.vue';
 const adminStore = useAdminStore();
 const tasksStore = useTasksStore();
 const uiStore = useUiStore();
+const appsStore = useAppsStore();
+const { on: onBus, off: offBus } = useEventBus();
 
 const { appFilters } = adminStore;
 const { 
@@ -99,9 +103,32 @@ watch(activeSubTab, (newTab) => {
     if (newTab === 'source') adminStore.fetchZooRepositories();
 });
 
+// Installing/updating an app runs as a background task: when it finishes the
+// zoo list must be re-fetched, otherwise the card stays stuck in its
+// "Installing..." state until the admin navigates away and back.
+const _INSTALL_TASK_PREFIXES = [
+    'Installing app: ',
+    'Installing MCP: ',
+    'Updating app: ',
+    'Fixing item: ',
+    'Purging item: ',
+];
+
+function handleTaskCompleted(task) {
+    if (!task?.name) return;
+    if (!_INSTALL_TASK_PREFIXES.some(prefix => task.name.startsWith(prefix))) return;
+    adminStore.fetchZooApps(true);
+    adminStore.fetchInstalledApps(true);
+}
+
 onMounted(() => {
     if (activeSubTab.value === 'zoo') adminStore.fetchZooApps();
     if (activeSubTab.value === 'source') adminStore.fetchZooRepositories();
+    onBus('task:completed', handleTaskCompleted);
+});
+
+onUnmounted(() => {
+    offBus('task:completed', handleTaskCompleted);
 });
 
 const itemsWithTaskStatus = computed(() => {
@@ -179,7 +206,17 @@ async function handleDeleteRepository(repo) {
     }
 }
 
-function handleInstallItem(item) { uiStore.openModal('appInstall', { app: item, type: 'apps' }); }
+function handleInstallItem(item) {
+    uiStore.openModal('appInstall', { app: item, type: 'apps' });
+}
+
+function handleOpenStudio(item) {
+    if (item?.studio_project_id) {
+        appsStore.openAppInStudio(item.studio_project_id);
+    } else {
+        uiStore.addNotification('This app is not linked to an Apps Studio project.', 'warning');
+    }
+}
 async function handleUpdateApp(app) { 
     if (await uiStore.showConfirmation({ title: `Update '${app.name}'?`, confirmText: 'Update' })) { 
         await adminStore.updateApp(app.id); 
@@ -500,7 +537,8 @@ async function handleRefreshCache() {
                         :task="item.task" 
                         :is-starred="starredItems.includes(item.name)" 
                         @star="handleStarToggle(item.name)" 
-                        @install="handleInstallItem(item)" 
+                        @install="handleInstallItem(item)"
+                        @open-studio="handleOpenStudio(item)" 
                         @update="handleUpdateApp(item)" 
                         @uninstall="handleUninstallApp(item)" 
                         @delete="handleDeleteRegisteredItem(item)" 

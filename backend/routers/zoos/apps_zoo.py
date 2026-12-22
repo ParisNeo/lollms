@@ -195,7 +195,8 @@ def get_available_zoo_apps(
             'icon': app.icon, 'is_installed': app.is_installed, 'description': app.description,
             'author': app.author, 'version': app.version, 'category': app.category,
             'tags': app.tags or [], 'status': app.status, 'port': app.port, 'autostart': app.autostart,
-            'item_type': (app.app_metadata or {}).get('item_type', 'app')
+            'item_type': (app.app_metadata or {}).get('item_type', 'app'),
+            'studio_project_id': (app.app_metadata or {}).get('studio_discussion_id'),
         }
 
         if app.is_installed and key in all_items_map:

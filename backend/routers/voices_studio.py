@@ -26,6 +26,7 @@ from backend.session import (
 )
 from backend.discussion import get_user_discussion
 from backend.generation.tts import _clean_text_for_tts
+from backend.generation import tts_engine
 
 try:
     from pydub import AudioSegment
@@ -43,6 +44,17 @@ voices_studio_router = APIRouter(
 class SynthesizeTTSRequest(TestTTSRequest):
     voice_id: Optional[str] = None
     model: Optional[str] = None
+    # Preset voice id of the active TTS model (e.g. a Kokoro voice like
+    # ``af_heart``). When set it is forwarded as ``voice`` to the engine.
+    preset_voice: Optional[str] = None
+    # Voice cloning: use the selected profile's reference clip as the cloning
+    # reference instead of a preset voice. ``reference_text`` is the transcript
+    # of the reference clip (some audio.cpp families accept/require it).
+    use_reference: Optional[bool] = None
+    reference_text: Optional[str] = None
+    task: Optional[str] = None
+    instruct: Optional[str] = None
+
 
 def get_user_voices_path(username: str) -> Path:
     safe_uname = secure_filename(username)
@@ -340,9 +352,19 @@ async def test_voice(
 
     temp_test_file_path = None
     effective_voice_path_str = None
+    preset_voice = (request.preset_voice or "").strip() or None
+    model_to_use = (request.model or "").strip() or None
+
+    # A selected profile is a CLONING reference by default (audio.cpp cloning
+    # families: chatterbox, qwen3_tts_base) unless a preset voice was chosen or
+    # the caller explicitly opts out with use_reference=False.
+    use_reference = request.use_reference
+    if use_reference is None:
+        use_reference = bool(voice_file_path) and not preset_voice
 
     try:
-        if voice_file_path:
+        reference_audio_path = None
+        if voice_file_path and use_reference:
             reverb_params_dict = request.reverb_params.model_dump() if request.reverb_params else {}
             needs_fx = (
                 abs((request.pitch or 1.0) - 1.0) > 0.01 or
@@ -361,24 +383,35 @@ async def test_voice(
                 effective_voice_path_str = str(temp_test_file_path.resolve())
             else:
                 effective_voice_path_str = str(voice_file_path.resolve())
+            reference_audio_path = effective_voice_path_str
 
-        # Generate audio via active TTS engine
-        raw_audio = lc.tts.generate_audio(
-            text=clean_prompt,
-            voice=effective_voice_path_str,
-            language=language_to_use
+        # Route through the engine capability layer: a reference clip goes to
+        # ``reference_audio`` (implies task=clon), a preset voice goes to
+        # ``voice``, and the model family is forwarded when known.
+        result = tts_engine.synthesize(
+            lc.tts,
+            clean_prompt,
+            model=model_to_use,
+            voice=preset_voice if not reference_audio_path else None,
+            reference_audio=reference_audio_path,
+            reference_text=request.reference_text,
+            language=language_to_use,
+            task=request.task,
+            speed=request.speed,
+            instruct=request.instruct,
         )
 
-        audio_bytes = _normalize_audio_bytes(raw_audio)
-        audio_b64 = base64.b64encode(audio_bytes).decode('utf-8')
-        return {"audio_b64": audio_b64}
+        return {"audio_b64": result["audio_b64"]}
 
+    except HTTPException:
+        raise
     except Exception as e:
         trace_exception(e)
         raise HTTPException(status_code=500, detail=f"TTS synthesis failed: {str(e)}")
     finally:
         if temp_test_file_path and temp_test_file_path.exists():
             temp_test_file_path.unlink(missing_ok=True)
+
 
 @voices_studio_router.post("/synthesize", response_model=Dict[str, str])
 async def direct_synthesize_speech(
@@ -491,18 +524,18 @@ async def audio_to_audio_translation(
                 voice_path = str(file_path.resolve())
 
     try:
-        raw_synth = lc_tts.tts.generate_audio(
-            text=_clean_text_for_tts(translated_text),
-            voice=voice_path,
-            language=language_to_use
+        result = tts_engine.synthesize(
+            lc_tts.tts,
+            _clean_text_for_tts(translated_text),
+            voice=None,
+            reference_audio=voice_path,
+            language=language_to_use,
         )
-        synthesized_bytes = _normalize_audio_bytes(raw_synth)
-        audio_b64 = base64.b64encode(synthesized_bytes).decode('utf-8')
         return {
             "source_text": source_text,
             "translated_text": translated_text,
             "target_language": language_to_use,
-            "audio_b64": audio_b64
+            "audio_b64": result["audio_b64"]
         }
     except Exception as e:
         trace_exception(e)
@@ -1059,3 +1092,211 @@ async def get_stt_job(
             "error": job.get("error"),
         }
     return snapshot
+
+
+# --------------------------------------------------------------------------- #
+# Local audio engine capabilities (audio.cpp shared daemon & friends).
+#
+# The studio surfaces what the bound TTS/STT engine can actually do so the UI
+# can offer preset voices, voice cloning, model-family routing, device pinning
+# and shared-daemon diagnostics — all feature-detected through `tts_engine`
+# so non-audio.cpp bindings degrade gracefully.
+# --------------------------------------------------------------------------- #
+
+
+def _load_tts_engine(current_user: UserAuthDetails):
+    lc = build_lollms_client_from_params(
+        username=current_user.username, load_llm=False, load_tts=True
+    )
+    return getattr(lc, "tts", None)
+
+
+def _load_stt_engine(current_user: UserAuthDetails):
+    lc = build_lollms_client_from_params(
+        username=current_user.username, load_llm=False, load_stt=True
+    )
+    return getattr(lc, "stt", None)
+
+
+@voices_studio_router.get("/engine/status", response_model=Dict[str, Any])
+async def get_tts_engine_status(current_user: UserAuthDetails = Depends(get_current_active_user)):
+    """Report the bound TTS engine: capabilities, shared-daemon state, port."""
+    engine = _load_tts_engine(current_user)
+    return tts_engine.engine_status(engine)
+
+
+@voices_studio_router.get("/engine/stt-status", response_model=Dict[str, Any])
+async def get_stt_engine_status(current_user: UserAuthDetails = Depends(get_current_active_user)):
+    """Report the bound STT engine: capabilities, shared-daemon state, port."""
+    engine = _load_stt_engine(current_user)
+    return tts_engine.engine_status(engine)
+
+
+@voices_studio_router.get("/engine/models", response_model=Dict[str, Any])
+async def get_tts_engine_models(
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+    include_zoo_details: bool = False,
+):
+    """List installable/installed TTS models (never voices). Optionally returns
+    the full zoo catalogue (repo, file, voices, cloning flag, tags)."""
+    engine = _load_tts_engine(current_user)
+    result = tts_engine.list_models(engine)
+    if include_zoo_details:
+        result["zoo_details"] = tts_engine.get_zoo(engine)
+    return result
+
+
+@voices_studio_router.get("/engine/voices", response_model=Dict[str, Any])
+async def get_tts_engine_voices(
+    model: Optional[str] = None,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Return the preset voices of the active (or requested) TTS model."""
+    engine = _load_tts_engine(current_user)
+    return tts_engine.list_voices(engine, model=model)
+
+
+@voices_studio_router.get("/engine/devices", response_model=Dict[str, Any])
+async def get_tts_engine_devices(current_user: UserAuthDetails = Depends(get_current_active_user)):
+    """List compute devices / backends supported by the local TTS runtime."""
+    engine = _load_tts_engine(current_user)
+    return tts_engine.list_devices(engine)
+
+
+@voices_studio_router.get("/engine/check", response_model=Dict[str, Any])
+async def check_tts_engine_runtime(current_user: UserAuthDetails = Depends(get_current_active_user)):
+    """Verify the local audio.cpp runtime (binaries, eSpeak) is installed."""
+    engine = _load_tts_engine(current_user)
+    return tts_engine.check_runtime(engine)
+
+
+
+
+@voices_studio_router.post("/engine/device", response_model=Dict[str, Any])
+async def set_tts_engine_device(
+    payload: Dict[str, Any],
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Pin the TTS engine backend/device/threads for the active profile."""
+    engine = _load_tts_engine(current_user)
+    return tts_engine.set_device(
+        engine,
+        backend=(payload or {}).get("backend"),
+        device=(payload or {}).get("device"),
+        device_name=(payload or {}).get("device_name"),
+        threads=(payload or {}).get("threads"),
+    )
+
+
+@voices_studio_router.post("/engine/daemon/start", response_model=Dict[str, Any])
+async def start_tts_engine_daemon(
+    payload: Optional[Dict[str, Any]] = None,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Ensure the shared audio.cpp daemon is running (attach or start)."""
+    engine = _load_tts_engine(current_user)
+    model = (payload or {}).get("model")
+    timeout_s = float((payload or {}).get("timeout_s", 45.0) or 45.0)
+    return tts_engine.ensure_daemon(engine, model=model, timeout_s=timeout_s)
+
+
+@voices_studio_router.post("/engine/daemon/stop", response_model=Dict[str, Any])
+async def stop_tts_engine_daemon(current_user: UserAuthDetails = Depends(get_current_active_user)):
+    """Unload the resident model (and stop the daemon only if we spawned it)."""
+    engine = _load_tts_engine(current_user)
+    return tts_engine.shutdown_daemon(engine)
+
+
+@voices_studio_router.post("/engine/runtime/install", response_model=Dict[str, Any])
+async def install_tts_engine_runtime(
+    payload: Optional[Dict[str, Any]] = None,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Install or repair the local audio.cpp runtime (prebuilt archive)."""
+    engine = _load_tts_engine(current_user)
+    accelerator = (payload or {}).get("accelerator")
+    force = bool((payload or {}).get("force", False))
+    return tts_engine.install_runtime(engine, accelerator=accelerator, force=force)
+
+
+@voices_studio_router.post("/engine/models/install", response_model=Dict[str, Any])
+async def install_tts_engine_model(
+    payload: Dict[str, Any],
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Install a zoo model by id or integer list position (backend contract)."""
+    engine = _load_tts_engine(current_user)
+    identifier = (payload or {}).get("model") or (payload or {}).get("model_name")
+    index = (payload or {}).get("index")
+    if index is not None:
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid zoo index.")
+    return tts_engine.install_model(engine, identifier=identifier, index=index)
+
+
+@voices_studio_router.post("/engine/espeak/install", response_model=Dict[str, Any])
+async def install_tts_engine_espeak(current_user: UserAuthDetails = Depends(get_current_active_user)):
+    """Install eSpeak-ng (Kokoro-family TTS dependency) via pipmaster."""
+    engine = _load_tts_engine(current_user)
+    return tts_engine.install_espeak(engine)
+
+
+@voices_studio_router.post("/engine/clone", response_model=Dict[str, Any])
+async def clone_voice_with_engine(
+    payload: Dict[str, Any],
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """Synthesise ``text`` by cloning the selected voice profile's reference.
+
+    Body: ``{text, voice_id, reference_text?, language?, model?, voice?}``.
+    Returns ``{audio_b64, meta}``. Cloning uses the profile's reference audio as
+    ``reference_audio`` (never as ``voice``), so the audio.cpp shared daemon gets
+    the right payload.
+    """
+    text = _clean_text_for_tts((payload or {}).get("text") or "")
+    if not text:
+        raise HTTPException(status_code=400, detail="Text to synthesize cannot be empty.")
+
+    engine = _load_tts_engine(current_user)
+    if engine is None:
+        raise HTTPException(status_code=400, detail="Text-to-Speech (TTS) service is not configured or active.")
+
+    voice_id = (payload or {}).get("voice_id")
+    reference_audio_path = None
+    language_to_use = (payload or {}).get("language") or None
+
+    if voice_id:
+        voice = db.query(DBUserVoice).filter(
+            DBUserVoice.id == voice_id, DBUserVoice.owner_user_id == current_user.id
+        ).first()
+        if not voice:
+            raise HTTPException(status_code=404, detail="Voice profile not found.")
+        user_voices_path = get_user_voices_path(current_user.username)
+        candidate = user_voices_path / secure_filename(voice.file_path)
+        if not candidate.exists():
+            raise HTTPException(status_code=404, detail="Voice reference audio not found on disk.")
+        reference_audio_path = str(candidate.resolve())
+        if not language_to_use:
+            language_to_use = voice.language
+
+    if not reference_audio_path:
+        raise HTTPException(status_code=400, detail="A voice profile with reference audio is required for cloning.")
+
+    try:
+        result = tts_engine.clone_voice(
+            engine,
+            text,
+            reference_audio=reference_audio_path,
+            reference_text=(payload or {}).get("reference_text"),
+            model=(payload or {}).get("model"),
+            language=language_to_use,
+        )
+        return {"audio_b64": result["audio_b64"], "meta": result.get("meta", {})}
+    except HTTPException:
+        raise
+    except Exception as e:
+        trace_exception(e)
+        raise HTTPException(status_code=500, detail=f"Voice cloning failed: {e}")

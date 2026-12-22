@@ -98,6 +98,138 @@ const isSynthesizing = ref(false);
 const synthAudioB64 = ref(null);
 const synthAudioUrl = ref(null);
 
+// --- Local audio engine capabilities (audio.cpp shared daemon & friends) ---
+// Loaded lazily in generator mode. Every field degrades gracefully for bindings
+// that don't implement the audio.cpp extras (preset voices, cloning, daemon).
+const engineStatus = ref(null);          // result of getEngineStatus()
+const engineVoices = ref([]);            // preset voices of the active TTS model
+const enginePresetVoice = ref('');       // chosen preset voice id
+const engineCloningMode = ref(false);    // use the selected profile as a cloning reference
+const engineReferenceText = ref('');     // optional transcript of the reference clip
+const engineDevices = ref({ supported: false, devices: {} });
+const engineBusy = ref(false);           // any daemon/runtime/model action in flight
+const enginePanelOpen = ref(false);      // show the collapsible engine panel
+const engineModelsInfo = ref({ models: [], installed: [], zoo: [] });
+const engineDeviceSelection = ref({ backend: '', device: '', threads: null });
+
+const engineSupportsCloning = computed(() => {
+    const caps = engineStatus.value?.capabilities || {};
+    return !!caps.clone_voice || (engineModelsInfo.value.cloning_models || []).length > 0;
+});
+const engineDaemon = computed(() => engineStatus.value?.daemon || { supported: false });
+const engineIsAudioCpp = computed(() => !!engineStatus.value?.is_audio_cpp);
+
+async function refreshEngineInfo() {
+    if (!isTtsActive.value) return;
+    const [status, voicesInfo] = await Promise.all([
+        voicesStore.getEngineStatus(),
+        voicesStore.getEngineVoices(),
+    ]);
+    engineStatus.value = status;
+    engineVoices.value = voicesInfo?.voices || [];
+    // Preset voice is only meaningful when the model advertises voices and the
+    // user isn't in cloning mode.
+    if (!engineVoices.value.includes(enginePresetVoice.value)) {
+        enginePresetVoice.value = '';
+    }
+}
+
+async function refreshEnginePanelDetails() {
+    if (!engineIsAudioCpp.value) return;
+    engineBusy.value = true;
+    try {
+        const [models, devices] = await Promise.all([
+            voicesStore.getEngineModels(true),
+            voicesStore.getEngineDevices(),
+        ]);
+        engineModelsInfo.value = models || { models: [], installed: [], zoo: [] };
+        engineDevices.value = devices || { supported: false, devices: {} };
+    } finally {
+        engineBusy.value = false;
+    }
+}
+
+function toggleEnginePanel() {
+    enginePanelOpen.value = !enginePanelOpen.value;
+    if (enginePanelOpen.value) refreshEnginePanelDetails();
+}
+
+async function handleEngineStartDaemon() {
+    engineBusy.value = true;
+    try {
+        await voicesStore.startEngineDaemon();
+        await refreshEngineInfo();
+    } finally {
+        engineBusy.value = false;
+    }
+}
+
+async function handleEngineStopDaemon() {
+    engineBusy.value = true;
+    try {
+        await voicesStore.stopEngineDaemon();
+        await refreshEngineInfo();
+    } finally {
+        engineBusy.value = false;
+    }
+}
+
+async function handleEngineCheckRuntime() {
+    engineBusy.value = true;
+    try {
+        const result = await voicesStore.checkEngineRuntime();
+        if (result?.supported) {
+            uiStore.addNotification(
+                result.ok ? 'Audio runtime is installed and ready.' : 'Audio runtime is missing — install it from this panel.',
+                result.ok ? 'success' : 'warning'
+            );
+        } else {
+            uiStore.addNotification('This TTS binding does not expose a local runtime check.', 'info');
+        }
+        await refreshEngineInfo();
+    } finally {
+        engineBusy.value = false;
+    }
+}
+
+async function handleEngineInstallRuntime() {
+    engineBusy.value = true;
+    try {
+        await voicesStore.installEngineRuntime();
+        await refreshEngineInfo();
+    } catch (_) { /* notification already shown by the store */ } finally {
+        engineBusy.value = false;
+    }
+}
+
+async function handleEngineInstallModel(modelEntry) {
+    engineBusy.value = true;
+    try {
+        await voicesStore.installEngineModel({
+            model: modelEntry?.id || modelEntry?.model || null,
+            index: modelEntry?.index ?? null,
+        });
+        await refreshEnginePanelDetails();
+    } catch (_) { /* store shows the notification */ } finally {
+        engineBusy.value = false;
+    }
+}
+
+async function handleEngineApplyDevice() {
+    engineBusy.value = true;
+    try {
+        await voicesStore.setEngineDevice({
+            backend: engineDeviceSelection.value.backend || null,
+            device: engineDeviceSelection.value.device === '' ? null : Number(engineDeviceSelection.value.device),
+            threads: engineDeviceSelection.value.threads === null || engineDeviceSelection.value.threads === ''
+                ? null : Number(engineDeviceSelection.value.threads),
+        });
+        await refreshEngineInfo();
+    } catch (_) { /* store shows the notification */ } finally {
+        engineBusy.value = false;
+    }
+}
+
 // --- Mode 2: Voice Cloning Library State ---
 const selectedVoiceId = ref(null);
 const isAddFormVisible = ref(false);
@@ -189,9 +321,13 @@ async function handleGenerateSpeech() {
     synthAudioUrl.value = null;
 
     try {
+        const useCloning = engineCloningMode.value && !!synthSelectedVoiceId.value;
         const payload = {
             text: synthText.value.trim(),
             voice_id: synthSelectedVoiceId.value || null,
+            preset_voice: (!useCloning && enginePresetVoice.value) ? enginePresetVoice.value : null,
+            use_reference: useCloning ? true : null,
+            reference_text: useCloning && engineReferenceText.value.trim() ? engineReferenceText.value.trim() : null,
             language: synthLanguage.value || 'en',
             speed: synthSpeed.value
         };
@@ -453,8 +589,16 @@ onMounted(() => {
     dataStore.fetchAvailableTtsModels();
     dataStore.fetchAvailableSttModels();
     openVoiceFromQuery();
+    refreshEngineInfo();
     window.addEventListener('lollms:new-voice-profile', handleNewVoiceProfileEvent);
 });
+
+// Refresh preset voices whenever the TTS engine changes and the generator is
+// the active view (e.g. after the user configures a download in settings).
+watch(
+    () => user.value?.tts_binding_model_name,
+    () => { if (activeMode.value === 'generator') refreshEngineInfo(); }
+);
 
 onUnmounted(() => {
     window.removeEventListener('lollms:new-voice-profile', handleNewVoiceProfileEvent);
@@ -493,6 +637,70 @@ onUnmounted(() => {
                             </div>
                             <div class="flex items-center gap-2">
                                 <span class="text-xs font-bold text-gray-400 font-mono">Engine: {{ user?.tts_binding_model_name || 'Active Binding' }}</span>
+                                <button
+                                    v-if="engineIsAudioCpp"
+                                    @click="toggleEnginePanel"
+                                    class="btn btn-secondary btn-xs"
+                                    :title="enginePanelOpen ? 'Hide engine panel' : 'Show engine capabilities'"
+                                >
+                                    {{ enginePanelOpen ? 'Hide Engine' : 'Engine' }}
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Collapsible Engine Capabilities Panel (audio.cpp shared daemon) -->
+                        <div v-if="engineIsAudioCpp" class="border border-gray-200 dark:border-gray-700 rounded-2xl overflow-hidden">
+                            <button @click="toggleEnginePanel" class="w-full flex items-center justify-between px-4 py-3 bg-gray-50 dark:bg-gray-900/40 text-left">
+                                <span class="text-xs font-black uppercase tracking-wider text-gray-600 dark:text-gray-300 flex items-center gap-2">
+                                    <span>{{ engineStatus?.binding || 'Audio Engine' }}</span>
+                                    <span v-if="engineDaemon.supported" class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase" :class="engineDaemon.running ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300' : 'bg-gray-200 text-gray-600 dark:bg-gray-700 dark:text-gray-300'">
+                                        {{ engineDaemon.running ? 'Daemon running' : 'Daemon stopped' }}<span v-if="engineDaemon.port"> :{{ engineDaemon.port }}</span>
+                                    </span>
+                                </span>
+                                <span class="text-xs text-gray-400">{{ enginePanelOpen ? '▲' : '▼' }}</span>
+                            </button>
+
+                            <div v-if="enginePanelOpen" class="p-4 space-y-4 border-t dark:border-gray-700 animate-in fade-in">
+                                <!-- Shared daemon controls -->
+                                <div v-if="engineDaemon.supported" class="flex flex-wrap items-center gap-2">
+                                    <button @click="handleEngineStartDaemon" :disabled="engineBusy" class="btn btn-secondary btn-xs">Attach / Start Daemon</button>
+                                    <button @click="handleEngineStopDaemon" :disabled="engineBusy" class="btn btn-secondary btn-xs">Unload Resident Model</button>
+                                    <button @click="handleEngineCheckRuntime" :disabled="engineBusy" class="btn btn-secondary btn-xs">Check Runtime</button>
+                                    <button @click="handleEngineInstallRuntime" :disabled="engineBusy" class="btn btn-secondary btn-xs">Install Runtime</button>
+                                    <router-link to="/settings" class="btn btn-secondary btn-xs">Configure Binding</router-link>
+                                </div>
+
+                                <!-- Device pinning -->
+                                <div v-if="engineDevices.supported" class="grid grid-cols-1 sm:grid-cols-4 gap-2 items-end">
+                                    <div>
+                                        <label class="block text-[10px] font-bold uppercase text-gray-500 mb-1">Backend</label>
+                                        <input v-model="engineDeviceSelection.backend" type="text" placeholder="auto / cuda / vulkan" class="input-field text-xs w-full">
+                                    </div>
+                                    <div>
+                                        <label class="block text-[10px] font-bold uppercase text-gray-500 mb-1">Device</label>
+                                        <input v-model="engineDeviceSelection.device" type="number" placeholder="0" class="input-field text-xs w-full">
+                                    </div>
+                                    <div>
+                                        <label class="block text-[10px] font-bold uppercase text-gray-500 mb-1">Threads</label>
+                                        <input v-model="engineDeviceSelection.threads" type="number" placeholder="auto" class="input-field text-xs w-full">
+                                    </div>
+                                    <button @click="handleEngineApplyDevice" :disabled="engineBusy" class="btn btn-secondary btn-xs h-[34px]">Apply Device</button>
+                                </div>
+
+                                <!-- Model zoo install -->
+                                <div v-if="(engineModelsInfo.zoo || []).length" class="space-y-2">
+                                    <span class="block text-[10px] font-bold uppercase text-gray-500">Model Zoo</span>
+                                    <div class="max-h-48 overflow-y-auto custom-scrollbar space-y-1">
+                                        <div v-for="entry in engineModelsInfo.zoo" :key="entry.id || entry.index" class="flex items-center justify-between gap-2 px-3 py-2 bg-gray-50 dark:bg-gray-900/40 rounded-lg">
+                                            <div class="text-xs">
+                                                <span class="font-bold text-gray-800 dark:text-gray-100">{{ entry.id || entry.name }}</span>
+                                                <span v-if="entry.cloning" class="ml-1.5 px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 text-[9px] font-bold uppercase">cloning</span>
+                                                <span v-if="entry.voices && entry.voices.length" class="ml-2 text-[10px] text-gray-400">{{ entry.voices.length }} voices</span>
+                                            </div>
+                                            <button @click="handleEngineInstallModel(entry)" :disabled="engineBusy" class="btn btn-secondary btn-xs shrink-0">Install</button>
+                                        </div>
+                                    </div>
+                                </div>
                             </div>
                         </div>
 
@@ -510,10 +718,18 @@ onUnmounted(() => {
                         <!-- Synthesis Modifiers -->
                         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 p-4 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700">
                             <div>
-                                <label class="block text-xs font-bold uppercase text-gray-500 mb-1">Voice Profile</label>
+                                <label class="block text-xs font-bold uppercase text-gray-500 mb-1">Voice Profile (Cloning Reference)</label>
                                 <select v-model="synthSelectedVoiceId" class="input-field text-xs w-full">
                                     <option value="">Default AI Voice</option>
                                     <option v-for="v in voices" :key="v.id" :value="v.id">{{ v.alias }} ({{ v.language.toUpperCase() }})</option>
+                                </select>
+                            </div>
+
+                            <div v-if="engineVoices.length">
+                                <label class="block text-xs font-bold uppercase text-gray-500 mb-1">Preset Voice ({{ engineVoices.length }})</label>
+                                <select v-model="enginePresetVoice" class="input-field text-xs w-full" :disabled="engineCloningMode && !!synthSelectedVoiceId">
+                                    <option value="">Model default</option>
+                                    <option v-for="voice in engineVoices" :key="voice" :value="voice">{{ voice }}</option>
                                 </select>
                             </div>
 
@@ -530,6 +746,19 @@ onUnmounted(() => {
                                     <span class="font-mono text-blue-500">{{ synthSpeed.toFixed(2) }}x</span>
                                 </div>
                                 <input type="range" v-model.number="synthSpeed" min="0.5" max="2.0" step="0.05" class="w-full h-1.5 bg-gray-200 dark:bg-gray-700 rounded-lg appearance-none cursor-pointer accent-blue-500">
+                            </div>
+                        </div>
+
+                        <!-- Voice cloning options -->
+                        <div v-if="engineSupportsCloning" class="p-4 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700 space-y-3">
+                            <label class="flex items-center gap-2 text-xs font-bold text-gray-700 dark:text-gray-300">
+                                <input type="checkbox" v-model="engineCloningMode" class="h-4 w-4 rounded text-blue-600 focus:ring-blue-500" :disabled="!synthSelectedVoiceId">
+                                <span>Clone the selected voice profile (zero-shot reference)</span>
+                            </label>
+                            <p v-if="!synthSelectedVoiceId" class="text-[10px] text-gray-400 italic">Select a voice profile above to enable cloning.</p>
+                            <div v-if="engineCloningMode && synthSelectedVoiceId">
+                                <label class="block text-[10px] font-bold uppercase text-gray-500 mb-1">Reference Transcript (optional, improves cloning)</label>
+                                <input v-model="engineReferenceText" type="text" class="input-field text-xs w-full" placeholder="Exact words spoken in the reference clip">
                             </div>
                         </div>
 

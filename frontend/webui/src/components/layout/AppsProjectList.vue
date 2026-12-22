@@ -58,6 +58,8 @@ const totalCount = computed(() =>
     (appsStore.ownedApps || []).length + (appsStore.zooApps || []).length
 );
 
+const isLoading = computed(() => !!appsStore.isLoadingApps);
+
 function isActive(app) {
     return appsStore.activeAppId === app.id;
 }
@@ -135,7 +137,13 @@ onBeforeUnmount(() => {
         <header class="apps-list__header">
             <span class="apps-list__title">Apps</span>
             <div class="apps-list__actions">
-                <button class="icon-btn" title="Refresh" @click="refresh">
+                <button
+                    class="icon-btn"
+                    :class="{ 'icon-btn--spin': isLoading }"
+                    :title="isLoading ? 'Loading…' : 'Refresh'"
+                    :disabled="isLoading"
+                    @click="refresh"
+                >
                     <svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                          stroke="currentColor" stroke-width="2" stroke-linecap="round"
                          stroke-linejoin="round" aria-hidden="true">
@@ -258,7 +266,11 @@ onBeforeUnmount(() => {
                     <span>System Apps</span>
                     <span class="apps-section__count">{{ systemApps.length }}</span>
                 </h4>
-                <p v-if="!systemApps.length" class="apps-section__empty">
+                <div v-if="isLoading && !systemApps.length" class="apps-section__loading" role="status" aria-live="polite">
+                    <span class="spinner" aria-hidden="true"></span>
+                    <span>Loading apps…</span>
+                </div>
+                <p v-else-if="!systemApps.length" class="apps-section__empty">
                     {{ search ? 'No matching system apps.' : 'No system apps installed.' }}
                 </p>
                 <ul class="apps-rows">
@@ -433,6 +445,41 @@ onBeforeUnmount(() => {
     font-size: 12px;
     color: var(--text-secondary);
     opacity: 0.8;
+}
+
+.apps-section__loading {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 4px;
+    padding: 6px 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.spinner {
+    width: 14px;
+    height: 14px;
+    flex: 0 0 auto;
+    border-radius: 50%;
+    border: 2px solid var(--border-subtle, rgba(127, 127, 127, 0.25));
+    border-top-color: var(--accent, #6366f1);
+    animation: apps-spin 0.7s linear infinite;
+}
+
+.icon-btn--spin svg {
+    animation: apps-spin 0.7s linear infinite;
+}
+
+@keyframes apps-spin {
+    to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .spinner,
+    .icon-btn--spin svg {
+        animation-duration: 1.6s;
+    }
 }
 
 /* Rows */

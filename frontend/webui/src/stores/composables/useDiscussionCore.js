@@ -54,6 +54,17 @@ export function useDiscussionCore(state, stores, getActions) {
             // the message list, NOT metadata — merging it would pollute the
             // store entry with numeric message indices.
 
+            // Studio projects (Apps Studio, voice, comic, character, personality
+            // builder) are hidden from `/api/discussions` by design, yet their
+            // companions keep them in this map. Preserve those entries so a list
+            // refresh (e.g. after a chat turn) does not drop the app's
+            // discussion — and with it its RAG datastore selection.
+            for (const prev of Object.values(discussions.value || {})) {
+                if (prev && prev._studioProject === true && !newDiscussions[prev.id]) {
+                    newDiscussions[prev.id] = prev;
+                }
+            }
+
             discussions.value = newDiscussions;
         } catch (error) {
             console.error("Failed to load discussions:", error);
@@ -115,6 +126,15 @@ export function useDiscussionCore(state, stores, getActions) {
             isLoadingMessages.value = true;
             messages.value = [];
 
+            // Studio discussions (app / voice / comic / character / builder) are
+            // hidden from the `/api/discussions` list, so the entry created above
+            // is a bare skeleton with no persisted RAG selection. Remember that
+            // the metadata still needs hydration, then read it from the focused
+            // endpoint once the discussion is selected.
+            const needsMetadataHydration = !Array.isArray(
+                discussions.value[discussionId]?.rag_datastore_ids
+            );
+
             if (discussionId === 'saved') {
                 activeDiscussionParticipants.value = {};
                 isLoadingMessages.value = false;
@@ -138,10 +158,32 @@ export function useDiscussionCore(state, stores, getActions) {
                 // `/api/discussions/{id}` returns the MESSAGE LIST (an array), not
                 // the discussion metadata object. Metadata (rag_datastore_ids,
                 // active_tools, ...) lives on the entry already provided by the
-                // `/api/discussions` list endpoint; data-zone hydration handles
-                // the per-discussion payload separately. We only normalise the
-                // array shape here so UI consumers never see null.
+                // `/api/discussions` list endpoint; studio discussions are absent
+                // from that list, so hydrate them from the focused endpoint or
+                // their RAG selection would be forgotten on every open.
                 if (discussions.value[discussionId]) {
+                    if (needsMetadataHydration) {
+                        try {
+                            const metaRes = await apiClient.get(
+                                `/api/discussions/${discussionId}/rag_datastore`
+                            );
+                            const entry = discussions.value[discussionId];
+                            entry.rag_datastore_ids = Array.isArray(metaRes.data?.rag_datastore_ids)
+                                ? metaRes.data.rag_datastore_ids
+                                : [];
+                            entry.active_tools = Array.isArray(metaRes.data?.active_tools)
+                                ? metaRes.data.active_tools
+                                : [];
+                            // Flag it so `loadDiscussions()` keeps this hidden
+                            // studio entry instead of dropping it from the map.
+                            entry._studioProject = true;
+                        } catch (hydrateError) {
+                            console.warn(
+                                '[discussions] could not hydrate studio discussion metadata:',
+                                hydrateError
+                            );
+                        }
+                    }
                     if (!Array.isArray(discussions.value[discussionId].rag_datastore_ids)) {
                         discussions.value[discussionId].rag_datastore_ids = [];
                     }

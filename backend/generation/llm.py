@@ -3077,7 +3077,14 @@ def build_llm_generation_router(router: APIRouter):
 
         from backend.personalities import get_active_personality
 
-        hb_personality = get_active_personality(owner_db_user, db)
+        # Apps Studio companion discussions must not inherit the user's global
+        # personality (its SOUL persona + persona-builder tools derail the model
+        # from writing app files). Keep the plain platform persona while still
+        # attaching the RAG datastores registered above, so the app agent has the
+        # same knowledge-base access as a normal discussion.
+        hb_personality = (
+            None if _is_app_discussion else get_active_personality(owner_db_user, db)
+        )
         if hb_personality is not None:
             # Handbag-first runtime: SOUL.md seeds the system prompt; the
             # dynamic preamble is prepended and user RAG sources are merged.

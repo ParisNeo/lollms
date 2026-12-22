@@ -381,6 +381,162 @@ export const useVoicesStore = defineStore('voices', () => {
         }
     }
 
+    // ── Local audio engine capabilities (audio.cpp shared daemon & friends) ──
+    // Every call degrades gracefully: a non-audio.cpp binding simply reports
+    // fewer capabilities instead of throwing, so the engine panel can hide the
+    // controls that don't apply.
+    async function getEngineStatus() {
+        try {
+            const response = await apiClient.get('/api/voices-studio/engine/status');
+            return response.data || { available: false };
+        } catch (error) {
+            console.warn('Could not read TTS engine status:', error);
+            return { available: false };
+        }
+    }
+
+    async function getSttEngineStatus() {
+        try {
+            const response = await apiClient.get('/api/voices-studio/engine/stt-status');
+            return response.data || { available: false };
+        } catch (error) {
+            console.warn('Could not read STT engine status:', error);
+            return { available: false };
+        }
+    }
+
+    async function getEngineVoices(model = null) {
+        try {
+            const response = await apiClient.get('/api/voices-studio/engine/voices', {
+                params: model ? { model } : {}
+            });
+            return response.data || { voices: [] };
+        } catch (error) {
+            console.warn('Could not list engine preset voices:', error);
+            return { voices: [] };
+        }
+    }
+
+    async function getEngineModels(includeZooDetails = false) {
+        try {
+            const response = await apiClient.get('/api/voices-studio/engine/models', {
+                params: includeZooDetails ? { include_zoo_details: true } : {}
+            });
+            return response.data || { models: [], installed: [], zoo: [] };
+        } catch (error) {
+            console.warn('Could not list engine models:', error);
+            return { models: [], installed: [], zoo: [] };
+        }
+    }
+
+    async function getEngineDevices() {
+        try {
+            const response = await apiClient.get('/api/voices-studio/engine/devices');
+            return response.data || { supported: false, devices: {} };
+        } catch (error) {
+            console.warn('Could not list engine devices:', error);
+            return { supported: false, devices: {} };
+        }
+    }
+
+    async function checkEngineRuntime() {
+        try {
+            const response = await apiClient.get('/api/voices-studio/engine/check');
+            return response.data || { supported: false };
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Runtime check failed.';
+            uiStore.addNotification(msg, 'error');
+            return { supported: false, ok: false };
+        }
+    }
+
+    async function installEngineRuntime({ accelerator = null, force = false } = {}) {
+        try {
+            const response = await apiClient.post('/api/voices-studio/engine/runtime/install', { accelerator, force });
+            if (response.data?.ok) uiStore.addNotification('Audio runtime installed.', 'success');
+            else uiStore.addNotification('Audio runtime installation did not complete.', 'warning');
+            return response.data;
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Failed to install audio runtime.';
+            uiStore.addNotification(msg, 'error');
+            throw error;
+        }
+    }
+
+    async function installEngineModel({ model = null, index = null } = {}) {
+        try {
+            const payload = {};
+            if (index !== null && index !== undefined) payload.index = index;
+            if (model) payload.model = model;
+            const response = await apiClient.post('/api/voices-studio/engine/models/install', payload);
+            if (response.data?.ok) uiStore.addNotification('Model installed.', 'success');
+            else uiStore.addNotification('Model installation did not complete.', 'warning');
+            return response.data;
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Failed to install model.';
+            uiStore.addNotification(msg, 'error');
+            throw error;
+        }
+    }
+
+    async function installEngineEspeak() {
+        try {
+            const response = await apiClient.post('/api/voices-studio/engine/espeak/install');
+            if (response.data?.ok) uiStore.addNotification('eSpeak-ng installed.', 'success');
+            return response.data;
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Failed to install eSpeak-ng.';
+            uiStore.addNotification(msg, 'error');
+            throw error;
+        }
+    }
+
+    async function setEngineDevice(payload) {
+        try {
+            const response = await apiClient.post('/api/voices-studio/engine/device', payload || {});
+            if (response.data?.ok) uiStore.addNotification('Engine device updated.', 'success');
+            return response.data;
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Failed to set engine device.';
+            uiStore.addNotification(msg, 'error');
+            throw error;
+        }
+    }
+
+    async function startEngineDaemon(model = null) {
+        try {
+            const response = await apiClient.post('/api/voices-studio/engine/daemon/start', model ? { model } : {});
+            return response.data;
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Failed to start shared daemon.';
+            uiStore.addNotification(msg, 'error');
+            throw error;
+        }
+    }
+
+    async function stopEngineDaemon() {
+        try {
+            const response = await apiClient.post('/api/voices-studio/engine/daemon/stop');
+            if (response.data?.ok) uiStore.addNotification('Resident model unloaded.', 'success');
+            return response.data;
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Failed to stop shared daemon.';
+            uiStore.addNotification(msg, 'error');
+            throw error;
+        }
+    }
+
+    async function cloneVoiceWithEngine(payload) {
+        try {
+            const response = await apiClient.post('/api/voices-studio/engine/clone', payload || {});
+            return response.data;
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Voice cloning synthesis failed.';
+            uiStore.addNotification(msg, 'error');
+            throw error;
+        }
+    }
+
     return {
         voices,
         isLoading,
@@ -410,5 +566,19 @@ export const useVoicesStore = defineStore('voices', () => {
         // Memo artefact materialization
         registerMemoArtefacts,
         saveVoiceProjectSettings,
+        // Local audio engine capabilities
+        getEngineStatus,
+        getSttEngineStatus,
+        getEngineVoices,
+        getEngineModels,
+        getEngineDevices,
+        checkEngineRuntime,
+        installEngineRuntime,
+        installEngineModel,
+        installEngineEspeak,
+        setEngineDevice,
+        startEngineDaemon,
+        stopEngineDaemon,
+        cloneVoiceWithEngine,
     };
 });

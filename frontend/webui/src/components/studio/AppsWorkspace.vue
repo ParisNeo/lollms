@@ -178,6 +178,15 @@
                         <span class="hidden md:inline text-[10px] font-bold">Sync</span>
                     </button>
                     <button
+                        v-if="githubStatus.can_submit || githubStatus.has_github_source"
+                        @click="openGithubDialog"
+                        class="btn btn-secondary btn-xs h-7 flex items-center gap-1"
+                        title="Fork this app to your GitHub and submit changes back to the zoo"
+                    >
+                        <IconGitBranch class="w-3 h-3" />
+                        <span class="hidden md:inline text-[10px] font-bold">Contribute</span>
+                    </button>
+                    <button
                         v-if="canEdit"
                         @click="openSettings"
                         class="btn btn-secondary btn-xs h-7 flex items-center gap-1"
@@ -220,7 +229,7 @@
                             v-for="entry in fileList"
                             :key="entry.path"
                             @click="selectFile(entry.path)"
-                            class="group flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg cursor-pointer transition-colors"
+                            class="group relative flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg cursor-pointer transition-colors"
                             :class="selectedPath === entry.path
                                 ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300'
                                 : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'"
@@ -229,6 +238,12 @@
                                 <IconFileText class="w-3.5 h-3.5 shrink-0 opacity-60" />
                                 <span class="truncate text-[11px] font-medium">{{ entry.path }}</span>
                                 <span
+                                    v-if="entry.visibility && entry.visibility !== 'FULL'"
+                                    class="text-[8px] font-black uppercase tracking-wider px-1 rounded shrink-0"
+                                    :class="visibilityBadgeClass(entry.visibility)"
+                                    :title="`Context visibility: ${visibilityLabel(entry.visibility)}`"
+                                >{{ visibilityShort(entry.visibility) }}</span>
+                                <span
                                     v-if="isDirty(entry.path)"
                                     class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"
                                     title="Unsaved changes"
@@ -236,12 +251,47 @@
                             </div>
                             <button
                                 v-if="canEdit"
-                                @click.stop="removeFile(entry.path)"
-                                class="p-0.5 text-gray-400 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-opacity shrink-0"
-                                title="Delete file"
+                                @click.stop="toggleFileMenu(entry.path, $event)"
+                                class="p-0.5 text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-opacity shrink-0"
+                                :class="fileMenuPath === entry.path ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'"
+                                title="File actions"
+                                aria-label="File actions"
                             >
-                                <IconTrash class="w-3 h-3" />
+                                <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
+                                    <circle cx="5" cy="12" r="1.7" />
+                                    <circle cx="12" cy="12" r="1.7" />
+                                    <circle cx="19" cy="12" r="1.7" />
+                                </svg>
                             </button>
+                            <div
+                                v-if="canEdit && fileMenuPath === entry.path"
+                                class="file-menu absolute right-1 top-full mt-1 z-40 w-44 rounded-xl border border-border-main bg-bg-card shadow-xl p-1 text-left"
+                                @click.stop
+                            >
+                                <button
+                                    class="w-full text-left px-2 py-1.5 rounded-lg text-[11px] hover:bg-gray-100 dark:hover:bg-gray-800"
+                                    @click="promptRenameFile(entry)"
+                                >Rename…</button>
+                                <div class="px-2 pt-1.5 pb-1 text-[8px] font-black uppercase tracking-widest text-gray-400">
+                                    Context visibility
+                                </div>
+                                <button
+                                    v-for="level in VISIBILITY_LEVELS"
+                                    :key="level.id"
+                                    class="w-full text-left px-2 py-1.5 rounded-lg text-[11px] hover:bg-gray-100 dark:hover:bg-gray-800 flex items-center justify-between gap-2"
+                                    :class="(entry.visibility || 'FULL') === level.id ? 'font-bold text-blue-600 dark:text-blue-400' : ''"
+                                    :title="level.hint"
+                                    @click="setFileVisibility(entry.path, level.id)"
+                                >
+                                    <span>{{ level.label }}</span>
+                                    <span v-if="(entry.visibility || 'FULL') === level.id" aria-hidden="true">✓</span>
+                                </button>
+                                <div class="my-1 border-t border-border-main"></div>
+                                <button
+                                    class="w-full text-left px-2 py-1.5 rounded-lg text-[11px] text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20"
+                                    @click="removeFile(entry.path)"
+                                >Delete</button>
+                            </div>
                         </div>
                         <div v-if="fileList.length === 0" class="p-3 text-center text-[10px] text-gray-400 italic">
                             No files yet.
@@ -760,7 +810,97 @@
                     <div class="flex items-center gap-2">
                         <button class="btn btn-secondary btn-sm" @click="publishOpen = false">Cancel</button>
                         <button class="btn btn-primary btn-sm" :disabled="isPublishing" @click="confirmPublish">
-                            {{ isPublishing ? 'Publishing…' : (publishState.published ? 'Update' : 'Publish') }}
+                            {{ isPublishing ? 'Publishing�?�' : (publishState.published ? 'Update' : 'Publish') }}
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ── CONTRIBUTE TO ZOO (GitHub fork + PR / direct push) ── -->
+        <div
+            v-if="githubOpen"
+            class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+            @click.self="githubOpen = false"
+        >
+            <div class="w-full max-w-md bg-bg-card rounded-2xl border border-border-main shadow-xl overflow-hidden">
+                <div class="flex items-center justify-between px-4 py-3 border-b border-border-main">
+                    <h3 class="text-sm font-bold flex items-center gap-2">
+                        <IconGitBranch class="w-4 h-4" />
+                        Contribute to the Apps Zoo
+                    </h3>
+                    <button class="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-800" @click="githubOpen = false">
+                        <IconXMark class="w-4 h-4" />
+                    </button>
+                </div>
+
+                <div class="p-4 space-y-3">
+                    <p class="text-[11px] text-gray-500 dark:text-gray-400 leading-relaxed">
+                        Fork this zoo app into your own GitHub project to edit it freely, then send
+                        your changes back to the official repository.
+                    </p>
+
+                    <div
+                        v-if="githubStatus.upstream"
+                        class="text-[10px] px-2 py-1.5 rounded-lg bg-gray-50 dark:bg-gray-800/60 border border-border-main font-mono"
+                    >
+                        {{ githubStatus.upstream.owner }}/{{ githubStatus.upstream.repo }}
+                    </div>
+                    <div v-else class="text-[10px] px-2 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-900/50">
+                        This app is not linked to a GitHub zoo repository, so changes cannot be submitted.
+                    </div>
+
+                    <div
+                        v-if="githubStatus.fork && !githubStatus.fork.error"
+                        class="text-[10px] px-2 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900/50"
+                    >
+                        Fork: {{ githubStatus.fork.owner }}/{{ githubStatus.fork.repo }}
+                    </div>
+
+                    <div v-if="githubResult" class="text-[10px] px-2 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-900/50 break-all">
+                        <template v-if="githubResult.direct_push">
+                            Pushed {{ githubResult.files }} file(s) directly to
+                            <span class="font-mono">{{ githubResult.branch }}</span>.
+                        </template>
+                        <template v-else-if="githubResult.pull_request">
+                            Pull request
+                            <a :href="githubResult.pull_request.url" target="_blank" class="underline">
+                                #{{ githubResult.pull_request.number }}
+                            </a>
+                            opened from <span class="font-mono">{{ githubResult.branch }}</span>.
+                        </template>
+                    </div>
+
+                    <p v-if="!githubStatus.has_token" class="text-[10px] text-amber-600 dark:text-amber-400 leading-snug">
+                        GITHUB_TOKEN is not configured on the server: local forks still work,
+                        but pushing or opening a pull request requires it.
+                    </p>
+                    <p v-else-if="githubStatus.direct_push" class="text-[10px] text-emerald-600 dark:text-emerald-400 leading-snug">
+                        You are the zoo owner: your changes are pushed straight to the repository.
+                    </p>
+                    <p v-else class="text-[10px] text-gray-500 dark:text-gray-400 leading-snug">
+                        Your changes are pushed to your fork and a pull request is opened
+                        against the official repository.
+                    </p>
+                </div>
+
+                <div class="flex items-center justify-between gap-2 px-4 py-3 border-t border-border-main bg-bg-card/60">
+                    <button
+                        class="btn btn-secondary btn-sm flex items-center gap-1"
+                        :disabled="isGithubBusy"
+                        @click="forkCurrentApp"
+                    >
+                        <IconGitBranch class="w-3 h-3" />
+                        Fork to my GitHub
+                    </button>
+                    <div class="flex items-center gap-2">
+                        <button class="btn btn-secondary btn-sm" @click="githubOpen = false">Close</button>
+                        <button
+                            class="btn btn-primary btn-sm"
+                            :disabled="isGithubBusy || !githubStatus.has_github_source || !githubStatus.has_token"
+                            @click="submitCurrentChanges"
+                        >
+                            {{ isGithubBusy ? 'Working...' : (githubStatus.direct_push ? 'Push to zoo' : 'Open pull request') }}
                         </button>
                     </div>
                 </div>
@@ -846,6 +986,7 @@ import IconUserGroup from '../../assets/icons/IconUserGroup.vue';
 import IconXMark from '../../assets/icons/IconXMark.vue';
 import IconClock from '../../assets/icons/IconClock.vue';
 import IconShare from '../../assets/icons/IconShare.vue';
+import IconGitBranch from '../../assets/icons/ui/IconGitBranch.vue';
 import IconPlayCircle from '../../assets/icons/IconPlayCircle.vue';
 
 const appsStore = useAppsStore();
@@ -856,6 +997,7 @@ const {
     activeAppId, activeApp, files, fileList, canEdit, isLoadingApp, dirtyPaths, isSaving,
     testReport, isTesting, publishState, isPublishing,
     assetReport, isAuditingAssets,
+    githubStatus, isGithubBusy,
 } = storeToRefs(appsStore);
 
 const appStore = appsStore;
@@ -1122,6 +1264,45 @@ async function confirmUnpublish() {
     }
 }
 
+// ── Contribute to Zoo (GitHub) ────────────────────────────────────────────
+const githubOpen = ref(false);
+const githubResult = ref(null);
+
+async function openGithubDialog() {
+    githubResult.value = null;
+    githubOpen.value = true;
+    if (activeAppId.value) await appsStore.fetchGitHubStatus(activeAppId.value);
+}
+
+/**
+ * Fork the current zoo app into a private project owned by the caller, then
+ * switch the workspace to it so edits never touch the shared zoo copy.
+ */
+async function forkCurrentApp() {
+    if (!activeAppId.value || isGithubBusy.value) return;
+    try {
+        const result = await appsStore.forkZooApp(activeAppId.value);
+        githubResult.value = { direct_push: false, fork: result?.fork };
+        if (result?.project_id) {
+            await appsStore.openAppInStudio(result.project_id);
+            githubOpen.value = false;
+        }
+    } catch (e) {
+        // Store already surfaced the failure.
+    }
+}
+
+async function submitCurrentChanges() {
+    if (!activeAppId.value || isGithubBusy.value) return;
+    try {
+        githubResult.value = await appsStore.submitGitHubChanges(activeAppId.value, {
+            commit_message: `Update ${activeApp.value?.title || 'app'} from Apps Studio`,
+        });
+    } catch (e) {
+        // Store already surfaced the failure.
+    }
+}
+
 /** Hand off from the check report to the publish dialog. */
 function openPublishFromChecks() {
     checksOpen.value = false;
@@ -1189,6 +1370,84 @@ const editorLanguage = computed(() => {
 
 function isDirty(path) {
     return dirtyPaths.value.has(path);
+}
+
+// ── File visibility + rename ────────────────────────────────────────────────
+/** Mirror of the main-chat artefact visibility tiers (see ArtefactCard.vue). */
+const VISIBILITY_LEVELS = [
+    { id: 'FULL', label: 'Full', hint: 'Inject the whole file into the context.' },
+    { id: 'METADATA', label: 'Metadata only', hint: 'Inject only a descriptor (name/size), not the body.' },
+    { id: 'TREE_UNLOCKABLE', label: 'Tree only', hint: 'Invisible to context, but shown in the file tree.' },
+    { id: 'TREE_LOCKED', label: 'Locked', hint: 'Excluded from the context and locked in the tree.' },
+    { id: 'HIDDEN', label: 'Hidden', hint: 'Hidden from the workspace tree entirely.' },
+];
+
+const VISIBILITY_SHORT = {
+    FULL: 'FULL',
+    METADATA: 'META',
+    TREE_UNLOCKABLE: 'TREE',
+    TREE_LOCKED: 'LOCK',
+    HIDDEN: 'HIDE',
+};
+
+function visibilityLabel(id) {
+    return VISIBILITY_LEVELS.find(level => level.id === id)?.label || 'Full';
+}
+
+function visibilityShort(id) {
+    return VISIBILITY_SHORT[id] || 'FULL';
+}
+
+function visibilityBadgeClass(id) {
+    if (id === 'HIDDEN') return 'bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-300';
+    if (id === 'TREE_LOCKED') return 'bg-red-100 dark:bg-red-900/40 text-red-600 dark:text-red-300';
+    if (id === 'TREE_UNLOCKABLE') return 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300';
+    return 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300';
+}
+
+/** Path of the file whose action menu is open (null = closed). */
+const fileMenuPath = ref(null);
+
+function toggleFileMenu(path, event) {
+    event?.stopPropagation?.();
+    fileMenuPath.value = fileMenuPath.value === path ? null : path;
+}
+
+function closeFileMenu(event) {
+    if (!fileMenuPath.value) return;
+    if (event?.target?.closest?.('.file-menu')) return;
+    fileMenuPath.value = null;
+}
+
+async function promptRenameFile(entry) {
+    fileMenuPath.value = null;
+    const { confirmed, value } = await uiStore.showConfirmation({
+        title: `Rename "${entry.path}"`,
+        message: 'New file name (keep the extension, e.g. "js/app.js"):',
+        confirmText: 'Rename',
+        inputType: 'text',
+        inputValue: entry.path,
+    });
+    if (!confirmed) return;
+    const next = String(value || '').trim();
+    if (!next || next === entry.path) return;
+    try {
+        await appsStore.renameFile(entry.path, next);
+        if (selectedPath.value === entry.path) selectedPath.value = next;
+        previewKey.value += 1;
+    } catch (e) {
+        // Store already surfaced the failure.
+    }
+}
+
+async function setFileVisibility(path, visibility) {
+    fileMenuPath.value = null;
+    try {
+        await appsStore.setFileVisibility(path, visibility);
+        previewKey.value += 1;
+    } catch (e) {
+        // Store already surfaced the failure.
+    }
 }
 
 function selectFile(path) {
@@ -1290,6 +1549,7 @@ async function promptNewFile() {
 }
 
 async function removeFile(path) {
+    fileMenuPath.value = null;
     const confirmed = await uiStore.showConfirmation({
         title: `Delete "${path}"?`,
         message: 'The file is moved to the project trash and stops being served.',
@@ -1360,7 +1620,8 @@ watch(activeAppId, async (id) => {
     testReport.value = null;
     assetReport.value = null;
     assetsOpen.value = false;
-    await appsStore.fetchPublishState(id);
+await appsStore.fetchPublishState(id);
+await appsStore.fetchGitHubStatus(id);
 });
 
 // Creating an app is the only moment a template may be applied, so the bare
@@ -1562,6 +1823,7 @@ async function onPreviewScreenshotRequest(event) {
 }
 
 onMounted(async () => {
+    document.addEventListener('click', closeFileMenu);
     window.addEventListener('lollms:new-app', onCreateAppEvent);
     window.addEventListener('lollms:apps-preview-reload', onPreviewReloadRequest);
     window.addEventListener('lollms:apps-preview-screenshot', onPreviewScreenshotRequest);
@@ -1579,6 +1841,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+    document.removeEventListener('click', closeFileMenu);
     window.removeEventListener('lollms:new-app', onCreateAppEvent);
     window.removeEventListener('lollms:apps-preview-reload', onPreviewReloadRequest);
     window.removeEventListener('lollms:apps-preview-screenshot', onPreviewScreenshotRequest);

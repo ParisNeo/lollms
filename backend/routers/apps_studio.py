@@ -45,7 +45,7 @@ from backend.db.models.service import App as DBApp
 from backend.discussion import get_user_discussion
 from backend.discussion_manager import get_user_discussion_manager
 from backend.models import UserAuthDetails
-from backend.routers.discussion.artefacts import _resolve_asset_user
+from backend.routers.discussion.artefacts import _normalize_visibility, _resolve_asset_user
 from backend.session import (
     get_current_active_user,
     get_current_admin_user,
@@ -68,6 +68,7 @@ apps_studio_router.include_router(apps_studio_data_router)
 
 from backend.routers.apps_studio_sharing import build_app_sharing_router  # noqa: E402
 from backend.routers.apps_studio_publish import build_app_publish_router  # noqa: E402
+from backend.routers.apps_studio_github import build_app_github_router  # noqa: E402
 from backend.routers.apps_studio_test import build_app_test_router  # noqa: E402
 from backend.routers.apps_studio_console import build_app_console_router  # noqa: E402
 from backend.routers.apps_studio_screenshot import build_app_screenshot_router  # noqa: E402
@@ -80,6 +81,7 @@ from backend.routers.apps_studio_powers import (  # noqa: E402
 
 build_app_sharing_router(apps_studio_router)
 build_app_publish_router(apps_studio_router)
+build_app_github_router(apps_studio_router)
 build_app_test_router(apps_studio_router)
 build_app_console_router(apps_studio_router)
 build_app_screenshot_router(apps_studio_router)
@@ -658,11 +660,21 @@ def _bundle(discussion, owner: str) -> Dict[str, Any]:
             "version": art.get("version"),
             "artefact_type": art.get("artefact_type", "document"),
             "binary": False,
+            # Visibility tier the companion/workspace can edit, so the file list
+            # shows the same FULL / METADATA / TREE_UNLOCKABLE / TREE_LOCKED /
+            # HIDDEN state as the main discussion artefacts panel.
+            "visibility": _normalize_visibility(art),
         }
         for path, art in sorted(artefacts.items())
     ]
     files.extend(
-        {"path": asset, "version": None, "artefact_type": "asset", "binary": True}
+        {
+            "path": asset,
+            "version": None,
+            "artefact_type": "asset",
+            "binary": True,
+            "visibility": "FULL",
+        }
         for asset in (settings.get("assets") or [])
     )
     slug = settings.get("slug") or "app"
