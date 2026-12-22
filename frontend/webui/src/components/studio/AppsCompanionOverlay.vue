@@ -24,6 +24,7 @@ import { useUiStore } from '../../stores/ui';
 import { useAuthStore } from '../../stores/auth';
 import useEventBus from '../../services/eventBus';
 import { buildContextParts } from '../../services/contextStatusParts';
+import { capabilityFlags } from '../../utils/capabilityRegistry';
 
 import IconChatBubbleLeftRight from '../../assets/icons/IconChatBubbleLeftRight.vue';
 import IconClock from '../../assets/icons/IconClock.vue';
@@ -40,6 +41,9 @@ import IconCopy from '../../assets/icons/IconCopy.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconPencil from '../../assets/icons/IconPencil.vue';
 import IconPhoto from '../../assets/icons/IconPhoto.vue';
+import IconAdjustmentsHorizontal from '../../assets/icons/IconAdjustmentsHorizontal.vue';
+import IconSparkles from '../../assets/icons/IconSparkles.vue';
+import IconDatabase from '../../assets/icons/IconDatabase.vue';
 import CompanionAttachMenu from './CompanionAttachMenu.vue';
 
 // Assistant content arrives interleaved with Lollms protocol tags. The parser
@@ -1023,26 +1027,74 @@ function _formatVersionDate(value) {
 }
 
 // -- Design template + companion configuration -------------------------------
-const CAPABILITY_LABELS = {
-    backend: { label: 'Backend', hint: 'Give the app a real SQLite database.' },
-    multi_file: { label: 'Multi-file', hint: 'Split code into logical files.' },
-    a11y: { label: 'Accessible', hint: 'Enforce keyboard + contrast baseline.' },
-    self_verify: { label: 'Self-check', hint: 'Re-read and fix its own output.' },
-    console: { label: 'Console', hint: 'Read runtime errors when debugging.' },
-    assets: { label: 'Assets', hint: 'Generate and inspect art assets (textures, 3D models).' },
-};
+/**
+ * Companion capability catalog for the Settings panel.
+ *
+ * App-build specific capabilities (backend, multi-file, console, assets, ...)
+ * come first, then the FULL shared chat-flag registry so the companion can be
+ * configured exactly like a normal discussion. Every key is whitelisted by the
+ * backend (`CAPABILITY_KEYS` in `apps_studio_templates.py`) and applied to the
+ * user's flags on every app turn.
+ */
+const APP_CAPABILITY_ITEMS = [
+    { key: 'backend', emoji: '🗄️', label: 'Backend database', hint: 'Give the app a real SQLite database (appDB).' },
+    { key: 'multi_file', emoji: '📂', label: 'Multi-file', hint: 'Split code into logical files.' },
+    { key: 'a11y', emoji: '♿', label: 'Accessible', hint: 'Enforce keyboard + contrast baseline.' },
+    { key: 'self_verify', emoji: '✅', label: 'Self-check', hint: 'Re-read and fix its own output before finishing.' },
+    { key: 'console', emoji: '🖥️', label: 'Console access', hint: 'Read runtime errors and failed requests when debugging.' },
+    { key: 'assets', emoji: '🎨', label: 'Art assets', hint: 'Generate and inspect textures and 3D models.' },
+    { key: 'multiplayer', emoji: '🌐', label: 'Multiplayer', hint: 'Real-time multiplayer via platform WebSocket rooms.' },
+];
 
+/** Full chat capability flags (mirrors the composer's Generation Controls). */
+const REGISTRY_CAPABILITY_ITEMS = capabilityFlags.map(flag => ({
+    key: flag.key,
+    emoji: flag.emoji,
+    label: flag.label,
+    hint: flag.description,
+    group: flag.group,
+}));
+
+const CAPABILITY_ITEMS = [...APP_CAPABILITY_ITEMS, ...REGISTRY_CAPABILITY_ITEMS];
+
+/** Reasoning effort ladder — the four levels the backend accepts, plus Default. */
 const EFFORT_LEVELS = [
-    { value: null, label: 'Default', hint: 'Inherit the app-wide setting.' },
-    { value: 'none', label: 'None', hint: 'Fast, no reasoning pass.' },
     { value: 'low', label: 'Low', hint: 'Quick check before answering.' },
     { value: 'medium', label: 'Medium', hint: 'Balanced multi-step work.' },
     { value: 'high', label: 'High', hint: 'Deep, deliberate reasoning.' },
     { value: 'max', label: 'Max', hint: 'Maximum effort, slowest.' },
 ];
 
+/** How many capabilities are currently ON, for the header count chip. */
+const enabledCapabilityCount = computed(
+    () => CAPABILITY_ITEMS.filter(item => capabilities.value[item.key]).length
+);
+
+/**
+ * Reasoning effort is "active" when a non-empty level is stored. `Default`
+ * (null) turns the master switch off, matching ChatInput where toggling the
+ * switch off falls back to the model's native behaviour.
+ */
+const isEffortActive = computed(() => Boolean(companionEffort.value));
+
+/** Collapsed by default; the header row toggles it like Generation Controls. */
+const isCapabilitiesOpen = ref(true);
 const isSkillPickerOpen = ref(false);
 const isToolPickerOpen = ref(false);
+
+async function toggleEffortMaster() {
+    // Off -> Default (null); On -> Low, the safest non-empty starter level.
+    await selectCompanionEffort(isEffortActive.value ? null : 'low');
+}
+
+async function resetCompanionDefaults() {
+    if (!canEdit.value) return;
+    try {
+        await appsStore.saveCompanionConfig({ effort: null });
+    } catch (e) {
+        // The store already surfaced the failure.
+    }
+}
 
 // -- RAG datastores (mirrors the main composer / attach menu) ----------------
 // The FULL `availableRagStores` list (owned + shared) is always visible, and
@@ -1065,25 +1117,10 @@ const ragSelectionTouched = computed(() => {
     return Boolean(id) && ragTouchedDiscussions.has(id);
 });
 
-/**
- * Effective selection shown in the list: the persisted ids when there are any,
- * otherwise ALL available datastores (checked-by-default) unless the user has
- * explicitly cleared the selection in this session.
- */
-const ragStoreSelection = computed(() => {
-    if (persistedRagIds.value.length > 0) return persistedRagIds.value;
-    if (ragSelectionTouched.value) return [];
-    return availableRagStores.value.map(store => store.id);
-});
-
-function isRagSelected(storeId) {
-    return ragStoreSelection.value.includes(storeId);
-}
 
 async function persistRagSelection(ids) {
     const discussionId = activeDiscussionId.value;
     if (!discussionId) return;
-    ragTouchedDiscussions.add(discussionId);
     try {
         await discussionsStore.updateDiscussionRagStores({
             discussionId,
@@ -1092,6 +1129,13 @@ async function persistRagSelection(ids) {
     } catch (e) {
         // The store already surfaced the failure.
     }
+}
+
+/** Attached datastores: only what the user explicitly selected. */
+const ragStoreSelection = computed(() => persistedRagIds.value);
+
+function isRagSelected(storeId) {
+    return ragStoreSelection.value.includes(storeId);
 }
 
 async function toggleRagStore(storeId) {
@@ -1109,28 +1153,6 @@ async function clearAllRagStores() {
     await persistRagSelection([]);
 }
 
-/**
- * Seed every available datastore into a discussion that has never had a RAG
- * selection, so the backend also sees the default-all choice.
- */
-async function ensureDefaultRagSelection() {
-    const discussion = activeDiscussion.value;
-    const discussionId = activeDiscussionId.value;
-    if (!discussion || !discussionId) return;
-    if (availableRagStores.value.length === 0) return;
-    if (ragTouchedDiscussions.has(discussionId)) return;
-    if (persistedRagIds.value.length > 0) return;
-
-    const allIds = availableRagStores.value.map(store => store.id);
-    try {
-        await discussionsStore.updateDiscussionRagStores({
-            discussionId,
-            ragDatastoreIds: allIds,
-        });
-    } catch (e) {
-        // The store already surfaced the failure; keep the UI usable.
-    }
-}
 
 const capabilities = computed(() => companionConfig.value?.capabilities || {});
 const companionEffort = computed(() => companionConfig.value?.effort - null);
@@ -1181,7 +1203,6 @@ async function loadDesignPanel() {
     if (availableRagStores.value.length === 0) {
         await dataStore.fetchDataStores();
     }
-    await ensureDefaultRagSelection();
 }
 
 async function toggleCapability(key) {
@@ -1222,12 +1243,7 @@ watch(activeTab, async (tab) => {
     await loadDesignPanel();
 });
 
-watch(availableRagStores, async (stores) => {
-    if (!stores?.length) return;
-    if (activeTab.value === 'settings' || props.open) {
-        await ensureDefaultRagSelection();
-    }
-});
+
 
 watch(
     () => props.open,
@@ -1958,59 +1974,132 @@ function openVersionsFor(path) {
             </div>
         </div>
 
-        <!-- Settings tab: companion capabilities, effort, skills and extra tools -->
-        <div v-else class="grow overflow-y-auto custom-scrollbar p-2.5 space-y-3">
+        <!-- Settings tab: mirrors the chat composer's Generation Controls popover -->
+        <div v-else class="grow overflow-y-auto custom-scrollbar p-3 space-y-4">
             <div v-if="isLoadingDesign && !companionConfig" class="flex items-center justify-center py-10">
                 <IconAnimateSpin class="w-4 h-4 animate-spin text-blue-500" />
             </div>
             <template v-else-if="companionConfig">
-                <!-- Extra capabilities -->
-                <section>
-                    <h4 class="design-section-title">LLM capabilities</h4>
-                    <div class="flex flex-wrap gap-1">
-                        <button
-                            v-for="(meta, key) in CAPABILITY_LABELS"
-                            :key="key"
-                            @click="toggleCapability(key)"
-                            :disabled="!canEdit"
-                            class="cap-chip"
-                            :class="capabilities[key] ? 'is-on' : ''"
-                            :title="meta.hint"
-                        >{{ meta.label }}</button>
+                <!-- Header -->
+                <div class="flex items-center justify-between pb-2.5 border-b border-border-main">
+                    <div class="flex items-center gap-2">
+                        <IconAdjustmentsHorizontal class="w-4 h-4 text-purple-500" />
+                        <span class="text-xs font-black uppercase tracking-wider">Generation Controls</span>
                     </div>
-                    <p class="design-note">
-                        Extra capabilities shape what the companion may use and build for this app.
-                    </p>
-                </section>
+                    <button
+                        type="button"
+                        @click="resetCompanionDefaults"
+                        :disabled="!canEdit"
+                        class="text-[10px] font-bold text-gray-400 hover:text-red-500 hover:underline transition-colors disabled:opacity-40"
+                        title="Reset the reasoning effort to the model default"
+                    >Reset Defaults</button>
+                </div>
 
-                <!-- Effort -->
-                <section>
-                    <h4 class="design-section-title">Companion effort</h4>
-                    <div class="flex flex-wrap gap-1">
+                <!-- 1. Reasoning Effort -->
+                <div class="space-y-2">
+                    <div class="flex items-center justify-between">
+                        <div class="flex items-center gap-1.5">
+                            <IconThinking class="w-4 h-4 text-indigo-500" />
+                            <span class="text-xs font-bold">Reasoning Effort</span>
+                        </div>
+                        <button
+                            type="button"
+                            @click="toggleEffortMaster"
+                            :disabled="!canEdit"
+                            :title="isEffortActive ? 'Deactivate companion reasoning' : 'Activate companion reasoning (starts at low)'"
+                            :class="[isEffortActive ? 'bg-indigo-600' : 'bg-gray-300 dark:bg-gray-700', 'relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors duration-200 disabled:opacity-40']"
+                        >
+                            <span :class="[isEffortActive ? 'translate-x-4' : 'translate-x-0.5', 'pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow transition duration-200 my-0.5']"></span>
+                        </button>
+                    </div>
+
+                    <div v-if="isEffortActive" class="grid grid-cols-4 gap-1 p-1 rounded-xl bg-gray-100 dark:bg-gray-800/60 text-xs">
                         <button
                             v-for="level in EFFORT_LEVELS"
-                            :key="level.label"
+                            :key="level.value"
+                            type="button"
                             @click="selectCompanionEffort(level.value)"
                             :disabled="!canEdit"
-                            class="cap-chip"
-                            :class="companionEffort === level.value ? 'is-on' : ''"
+                            class="py-1 px-1.5 rounded-lg font-bold text-[10px] uppercase transition-all capitalize text-center disabled:opacity-40"
+                            :class="companionEffort === level.value
+                                ? 'bg-white dark:bg-gray-900 text-indigo-600 dark:text-indigo-400 shadow-sm'
+                                : 'text-gray-500 hover:text-gray-800 dark:hover:text-gray-200'"
                             :title="level.hint"
                         >{{ level.label }}</button>
                     </div>
-                </section>
+                    <p class="text-[10px] text-gray-400">
+                        {{ isEffortActive
+                            ? `Companion will reason with ${String(companionEffort || '').toUpperCase()} effort.`
+                            : 'Deactivated. The model responds directly, with no reasoning pass.' }}
+                    </p>
+                </div>
 
-                <!-- Skills -->
-                <section>
-                    <div class="flex items-center justify-between gap-2">
-                        <h4 class="design-section-title !mb-0">Skills</h4>
+                <!-- 2. Capabilities -->
+                <div class="space-y-2 pt-3 border-t border-border-main">
+                    <button
+                        type="button"
+                        @click="isCapabilitiesOpen = !isCapabilitiesOpen"
+                        class="w-full flex items-center justify-between px-2 py-1.5 -mx-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
+                    >
+                        <div class="flex items-center gap-2">
+                            <IconSparkles class="w-4 h-4 text-purple-500" />
+                            <span class="text-xs font-bold">Capabilities</span>
+                            <span
+                                class="px-1.5 py-0.5 rounded-full text-[9px] font-mono font-bold"
+                                :class="enabledCapabilityCount > 0
+                                    ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300'
+                                    : 'bg-gray-100 dark:bg-gray-800 text-gray-500'"
+                            >{{ enabledCapabilityCount }}/{{ CAPABILITY_ITEMS.length }} on</span>
+                        </div>
+                        <IconChevronRight
+                            class="w-3.5 h-3.5 text-gray-400 transition-transform duration-200"
+                            :class="{ 'rotate-90': isCapabilitiesOpen }"
+                        />
+                    </button>
+
+                    <div v-if="isCapabilitiesOpen" class="space-y-1.5">
+                        <div
+                            v-for="item in CAPABILITY_ITEMS"
+                            :key="item.key"
+                            class="flex items-center justify-between gap-2 p-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900/40 hover:border-purple-400 transition-colors"
+                            :title="item.hint"
+                        >
+                            <div class="flex items-center gap-2 min-w-0">
+                                <span class="text-sm shrink-0">{{ item.emoji }}</span>
+                                <span class="text-[11px] font-semibold truncate">{{ item.label }}</span>
+                            </div>
+                            <button
+                                type="button"
+                                @click="toggleCapability(item.key)"
+                                :disabled="!canEdit"
+                                :title="capabilities[item.key] ? `Disable ${item.label}` : `Enable ${item.label}`"
+                                :class="[capabilities[item.key] ? 'bg-purple-600' : 'bg-gray-300 dark:bg-gray-700', 'relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors duration-200 disabled:opacity-40']"
+                            >
+                                <span :class="[capabilities[item.key] ? 'translate-x-3.5' : 'translate-x-0.5', 'pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition duration-200 my-0.5']"></span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 3. Skills -->
+                <div class="space-y-2 pt-3 border-t border-border-main">
+                    <div class="flex items-center justify-between">
+                        <div class="flex items-center gap-2">
+                            <IconSparkles class="w-4 h-4 text-teal-500" />
+                            <span class="text-xs font-bold">Skills</span>
+                            <span
+                                v-if="attachedSkills.length"
+                                class="px-1.5 py-0.5 rounded-full text-[9px] font-mono font-bold bg-teal-100 text-teal-700 dark:bg-teal-900/40 dark:text-teal-300"
+                            >{{ attachedSkills.length }}</span>
+                        </div>
                         <button
                             @click="isSkillPickerOpen = !isSkillPickerOpen"
                             :disabled="!canEdit"
-                            class="text-[9px] font-black uppercase tracking-wider text-blue-600 dark:text-blue-400 hover:underline"
+                            class="text-[10px] font-black uppercase tracking-wider text-teal-600 dark:text-teal-400 hover:underline disabled:opacity-40"
                         >{{ isSkillPickerOpen ? 'Done' : 'Attach' }}</button>
                     </div>
 
-                    <div v-if="attachedSkills.length" class="flex flex-wrap gap-1 mt-1">
+                    <div v-if="attachedSkills.length" class="flex flex-wrap gap-1">
                         <span v-for="skill in attachedSkills" :key="skill.name" class="skill-chip">
                             {{ skill.name }}
                             <button
@@ -2021,101 +2110,106 @@ function openVersionsFor(path) {
                             >x</button>
                         </span>
                     </div>
-                    <p v-else-if="!isSkillPickerOpen" class="design-note">
+                    <p v-else-if="!isSkillPickerOpen" class="text-[10px] text-gray-400">
                         No skill attached. Attach one to give the companion a specific technique.
                     </p>
 
-                    <div v-if="isSkillPickerOpen" class="mt-1 max-h-40 overflow-y-auto custom-scrollbar rounded-lg border border-border-main divide-y divide-border-main">
-                        <p v-if="availableSkills.length === 0" class="px-2 py-2 text-[10px] text-gray-400 italic">
+                    <div v-if="isSkillPickerOpen" class="space-y-1.5 max-h-44 overflow-y-auto custom-scrollbar">
+                        <p v-if="availableSkills.length === 0" class="p-2 text-[10px] text-gray-400 italic">
                             Your skills library is empty.
                         </p>
-                        <button
+                        <div
                             v-for="skill in availableSkills"
                             :key="skill.id || skill.name"
-                            @click="toggleSkill(skill.name)"
-                            class="w-full text-left px-2 py-1.5 flex items-center gap-1.5 hover:bg-gray-50 dark:hover:bg-gray-800"
-                            :class="attachedSkillNames.includes(skill.name) ? 'bg-blue-50 dark:bg-blue-950/40' : ''"
+                            class="flex items-center justify-between gap-2 p-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900/40 hover:border-teal-400 transition-colors"
                         >
-                            <span class="tag-dot" :style="{ '--tag-accent': skill.is_system ? '#0ea5e9' : '#10b981' }"></span>
-                            <span class="text-[10px] font-semibold truncate flex-1">{{ skill.name }}</span>
-                            <span class="text-[8px] uppercase tracking-wider text-gray-400">
-                                {{ skill.is_system ? 'system' : 'mine' }}
-                            </span>
-                        </button>
+                            <div class="flex items-center gap-2 min-w-0">
+                                <span class="text-sm shrink-0">✨</span>
+                                <span class="text-[11px] font-semibold truncate">{{ skill.name }}</span>
+                            </div>
+                            <button
+                                type="button"
+                                @click="toggleSkill(skill.name)"
+                                :disabled="!canEdit"
+                                :title="attachedSkillNames.includes(skill.name) ? `Detach ${skill.name}` : `Attach ${skill.name}`"
+                                :class="[attachedSkillNames.includes(skill.name) ? 'bg-teal-500' : 'bg-gray-300 dark:bg-gray-700', 'relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors duration-200 disabled:opacity-40']"
+                            >
+                                <span :class="[attachedSkillNames.includes(skill.name) ? 'translate-x-3.5' : 'translate-x-0.5', 'pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition duration-200 my-0.5']"></span>
+                            </button>
+                        </div>
                     </div>
-                </section>
+                </div>
 
-                <!-- RAG datastores: full list, all checked by default -->
-                <section>
-                    <div class="flex items-center justify-between gap-2">
-                        <h4 class="design-section-title !mb-0">
-                            RAG datastores
-                            <span class="text-[9px] font-bold normal-case tracking-normal text-gray-400 ml-1">
+                <!-- 4. RAG datastores: full list, all checked by default -->
+                <div class="space-y-2 pt-3 border-t border-border-main">
+                    <div class="flex items-center justify-between">
+                        <div class="flex items-center gap-2">
+                            <IconDatabase class="w-4 h-4 text-green-500" />
+                            <span class="text-xs font-bold">RAG Datastores</span>
+                            <span class="px-1.5 py-0.5 rounded-full text-[9px] font-mono font-bold bg-gray-100 dark:bg-gray-800 text-gray-500">
                                 {{ ragStoreSelection.length }}/{{ availableRagStores.length }}
                             </span>
-                        </h4>
+                        </div>
                         <div v-if="canEdit && availableRagStores.length" class="flex items-center gap-2">
                             <button
                                 @click="selectAllRagStores"
-                                class="text-[9px] font-black uppercase tracking-wider text-gray-500 hover:text-blue-600 dark:hover:text-blue-400 hover:underline"
+                                class="text-[10px] font-black uppercase tracking-wider text-gray-500 hover:text-blue-600 dark:hover:text-blue-400 hover:underline"
                                 title="Select every datastore"
                             >All</button>
                             <button
                                 @click="clearAllRagStores"
-                                class="text-[9px] font-black uppercase tracking-wider text-gray-500 hover:text-red-600 dark:hover:text-red-400 hover:underline"
+                                class="text-[10px] font-black uppercase tracking-wider text-gray-500 hover:text-red-600 dark:hover:text-red-400 hover:underline"
                                 title="Clear every datastore"
                             >None</button>
                         </div>
                     </div>
 
-                    <p v-if="availableRagStores.length === 0" class="design-note">
+                    <p v-if="availableRagStores.length === 0" class="text-[10px] text-gray-400">
                         No datastores yet. Create one in the Data Studio to ground the companion in your knowledge.
                     </p>
 
-                    <div
-                        v-else
-                        class="mt-1 max-h-48 overflow-y-auto custom-scrollbar rounded-lg border border-border-main divide-y divide-border-main"
-                    >
-                        <button
+                    <div v-else class="space-y-1.5 max-h-48 overflow-y-auto custom-scrollbar">
+                        <div
                             v-for="store in availableRagStores"
                             :key="store.id"
-                            :disabled="!canEdit"
-                            @click="toggleRagStore(store.id)"
-                            class="w-full text-left px-2 py-1.5 flex items-center gap-1.5 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-60"
-                            :class="isRagSelected(store.id) ? 'bg-green-50 dark:bg-green-950/40' : ''"
+                            class="flex items-center justify-between gap-2 p-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900/40 hover:border-green-400 transition-colors"
                         >
-                            <span
-                                class="w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0"
-                                :class="isRagSelected(store.id)
-                                    ? 'bg-green-500 border-green-500 text-white'
-                                    : 'border-gray-300 dark:border-gray-600'"
-                                aria-hidden="true"
+                            <div class="flex items-center gap-2 min-w-0">
+                                <span class="text-sm shrink-0">📚</span>
+                                <span class="text-[11px] font-semibold truncate">{{ store.name }}</span>
+                            </div>
+                            <button
+                                type="button"
+                                @click="toggleRagStore(store.id)"
+                                :disabled="!canEdit"
+                                :title="isRagSelected(store.id) ? `Detach ${store.name}` : `Attach ${store.name}`"
+                                :class="[isRagSelected(store.id) ? 'bg-green-500' : 'bg-gray-300 dark:bg-gray-700', 'relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors duration-200 disabled:opacity-40']"
                             >
-                                <svg v-if="isRagSelected(store.id)" viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="4">
-                                    <path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round" />
-                                </svg>
-                            </span>
-                            <span class="text-[10px] font-semibold truncate flex-1">{{ store.name }}</span>
-                            <span
-                                class="text-[8px] uppercase tracking-wider"
-                                :class="isRagSelected(store.id) ? 'text-green-600 dark:text-green-400' : 'text-gray-400'"
-                            >{{ isRagSelected(store.id) ? 'On' : 'Off' }}</span>
-                        </button>
+                                <span :class="[isRagSelected(store.id) ? 'translate-x-3.5' : 'translate-x-0.5', 'pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition duration-200 my-0.5']"></span>
+                            </button>
+                        </div>
                     </div>
-                </section>
+                </div>
 
-                <!-- Extra tools (MCP toolsets) -->
-                <section>
-                    <div class="flex items-center justify-between gap-2">
-                        <h4 class="design-section-title !mb-0">Extra tools</h4>
+                <!-- 5. Extra tools (MCP toolsets) -->
+                <div class="space-y-2 pt-3 border-t border-border-main">
+                    <div class="flex items-center justify-between">
+                        <div class="flex items-center gap-2">
+                            <IconMcp class="w-4 h-4 text-purple-500" />
+                            <span class="text-xs font-bold">Extra Tools</span>
+                            <span
+                                v-if="attachedMcpTools.length"
+                                class="px-1.5 py-0.5 rounded-full text-[9px] font-mono font-bold bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300"
+                            >{{ attachedMcpTools.length }}</span>
+                        </div>
                         <button
                             @click="isToolPickerOpen = !isToolPickerOpen"
                             :disabled="!canEdit"
-                            class="text-[9px] font-black uppercase tracking-wider text-blue-600 dark:text-blue-400 hover:underline"
+                            class="text-[10px] font-black uppercase tracking-wider text-purple-600 dark:text-purple-400 hover:underline disabled:opacity-40"
                         >{{ isToolPickerOpen ? 'Done' : 'Attach' }}</button>
                     </div>
 
-                    <div v-if="attachedMcpTools.length" class="flex flex-wrap gap-1 mt-1">
+                    <div v-if="attachedMcpTools.length" class="flex flex-wrap gap-1">
                         <span v-for="mcp in attachedMcpTools" :key="mcp.id || mcp.name" class="skill-chip">
                             <IconMcp class="w-2.5 h-2.5" />
                             {{ mcp.name }}
@@ -2127,33 +2221,39 @@ function openVersionsFor(path) {
                             >x</button>
                         </span>
                     </div>
-                    <p v-else-if="!isToolPickerOpen" class="design-note">
+                    <p v-else-if="!isToolPickerOpen" class="text-[10px] text-gray-400">
                         No extra tool attached. Attach an MCP toolset to give the companion new abilities.
                     </p>
 
-                    <div v-if="isToolPickerOpen" class="mt-1 max-h-40 overflow-y-auto custom-scrollbar rounded-lg border border-border-main divide-y divide-border-main">
-                        <p v-if="availableMcps.length === 0" class="px-2 py-2 text-[10px] text-gray-400 italic">
+                    <div v-if="isToolPickerOpen" class="space-y-1.5 max-h-44 overflow-y-auto custom-scrollbar">
+                        <p v-if="availableMcps.length === 0" class="p-2 text-[10px] text-gray-400 italic">
                             No MCP toolsets are configured.
                         </p>
-                        <button
+                        <div
                             v-for="mcp in availableMcps"
                             :key="mcp.id || mcp.name"
-                            @click="toggleMcpTool(mcp)"
-                            class="w-full text-left px-2 py-1.5 flex items-center gap-1.5 hover:bg-gray-50 dark:hover:bg-gray-800"
-                            :class="isMcpSelected(mcp) ? 'bg-blue-50 dark:bg-blue-950/40' : ''"
+                            class="flex items-center justify-between gap-2 p-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900/40 hover:border-purple-400 transition-colors"
                         >
-                            <IconMcp class="w-3 h-3 shrink-0 text-gray-400" />
-                            <span class="text-[10px] font-semibold truncate flex-1">{{ mcp.name }}</span>
-                            <span class="text-[8px] uppercase tracking-wider text-gray-400">
-                                {{ mcp.is_system ? 'system' : 'mine' }}
-                            </span>
-                        </button>
+                            <div class="flex items-center gap-2 min-w-0">
+                                <span class="text-sm shrink-0">🔌</span>
+                                <span class="text-[11px] font-semibold truncate">{{ mcp.name }}</span>
+                            </div>
+                            <button
+                                type="button"
+                                @click="toggleMcpTool(mcp)"
+                                :disabled="!canEdit"
+                                :title="isMcpSelected(mcp) ? `Detach ${mcp.name}` : `Attach ${mcp.name}`"
+                                :class="[isMcpSelected(mcp) ? 'bg-purple-600' : 'bg-gray-300 dark:bg-gray-700', 'relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors duration-200 disabled:opacity-40']"
+                            >
+                                <span :class="[isMcpSelected(mcp) ? 'translate-x-3.5' : 'translate-x-0.5', 'pointer-events-none inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition duration-200 my-0.5']"></span>
+                            </button>
+                        </div>
                     </div>
-                </section>
+                </div>
 
-                <p class="text-[9px] leading-snug text-gray-400 italic pt-1 border-t border-border-main">
-                    These choices guide every message the companion writes. The effort level drives
-                    its reasoning, and attached skills or extra tools extend what it can do.
+                <p class="text-[10px] leading-snug text-gray-400 pt-3 border-t border-border-main">
+                    These controls shape every message the companion writes. Reasoning effort drives how hard it
+                    thinks, capabilities decide what it is allowed to use, and skills or extra tools extend what it can do.
                 </p>
             </template>
         </div>
@@ -2537,44 +2637,6 @@ function openVersionsFor(path) {
 }
 
 /* -- Settings tab -- */
-.design-section-title {
-    margin: 0 0 5px;
-    font-size: 9px;
-    font-weight: 900;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: rgb(148 163 184);
-}
-
-.design-note {
-    margin: 4px 0 0;
-    font-size: 9px;
-    line-height: 1.4;
-    color: rgb(148 163 184);
-    font-style: italic;
-}
-
-.cap-chip {
-    padding: 3px 9px;
-    border-radius: 9999px;
-    border: 1px solid rgb(148 163 184 / 0.4);
-    background: transparent;
-    color: inherit;
-    font: inherit;
-    font-size: 9.5px;
-    font-weight: 700;
-    cursor: pointer;
-    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-}
-.cap-chip:hover { background: rgb(148 163 184 / 0.14); }
-.cap-chip.is-on {
-    border-color: #10b981;
-    background: rgb(16 185 129 / 0.16);
-    color: #047857;
-}
-.dark .cap-chip.is-on { color: #6ee7b7; }
-.cap-chip:disabled { opacity: 0.45; cursor: not-allowed; }
-
 .skill-chip {
     display: inline-flex;
     align-items: center;

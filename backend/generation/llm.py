@@ -1386,6 +1386,7 @@ def build_llm_generation_router(router: APIRouter):
         # nothing. The brief/skills half of the config is applied later, in the
         # preamble; the effort level must be settled here because the LLM client
         # and `runtime_llm_params` are built from these values.
+        _companion_effort_settled = False
         if (discussion_obj.metadata or {}).get('app_project_kind') == 'app':
             try:
                 from backend.routers.apps_studio_templates import read_companion
@@ -1395,9 +1396,18 @@ def build_llm_generation_router(router: APIRouter):
                     if explicit_thinking is None:
                         explicit_thinking = True
                         resolved_effort = _companion_effort
-                elif _companion_effort == "none" and explicit_thinking is None:
-                    explicit_thinking = False
-                    resolved_effort = None
+                    _companion_effort_settled = True
+                elif _companion_effort in ("none", None):
+                    # The companion Reasoning Effort switch is OFF (or Default):
+                    # an app build must NEVER inherit the user's global
+                    # reasoning_activation. Without this the `explicit_thinking`
+                    # stays None and the strict block below falls back to the
+                    # user's global setting -> the companion thinks even though
+                    # its own toggle says otherwise.
+                    if explicit_thinking is None:
+                        explicit_thinking = False
+                        resolved_effort = None
+                    _companion_effort_settled = True
             except Exception as _effort_err:
                 trace_exception(_effort_err)
 
@@ -1513,6 +1523,48 @@ def build_llm_generation_router(router: APIRouter):
         # Apps Studio projects get a runtime console reader. The assistant writes
         # the app, so when the preview misbehaves it can now read the actual
         # browser errors instead of inferring them from the source.
+        # The `console` capability toggle decides whether the companion may read
+        # the running console at all — turning it off removes the tools instead
+        # of merely hiding them from the prompt.
+        _app_companion_caps = {}
+        if (discussion_obj.metadata or {}).get('app_project_kind') == 'app':
+            try:
+                from backend.routers.apps_studio_templates import read_companion as _read_companion_caps
+                _app_companion_caps = (_read_companion_caps(discussion_obj).get("capabilities") or {})
+            except Exception:
+                _app_companion_caps = {}
+
+            # Companion capability toggles override the user's global chat flags
+            # for THIS app turn only: the settings panel controls the app build
+            # the same way the composer controls a normal discussion. Applied on
+            # the in-memory user object (never committed) so a companion setting
+            # can never leak into the user's other chats.
+            _COMPANION_FLAG_OVERRIDES = {
+                "artefacts_enabled", "auto_activate_artefacts", "note_generation_enabled",
+                "inline_widgets_enabled", "form_building_enabled", "enable_books",
+                "skills_building_enabled", "skills_library_enabled", "enable_skill_editing",
+                "enable_skillmaker", "memory_enabled", "auto_memory_enabled",
+                "enable_episodic_memory", "enable_deep_memory_pulling", "prehydrate_rag",
+                "enable_data_tools", "image_generation_enabled", "image_editing_enabled",
+                "powerpoint_enabled", "word_enabled", "excel_enabled", "enable_pdf",
+                "enable_powerbi", "enable_outlook", "enable_generate_video",
+                "enable_edit_video", "enable_generate_music", "enable_edit_music",
+                "enable_synthesize_speech", "suppress_images", "enable_vlm_query",
+                "enable_computer_use", "enable_code_execution", "auto_approve_python",
+                "allow_dynamic_tools", "enable_toolset_editing", "enable_toolsmith",
+                "compact_workspace_tree", "orchestrator_mode", "dynamic_effort",
+                "list_available_models", "forward_artefact_chunks",
+                "enable_in_message_status", "clean_reasoning_at_save", "verbose",
+                "debug", "debug_export", "herd_mode_enabled", "scheduler_enabled",
+                "street_view_enabled",
+            }
+            for _flag_key in _COMPANION_FLAG_OVERRIDES:
+                if _flag_key in _app_companion_caps:
+                    try:
+                        setattr(owner_db_user, _flag_key, bool(_app_companion_caps[_flag_key]))
+                    except Exception:
+                        pass
+
         if (discussion_obj.metadata or {}).get('app_project_kind') == 'app':
             from backend.routers.apps_studio_console import describe_for_agent
 
@@ -2118,6 +2170,64 @@ def build_llm_generation_router(router: APIRouter):
                 ],
                 "callable": tool_set_app_icon_svg,
             }
+
+        # The `console` capability toggle must actually remove console access,
+        # not merely hide it from the prompt: strip the console tools when off.
+        if (discussion_obj.metadata or {}).get('app_project_kind') == 'app' and not _app_companion_caps.get("console"):
+            for _console_tool in ("read_app_console", "start_app_and_check", "wait_app_console"):
+                agentic_tools.pop(_console_tool, None)
+
+        # The `images` capability unlocks text-to-image generation for the
+        # companion (generic asset generation beyond the built-in texture/icon
+        # helpers, which stay available so a game can always ship art).
+        if (discussion_obj.metadata or {}).get('app_project_kind') == 'app' and _app_companion_caps.get("images"):
+            if owner_db_user.image_generation_enabled:
+                def tool_generate_image(prompt: str):
+                    """Generate an image with the platform's text-to-image binding."""
+                    return _generate_companion_image(prompt, current_user)
+
+                agentic_tools["generate_image"] = {
+                    "name": "generate_image",
+                    "description": (
+                        "Generate an image with the platform's text-to-image binding and "
+                        "return it so it can be attached to the conversation or saved as an "
+                        "app asset. Use it for illustrations, photos, icons, textures or any "
+                        "visual asset the app needs."
+                    ),
+                    "parameters": [
+                        {"name": "prompt", "type": "str", "description": "Detailed description of the image to generate."},
+                    ],
+                    "output": [
+                        {"name": "success", "type": "bool"},
+                        {"name": "images", "type": "list"},
+                        {"name": "report", "type": "str"},
+                    ],
+                    "callable": tool_generate_image,
+                }
+
+                def _generate_companion_image(prompt: str, user):
+                    """Generate one image via the viewer's TTI binding, return base64 for vision."""
+                    try:
+                        import base64 as _b64
+
+                        from backend.routers.apps_studio_3d_assets import generate_texture_bytes
+
+                        data, mime = _run_async_blocking(
+                            lambda: generate_texture_bytes(user, prompt, "tileable", 512, 512)
+                        )
+                        if not data:
+                            return {"success": False, "images": [], "report": "The image engine returned no data."}
+                        b64 = _b64.b64encode(data).decode("utf-8")
+                        return {
+                            "success": True,
+                            "images": [b64],
+                            "report": (
+                                f"Generated an image ({len(data)} bytes, {mime}) for the prompt: {prompt[:120]}. "
+                                "Reference it in the app or keep it as an asset."
+                            ),
+                        }
+                    except Exception as ex:
+                        return {"success": False, "images": [], "report": f"Image generation failed: {ex}"}
 
         # Get personality from DB if active.
         # App-companion discussions (Apps Studio) must NEVER inherit the user's global

@@ -1862,6 +1862,14 @@ def build_capability_brief(capabilities: Dict[str, Any]) -> str:
             " visually) with `read_app_console` (WHY, runtime errors) when diagnosing a"
             " broken render."
         )
+    if capabilities.get("images"):
+        blocks.append(
+            "- IMAGES: this app needs real images, not placeholders. Use"
+            " `generate_app_texture` (kind: concept / ui / sprite / tileable) or the"
+            " image-generation tool to create them, then display them with normal <img>"
+            " tags or CSS backgrounds. Never hotlink an external image URL that could"
+            " break, and never leave a grey box where a picture belongs."
+        )
     if capabilities.get("assets"):
         blocks.append(
             "- ASSETS: this app ships real art. Use `generate_app_texture` to create"

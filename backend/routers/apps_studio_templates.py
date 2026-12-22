@@ -49,12 +49,70 @@ COMPANION_KEY = "companion_config"
 # Capability keys the UI may toggle. Anything outside this set is rejected, so a
 # malformed client cannot smuggle arbitrary keys into the prompt.
 CAPABILITY_KEYS = {
+    # App-build specific capabilities (drive the companion's design contract).
     "backend": "Real SQLite backend (app.backend.json + appDB)",
     "multi_file": "Split code across logical files",
     "a11y": "Enforce accessibility baseline",
     "self_verify": "Self-review the output before finishing",
     "console": "Read the runtime console when debugging",
+    "images": "Generate and consume images (text-to-image)",
     "assets": "Generate and inspect art assets (TTI textures, 3D models)",
+    "multiplayer": "Real-time multiplayer via platform WebSocket rooms",
+
+    # Full chat capability flag set (mirrors capabilityRegistry.js). Each key is
+    # a `users.*` column; when set here it OVERRIDES the user's own flag for the
+    # companion's turns, so the settings panel controls the app build the same
+    # way the composer controls a normal discussion.
+    "artefacts_enabled": "Workspace artefacts",
+    "auto_activate_artefacts": "Auto-activate new files",
+    "note_generation_enabled": "AI notes",
+    "inline_widgets_enabled": "Inline widgets",
+    "form_building_enabled": "Interactive forms",
+    "enable_books": "Book building",
+    "skills_building_enabled": "Skill building",
+    "skills_library_enabled": "Skill auto-search",
+    "enable_skill_editing": "Skill editing",
+    "enable_skillmaker": "Skill maker (RSI)",
+    "memory_enabled": "Long-term memory",
+    "auto_memory_enabled": "Auto-dream cycle",
+    "enable_episodic_memory": "Episodic memory",
+    "enable_deep_memory_pulling": "Deep memory pull",
+    "prehydrate_rag": "Pre-hydrate RAG",
+    "enable_data_tools": "Data tools",
+    "image_generation_enabled": "Image generation",
+    "image_editing_enabled": "Image editing",
+    "powerpoint_enabled": "PowerPoint",
+    "word_enabled": "Word",
+    "excel_enabled": "Excel",
+    "enable_pdf": "PDF tools",
+    "enable_powerbi": "Power BI",
+    "enable_outlook": "Outlook",
+    "enable_generate_video": "Video generation",
+    "enable_edit_video": "Video editing",
+    "enable_generate_music": "Music generation",
+    "enable_edit_music": "Music editing",
+    "enable_synthesize_speech": "Text-to-speech",
+    "suppress_images": "Suppress vision",
+    "enable_vlm_query": "VLM query fallback",
+    "enable_computer_use": "Computer use",
+    "enable_code_execution": "Code execution",
+    "auto_approve_python": "Auto-approve Python",
+    "allow_dynamic_tools": "Dynamic tools",
+    "enable_toolset_editing": "Toolset editing",
+    "enable_toolsmith": "Toolsmith (RSI)",
+    "compact_workspace_tree": "Compact workspace tree",
+    "orchestrator_mode": "Orchestrator mode",
+    "dynamic_effort": "Dynamic effort",
+    "list_available_models": "Model discovery",
+    "forward_artefact_chunks": "Stream artefact chunks",
+    "enable_in_message_status": "In-message status",
+    "clean_reasoning_at_save": "Clean reasoning",
+    "verbose": "Verbose telemetry",
+    "debug": "Debug toolset",
+    "debug_export": "Debug export",
+    "herd_mode_enabled": "Herd mode",
+    "scheduler_enabled": "Task scheduler",
+    "street_view_enabled": "Street view",
 }
 
 # Effort ladder mirrors the chat composer so the two behave identically.
@@ -123,8 +181,13 @@ def read_companion(discussion) -> Dict[str, Any]:
 
     raw_capabilities = stored.get("capabilities")
     raw_capabilities = raw_capabilities if isinstance(raw_capabilities, dict) else {}
+    # Keep ONLY the keys the client explicitly stored (whitelisted). Storing a
+    # forced-False for every known key would override the user's own flags for
+    # the companion; an absent key means "inherit the user's flag".
     capabilities = {
-        key: bool(raw_capabilities.get(key, False)) for key in CAPABILITY_KEYS
+        key: bool(raw_capabilities.get(key, False))
+        for key in CAPABILITY_KEYS
+        if key in raw_capabilities
     }
 
     raw_effort = stored.get("effort")
