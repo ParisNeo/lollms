@@ -38,7 +38,7 @@ const props = defineProps({
     disabled: { type: Boolean, default: false },
 });
 
-const emit = defineEmits(['attached']);
+const emit = defineEmits(['attached', 'attach-images']);
 
 const discussionsStore = useDiscussionsStore();
 const dataStore = useDataStore();
@@ -131,6 +131,21 @@ defineExpose({ attachFiles });
 
 async function handleFilesInput(files) {
     if (!files || files.length === 0) return;
+
+    // Images are VISION attachments, not workspace artefacts: they must ride
+    // the composer's `image_files` payload on the next turn (the same contract
+    // ChatInput uses). Staging them into a discussion artefact would file them
+    // in the workspace and the model would never SEE them. Hand them up to the
+    // parent overlay, which owns the pending-image queue.
+    const images = files.filter(file => String(file?.type || '').startsWith('image/'));
+    const others = files.filter(file => !String(file?.type || '').startsWith('image/'));
+
+    if (images.length > 0) {
+        emit('attach-images', images);
+        closeMenu();
+    }
+    if (others.length === 0) return;
+
     if (!activeDiscussion.value) {
         await discussionsStore.createNewDiscussion();
     }
@@ -139,7 +154,7 @@ async function handleFilesInput(files) {
     isUploading.value = true;
     try {
         await Promise.all(
-            files.map(file =>
+            others.map(file =>
                 discussionsStore.addArtefact({
                     discussionId: activeDiscussion.value.id,
                     file,

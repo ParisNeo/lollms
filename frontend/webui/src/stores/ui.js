@@ -48,6 +48,8 @@ export const useUiStore = defineStore('ui', {
     emailModalSendAsText: false,
     isSidebarOpen: true,
     isSidebarPinned: localStorage.getItem('lollms-sidebar-pinned') === 'true',
+    // Global quote-composer target: when set, FeedComponent opens the composer pre-wired to quote this post.
+    socialQuoteTarget: null,
     isChatSidebarOpen: false,
     keywords: [],
     isDataZoneVisible: false,
@@ -88,6 +90,16 @@ export const useUiStore = defineStore('ui', {
   actions: {
     toggleChatSidebar() {
         this.isChatSidebarOpen = !this.isChatSidebarOpen;
+    },
+    /** Opens the feed composer pre-wired to quote the given post. */
+    startQuote(post) {
+        this.socialQuoteTarget = post;
+        if (router.currentRoute.value.name !== 'Home') {
+            router.push({ name: 'Home' });
+        }
+    },
+    clearQuoteTarget() {
+        this.socialQuoteTarget = null;
     },
     async copyToClipboard(textToCopy, successMessage = 'Copied to clipboard!') {
         try {

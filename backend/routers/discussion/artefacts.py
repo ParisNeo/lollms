@@ -78,6 +78,24 @@ AUDIO_MIME_TYPES = {
 }
 BINARY_ASSET_MARKER = {"__binary_asset__": True}
 
+# Extensions that MUST only ever be written as real binary bytes (never as the
+# text of a discussion artefact). A text artefact carrying one of these suffixes
+# — e.g. a "### Data File Generated" tool-result stub titled ``textures/a.png``
+# — must never be synced/materialised onto disk, or it overwrites the genuine
+# image/audio/font/model bytes with prose and breaks the served asset.
+BINARY_ASSET_EXTENSIONS = IMAGE_EXTENSIONS | AUDIO_EXTENSIONS | {
+    ".pdf", ".zip", ".gz", ".tgz", ".tar", ".7z", ".rar",
+    ".glb", ".gltf", ".obj", ".fbx", ".stl",
+    ".ttf", ".otf", ".woff", ".woff2", ".eot",
+    ".mp4", ".webm", ".mov", ".mkv", ".avi",
+    ".ico", ".psd", ".tiff", ".tif",
+}
+
+
+def _is_binary_asset_path(title: str) -> bool:
+    return Path(title or "").suffix.lower() in BINARY_ASSET_EXTENSIONS
+
+
 def _is_audio_filename(title: str) -> bool:
     return Path(title or "").suffix.lower() in AUDIO_EXTENSIONS
 
@@ -511,7 +529,11 @@ def sync_artefacts_preserving_visibility(discussion, titles=None) -> list:
 
     if titles is None:
         titles = [a.get('title') for a in (art_store.list() or []) if isinstance(a, dict) and a.get('title')]
-    titles = [t for t in titles if t]
+    # Never sync a binary-extension artefact: a text artefact titled e.g.
+    # ``textures/chick.png`` would be written over the real binary asset in the
+    # workspace, corrupting the served image. Binaries are owned by the asset
+    # store, not by text artefacts.
+    titles = [t for t in titles if t and not _is_binary_asset_path(t)]
 
     synced = []
     for title in titles:

@@ -358,6 +358,10 @@ lc = await async_get_user_lollms_client(
 | Universal profile resolver | `backend/session.py` | `_build_universal_profiles_for_modality`, `get_universal_model_profile` |
 | Client build & cache | `backend/session.py` | `build_lollms_client_from_params`, `_configure_client`, `_purge_user_client_caches` |
 | Chat call site | `backend/generation/llm.py` | `chat_in_existing_discussion` |
+| Binding/profile command schema adapter | `backend/routers/admin/binding_command_schema.py` | `normalize_declared_commands`, `build_profile_dict`, `resolve_options`, `resolve_default`, `extract_rich_outputs`, `command_scope` |
+| Command execution runner | `backend/routers/admin/bindings_management.py` | `_execute_binding_command_task`, `_interpret_command_result`, `_resolve_command_parameter_safe`, `_is_profile_command` |
+| Commands UI | `frontend/webui/src/components/admin/bindings/BindingCard.vue` | `allCommands`, `bindingProfiles`, `selectedProfileAlias`, `executeCommand` |
+| Commands store actions | `frontend/webui/src/stores/admin.js` | `execute{Binding,Tti,Tts,Stt,Ttv,Ttm}BindingCommand`, `resolve{Binding,Tts,Tti,Stt,Ttv,Ttm}BindingCommandParam` |
 
 ---
 

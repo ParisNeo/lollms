@@ -2,7 +2,7 @@
 import random
 import mimetypes
 from pathlib import Path
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
@@ -129,6 +129,61 @@ async def get_fun_fact(db: Session = Depends(get_db)):
 # Static file serving
 STATIC_DIR = Path(__file__).parent.parent.parent / "frontend/dist"
 
+#: Self-hosted CDN roots. The WebUI loads heavy runtime assets (Pyodide) from
+#: `window.__LOLLMS_CDN__`, which defaults to the page origin, so the platform
+#: server answers `/pyodide/*` and `/npm/*` itself. `cdn/server.mjs` exposes the
+#: exact same layout for development and standalone deployments; both read the
+#: WebUI's `node_modules`, so the platform ships one pinned version.
+WEBUI_NODE_MODULES_DIR = Path(__file__).parent.parent.parent / "frontend" / "webui" / "node_modules"
+VENDORED_PYODIDE_DIR = Path(__file__).parent.parent.parent / "cdn" / "pyodide"
+
+#: Assets the platform will serve through `/npm/<package>/…` (allow-list).
+CDN_NPM_PACKAGES = {"pyodide", "three"}
+
+#: Extension → media type for CDN responses. Anything else is not served.
+CDN_MEDIA_TYPES = {
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".whl": "application/octet-stream",
+    ".zip": "application/zip",
+    ".map": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+
+
+def _resolve_cdn_asset(scope: str, relative: str) -> Path | None:
+    """Map a self-hosted CDN request (`/pyodide/*` or `/npm/*`) to a file.
+
+    Returns ``None`` when the request is outside the allow-list or would escape
+    its root (path traversal / NUL bytes); callers turn that into a 404.
+    """
+    segments = [seg for seg in str(relative or "").split("/") if seg]
+    if not segments or any(seg in (".", "..") or "\\" in seg or "\0" in seg for seg in segments):
+        return None
+
+    if scope == "pyodide":
+        root = VENDORED_PYODIDE_DIR if VENDORED_PYODIDE_DIR.is_dir() else WEBUI_NODE_MODULES_DIR / "pyodide"
+    elif scope == "npm":
+        if segments[0] not in CDN_NPM_PACKAGES:
+            return None
+        root = WEBUI_NODE_MODULES_DIR / segments[0]
+        segments = segments[1:]
+        if not segments:
+            return None
+    else:
+        return None
+
+    root = root.resolve()
+    candidate = (root / Path(*segments)).resolve()
+    if not candidate.is_relative_to(root) or not candidate.is_file():
+        return None
+    if candidate.suffix.lower() not in CDN_MEDIA_TYPES:
+        return None
+    return candidate
+
 
 class NoCacheStaticFiles(StaticFiles):
     """StaticFiles that forces revalidation on every request.
@@ -172,6 +227,21 @@ def add_ui_routes(app):
     assets_path = STATIC_DIR / "assets"
     if assets_path.exists():
         app.mount("/assets", NoCacheStaticFiles(directory=str(assets_path)), name="assets")
+
+    # 1b. Self-hosted CDN (Pyodide + allow-listed npm assets) at the page origin.
+    @app.get("/pyodide/{relative:path}", include_in_schema=False)
+    @app.get("/npm/{relative:path}", include_in_schema=False)
+    async def serve_self_hosted_cdn(relative: str, request: Request):
+        scope = "pyodide" if request.url.path.startswith("/pyodide/") else "npm"
+        asset = _resolve_cdn_asset(scope, relative)
+        if asset is None:
+            raise HTTPException(status_code=404, detail="CDN asset not found.")
+        response = FileResponse(
+            str(asset),
+            media_type=CDN_MEDIA_TYPES.get(asset.suffix.lower(), "application/octet-stream"),
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+        return response
 
     # 2. Dynamic User Assets
     @app.get("/user_assets/logo", include_in_schema=False)

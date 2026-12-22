@@ -1729,10 +1729,14 @@ def _game_3d_rules() -> List[str]:
     return [
         "",
         "### 3D / GAME RULES (this blueprint is a real-time scene)",
-        "9. RENDERER: use Three.js from a pinned CDN (`https://esm.sh/three@0.160.0` or"
-        "   `https://unpkg.com/three@0.160.0/build/three.module.js`) loaded as an ES module."
-        "   Import `GLTFLoader` from the same pinned version's `examples/jsm/loaders/`."
-        "   Never mix versions: a loader from 0.150 against core 0.160 fails to parse.",
+        "9. RENDERER: use Three.js from the PLATFORM'S SELF-HOSTED CDN, not a public"
+        "   one (`/api/apps-studio/serve/{owner}/{slug}/__cdn__/three/three.module.js`"
+        "   or, when the app is previewed outside the platform, the same relative"
+        "   `__cdn__/three/...` path). Load it as an ES module and import `GLTFLoader`"
+        "   from the same path prefix (`__cdn__/three/examples/jsm/loaders/GLTFLoader.js`)."
+        "   NEVER reference esm.sh, unpkg or jsdelivr: the platform is self-hosted and"
+        "   may be offline. Never mix versions: a loader from 0.150 against core 0.160"
+        "   fails to parse.",
         "10. SIZING: the renderer must own the whole `.stage`. Size it from"
         "   `window.innerWidth/innerHeight`, set `renderer.setPixelRatio(Math.min(devicePixelRatio, 2))`"
         "   (uncapped pixel ratio is the usual cause of a game running at 12 fps on a laptop),"

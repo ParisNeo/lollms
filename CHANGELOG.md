@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-22 19:34]
+
+- chore: update application with flow studio, social features, and help documentation
+
 ## [2026-12-22 00:48]
 
 - feat(apps-studio): add companion overlay config and improve capability brief

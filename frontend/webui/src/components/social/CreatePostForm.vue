@@ -14,6 +14,13 @@ import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 import IconSparkles from '../../assets/icons/IconSparkles.vue';
 import IconCheckCircle from '../../assets/icons/IconCheckCircle.vue';
 
+const props = defineProps({
+  // Optional: a post being quoted (renders a preview + sets quote_of_id)
+  quotePost: { type: Object, default: null },
+  // Optional: a post being replied to (sets reply_to_id)
+  replyToPost: { type: Object, default: null },
+});
+
 const emit = defineEmits(['posted', 'close']);
 
 const authStore = useAuthStore();
@@ -50,6 +57,9 @@ const lastToolsUsed = ref([]);
 
 const isAdmin = computed(() => authStore.isAdmin);
 const user = computed(() => authStore.user);
+const charCount = computed(() => (content.value || '').length);
+const CHAR_LIMIT = 50000;
+const isOverLimit = computed(() => charCount.value > CHAR_LIMIT);
 
 // --- MENTION & CARET POSITIONING STATE ---
 const mentionQuery = ref('');
@@ -119,7 +129,10 @@ const vOnClickOutside = {
 };
 
 const isPostDisabled = computed(() => {
-  return isSubmitting.value || isUploadingMedia.value || (content.value.trim() === '' && stagedFiles.value.length === 0 && attachedMedia.value.length === 0);
+  if (isSubmitting.value || isUploadingMedia.value || isOverLimit.value) return true;
+  const hasContent = content.value.trim() !== '';
+  // A quote post can be submitted as a pure boost with a note; allow if a quote target is set.
+  return !hasContent && stagedFiles.value.length === 0 && attachedMedia.value.length === 0 && !props.quotePost;
 });
 
 // File Selection
@@ -277,13 +290,16 @@ async function handleSubmit() {
       finalMedia.push(...uploaded);
     }
 
-    // 2. Submit post
-    await socialStore.createPost({
+    // 2. Submit post (with optional quote / reply threading)
+    const payload = {
       content: content.value.trim(),
       visibility: visibility.value,
       is_pinned: isPinned.value,
-      media: finalMedia.length > 0 ? finalMedia : null
-    });
+      media: finalMedia.length > 0 ? finalMedia : null,
+    };
+    if (props.quotePost?.id) payload.quote_of_id = props.quotePost.id;
+    if (props.replyToPost?.id) payload.reply_to_id = props.replyToPost.id;
+    await socialStore.createPost(payload);
 
     // 3. Reset form
     stagedFiles.value.forEach(s => URL.revokeObjectURL(s.previewUrl));
@@ -394,6 +410,19 @@ function selectMention(u) {
       </div>
 
       <div class="flex-1 min-w-0">
+        <!-- Reply / Quote context banner -->
+        <div v-if="replyToPost || quotePost" class="mb-2 text-xs text-[var(--brand-text-dim)]">
+          <template v-if="replyToPost">
+            Replying to <span class="text-[var(--brand-primary)] font-semibold">@{{ replyToPost.author?.username }}</span>
+          </template>
+          <template v-else>
+            Quoting <span class="text-[var(--brand-primary)] font-semibold">@{{ quotePost.author?.username }}</span>
+          </template>
+        </div>
+        <div v-if="quotePost" class="mb-2 rounded-xl border border-[var(--brand-border-main)] p-2.5 bg-[var(--brand-bg-subtle)]">
+          <p class="text-xs text-[var(--brand-text-main)] whitespace-pre-wrap break-words line-clamp-3">{{ quotePost.content }}</p>
+        </div>
+
         <!-- Relative Textarea Container with Inline Caret Popover -->
         <div class="relative">
           <textarea
@@ -547,6 +576,8 @@ function selectMention(u) {
               <input type="checkbox" v-model="isPinned" class="rounded text-amber-600 focus:ring-amber-500 w-3.5 h-3.5" />
               <span>📌 Feature (Admin)</span>
             </label>
+
+            <span class="text-[11px] font-mono" :class="isOverLimit ? 'text-red-500 font-bold' : 'text-[var(--brand-text-dim)]'">{{ charCount }}/{{ CHAR_LIMIT }}</span>
 
             <select v-model="visibility" class="input-field !py-1.5 !px-2 text-xs">
               <option value="public">Public</option>

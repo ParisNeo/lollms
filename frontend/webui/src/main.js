@@ -6,6 +6,13 @@ import router from './router';
 import { downloadBlob } from './services/api';
 import './assets/css/main.css';
 
+// KaTeX ships with the app (npm dependency) instead of a public CDN. The
+// auto-render plugin is attached to `window.renderMathInElement` because
+// MessageContentRenderer calls that global after each markdown render.
+import 'katex/dist/katex.min.css';
+import renderMathInElement from 'katex/contrib/auto-render';
+window.renderMathInElement = renderMathInElement;
+
 // Explicitly import all vibes to ensure they are bundled and not tree-shaken
 import '@/assets/css/vibes/glass.css';
 import '@/assets/css/vibes/skeuo.css';

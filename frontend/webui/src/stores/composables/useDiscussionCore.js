@@ -35,7 +35,6 @@ export function useDiscussionCore(state, stores, getActions) {
                 // metadata snapshot, while the live discussion object can carry
                 // fresher values). Preserve when the incoming field is null/undefined.
                 const prev = discussions.value?.[disc.id];
-                console.log('[LOLLMS_DEBUG][loadDiscussions]', JSON.stringify({ id: disc.id, incomingRag: disc.rag_datastore_ids ?? null, prevRag: prev?.rag_datastore_ids ?? null }));
                 const merged = { ...disc };
                 if (merged.rag_datastore_ids == null && Array.isArray(prev?.rag_datastore_ids)) {
                     merged.rag_datastore_ids = prev.rag_datastore_ids;

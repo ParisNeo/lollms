@@ -29,6 +29,26 @@ export const useSocialStore = defineStore('social', () => {
     const searchResults = ref([]);
     const isSearching = ref(false);
 
+    // --- X-style timeline state ---
+    const feedTab = ref('for_you');        // 'for_you' | 'following' | 'latest'
+    const feedCursor = ref(null);           // ISO timestamp of the oldest loaded post
+    const hasMoreFeed = ref(true);
+    const isLoadingMore = ref(false);
+    const newPostsQueue = ref([]);          // posts that arrived while scrolled away
+
+    // --- X-style engagement / social state ---
+    const bookmarks = ref([]);
+    const isLoadingBookmarks = ref(false);
+    const notifications = ref([]);
+    const unreadNotifications = ref(0);
+    const isLoadingNotifications = ref(false);
+    const trending = ref([]);
+    const isLoadingTrending = ref(false);
+    const suggestions = ref([]);
+    const socialProfiles = ref({});
+    const isLoadingSocialProfile = ref(false);
+    const viewedPostIds = new Set();
+
     // Social Groups State
     const socialGroups = ref([]);
     const isLoadingGroups = ref(false);
@@ -305,16 +325,241 @@ export const useSocialStore = defineStore('social', () => {
     }
 
     // -- Post & Comment Actions --
-    async function fetchFeed() {
-        isLoadingFeed.value = true;
+    /**
+     * Fetches the main timeline.
+     * @param {Object} opts
+     * @param {string} [opts.tab]  'for_you' | 'following' | 'latest'
+     * @param {boolean} [opts.append]  append to existing feed (infinite scroll)
+     */
+    async function fetchFeed({ tab = feedTab.value, append = false } = {}) {
+        if (append) {
+            if (isLoadingMore.value || !hasMoreFeed.value) return;
+            isLoadingMore.value = true;
+        } else {
+            isLoadingFeed.value = true;
+            feedTab.value = tab;
+        }
         try {
-            const response = await apiClient.get('/api/social/feed');
-            feedPosts.value = Array.isArray(response.data) ? response.data : [];
+            const params = { tab, limit: 50 };
+            if (append && feedCursor.value) params.before = feedCursor.value;
+            const response = await apiClient.get('/api/social/feed', { params });
+            const page = Array.isArray(response.data) ? response.data : [];
+
+            if (append) {
+                const existingIds = new Set(feedPosts.value.map(p => String(p.id)));
+                const fresh = page.filter(p => !existingIds.has(String(p.id)));
+                feedPosts.value = [...feedPosts.value, ...fresh];
+            } else {
+                feedPosts.value = page;
+                newPostsQueue.value = [];
+            }
+
+            // Advance cursor to the oldest post timestamp we now hold.
+            if (page.length > 0) {
+                const oldest = page[page.length - 1]?.created_at || null;
+                if (oldest) feedCursor.value = oldest;
+            }
+            hasMoreFeed.value = page.length >= 50;
         } catch (error) {
             console.error("Failed to fetch main feed:", error);
         } finally {
             isLoadingFeed.value = false;
+            isLoadingMore.value = false;
         }
+    }
+
+    /** Loads the next page of the active timeline. */
+    async function loadMoreFeed() {
+        return fetchFeed({ tab: feedTab.value, append: true });
+    }
+
+    /** Switches the active timeline tab and reloads. */
+    async function setFeedTab(tab) {
+        if (feedTab.value === tab && feedPosts.value.length > 0) return;
+        feedCursor.value = null;
+        hasMoreFeed.value = true;
+        await fetchFeed({ tab, append: false });
+    }
+
+    /** Registers a one-time impression on a post (fire-and-forget). */
+    async function registerPostView(postId) {
+        if (!postId || viewedPostIds.has(postId)) return;
+        viewedPostIds.add(postId);
+        try {
+            await apiClient.post(`/api/social/posts/${postId}/view`);
+        } catch (error) {
+            // Impressions are best-effort; never surface an error to the user.
+        }
+    }
+
+    /** Toggles a native repost (boost) with optimistic UI. */
+    async function toggleRepost(postId) {
+        const post = _findPostEverywhere(postId);
+        if (!post) return;
+        const original = post.has_reposted;
+        post.has_reposted = !original;
+        post.repost_count = Math.max(0, (post.repost_count || 0) + (original ? -1 : 1));
+        try {
+            if (original) {
+                await apiClient.delete(`/api/social/posts/${postId}/repost`);
+            } else {
+                await apiClient.post(`/api/social/posts/${postId}/repost`);
+                useUiStore().addNotification('Reposted to your followers.', 'success');
+            }
+        } catch (error) {
+            post.has_reposted = original;
+            post.repost_count = Math.max(0, (post.repost_count || 0) + (original ? 1 : -1));
+            useUiStore().addNotification("Couldn't update repost status.", 'error');
+        }
+    }
+
+    /** Toggles a bookmark with optimistic UI. */
+    async function toggleBookmark(postId) {
+        const post = _findPostEverywhere(postId);
+        if (!post) return;
+        const original = post.has_bookmarked;
+        post.has_bookmarked = !original;
+        post.bookmark_count = Math.max(0, (post.bookmark_count || 0) + (original ? -1 : 1));
+        try {
+            if (original) {
+                await apiClient.delete(`/api/social/posts/${postId}/bookmark`);
+            } else {
+                await apiClient.post(`/api/social/posts/${postId}/bookmark`);
+                useUiStore().addNotification('Saved to your bookmarks.', 'success');
+            }
+        } catch (error) {
+            post.has_bookmarked = original;
+            post.bookmark_count = Math.max(0, (post.bookmark_count || 0) + (original ? 1 : -1));
+            useUiStore().addNotification("Couldn't update bookmark.", 'error');
+        }
+    }
+
+    /** Internal helper: locate a post in any loaded collection. */
+    function _findPostEverywhere(postId) {
+        return (
+            feedPosts.value.find(p => p.id === postId) ||
+            searchResults.value.find(p => p.id === postId) ||
+            bookmarks.value.find(p => p.id === postId) ||
+            Object.values(userPosts.value).flat().find(p => p.id === postId) ||
+            null
+        );
+    }
+
+    async function fetchBookmarks() {
+        isLoadingBookmarks.value = true;
+        try {
+            const response = await apiClient.get('/api/social/bookmarks');
+            bookmarks.value = Array.isArray(response.data) ? response.data : [];
+        } catch (error) {
+            console.error("Failed to fetch bookmarks:", error);
+            bookmarks.value = [];
+        } finally {
+            isLoadingBookmarks.value = false;
+        }
+    }
+
+    async function fetchNotifications() {
+        isLoadingNotifications.value = true;
+        try {
+            const response = await apiClient.get('/api/social/notifications');
+            notifications.value = Array.isArray(response.data) ? response.data : [];
+        } catch (error) {
+            console.error("Failed to fetch social notifications:", error);
+        } finally {
+            isLoadingNotifications.value = false;
+        }
+    }
+
+    async function fetchUnreadNotificationCount() {
+        try {
+            const response = await apiClient.get('/api/social/notifications/unread-count');
+            unreadNotifications.value = response.data?.count || 0;
+        } catch (error) {
+            // Non-critical badge fetch.
+        }
+    }
+
+    async function markNotificationsRead() {
+        try {
+            await apiClient.post('/api/social/notifications/read');
+            unreadNotifications.value = 0;
+            notifications.value = notifications.value.map(n => ({ ...n, is_read: true }));
+        } catch (error) {
+            console.error("Failed to mark notifications read:", error);
+        }
+    }
+
+    async function fetchTrending() {
+        isLoadingTrending.value = true;
+        try {
+            const response = await apiClient.get('/api/social/trending');
+            trending.value = Array.isArray(response.data) ? response.data : [];
+        } catch (error) {
+            console.error("Failed to fetch trending topics:", error);
+        } finally {
+            isLoadingTrending.value = false;
+        }
+    }
+
+    async function fetchSuggestions() {
+        try {
+            const response = await apiClient.get('/api/social/suggestions');
+            suggestions.value = Array.isArray(response.data) ? response.data : [];
+        } catch (error) {
+            console.error("Failed to fetch follow suggestions:", error);
+        }
+    }
+
+    async function fetchSocialProfile(username) {
+        isLoadingSocialProfile.value = true;
+        try {
+            const response = await apiClient.get(`/api/social/profile/${username}`);
+            socialProfiles.value[username] = response.data;
+            return response.data;
+        } catch (error) {
+            console.error(`Failed to fetch social profile for ${username}:`, error);
+            socialProfiles.value[username] = null;
+            return null;
+        } finally {
+            isLoadingSocialProfile.value = false;
+        }
+    }
+
+    /** Toggles a like on a comment with optimistic UI. */
+    async function toggleCommentLike({ commentId, postId }) {
+        const list = getCommentsForPost.value(postId) || [];
+        const comment = list.find(c => c.id === commentId);
+        if (!comment) return;
+        const original = comment.has_liked;
+        comment.has_liked = !original;
+        comment.like_count = Math.max(0, (comment.like_count || 0) + (original ? -1 : 1));
+        try {
+            if (original) {
+                await apiClient.delete(`/api/social/comments/${commentId}/like`);
+            } else {
+                await apiClient.post(`/api/social/comments/${commentId}/like`);
+            }
+        } catch (error) {
+            comment.has_liked = original;
+            comment.like_count = Math.max(0, (comment.like_count || 0) + (original ? 1 : -1));
+        }
+    }
+
+    /** Queues a post that arrived live while the user is scrolled away. */
+    function queueLivePost(post) {
+        if (!post || !post.id) return;
+        const exists = feedPosts.value.some(p => String(p.id) === String(post.id));
+        if (exists) return;
+        newPostsQueue.value.unshift(post);
+    }
+
+    /** Flushes queued live posts into the top of the timeline. */
+    function flushNewPosts() {
+        if (!newPostsQueue.value.length) return;
+        const existingIds = new Set(feedPosts.value.map(p => String(p.id)));
+        const fresh = newPostsQueue.value.filter(p => !existingIds.has(String(p.id)));
+        feedPosts.value = [...fresh, ...feedPosts.value];
+        newPostsQueue.value = [];
     }
 
     async function fetchThemes() {
@@ -501,10 +746,13 @@ export const useSocialStore = defineStore('social', () => {
         }
     }
     
-    async function createComment({ postId, content }) {
+    async function createComment({ postId, content, parentId = null }) {
         try {
-            const response = await apiClient.post(`/api/social/posts/${postId}/comments`, { content });
+            const payload = { content };
+            if (parentId) payload.parent_id = parentId;
+            const response = await apiClient.post(`/api/social/posts/${postId}/comments`, payload);
             handleNewComment({ post_id: postId, comment: response.data });
+            return response.data;
         } catch (error) {
             throw error;
         }
@@ -1120,8 +1368,19 @@ export const useSocialStore = defineStore('social', () => {
     organizeMeeting, generateMeetingReport, isGeneratingReport, isOrganizingMeeting,
         fetchPendingRequests, fetchBlockedUsers, fetchUserProfile, sendFriendRequest, acceptFriendRequest, rejectFriendRequest, removeFriend, blockUser, unblockUser,
         handleNewDm, handleNewComment, handleIncomingFriendRequest, markConversationAsRead,
-        fetchFeed, fetchUserPosts, uploadPostMedia, fetchLinkPreview, createPost, updatePost, togglePinPost, deletePost, fetchComments, createComment, deleteComment,
+        fetchFeed, loadMoreFeed, setFeedTab, registerPostView,
+        toggleRepost, toggleBookmark, fetchBookmarks,
+        fetchNotifications, fetchUnreadNotificationCount, markNotificationsRead,
+        fetchTrending, fetchSuggestions, fetchSocialProfile, toggleCommentLike,
+        queueLivePost, flushNewPosts,
+        fetchUserPosts, uploadPostMedia, fetchLinkPreview, createPost, updatePost, togglePinPost, deletePost, fetchComments, createComment, deleteComment,
         fetchThemes, fetchTags, searchPosts, retagPost,
+
+        // X-style timeline + engagement state
+        feedTab, feedCursor, hasMoreFeed, isLoadingMore, newPostsQueue,
+        bookmarks, isLoadingBookmarks,
+        notifications, unreadNotifications, isLoadingNotifications,
+        trending, isLoadingTrending, suggestions, socialProfiles, isLoadingSocialProfile,
         async generatePostDraft(payload) {
             try {
                 const response = await apiClient.post('/api/social/generate-post-draft', payload);

@@ -1,4 +1,12 @@
-
+---
+title: Apps Studio
+summary: Describe an app in plain language and get a real multi-file web app with backend, AI powers, multiplayer and export.
+group: studios
+order: 5
+audience: intermediate
+icon: squares
+aliases: apps studio, apps, app builder
+---
 # Apps Studio - Complete Guide
 
 Apps Studio lets you describe an app in plain language and get a real, working, multi-file web app - with a live preview, a SQLite backend, AI powers (text, vision, image, speech, RAG), multiplayer, and one-click export to a standalone project or WordPress plugin. You never write boilerplate: you chat with the **Companion** and it writes the code for you.

@@ -15,6 +15,7 @@ import VoicesStudioList from './VoicesStudioList.vue';
 import ComicProjectList from './ComicProjectList.vue';
 import CharacterProjectList from './CharacterProjectList.vue';
 import AppsProjectList from './AppsProjectList.vue';
+import SocialSidebarNav from './SocialSidebarNav.vue';
 
 import logoDefault from '../../assets/logo.png';
 import IconPlus from '../../assets/icons/IconPlus.vue';
@@ -184,7 +185,21 @@ const currentContext = computed(() => {
     if (path.startsWith('/music-studio')) return 'music';
     if (path.startsWith('/video-studio')) return 'video';
     if (path.startsWith('/personality-studio')) return 'personality';
-    if (path.startsWith('/profile')) return 'feed';
+    // Dedicated social routes always use the social menu.
+    if (
+        path.startsWith('/explore') ||
+        path.startsWith('/notifications') ||
+        path.startsWith('/bookmarks') ||
+        path.startsWith('/hashtag') ||
+        path.startsWith('/posts') ||
+        path.startsWith('/u/') ||
+        path.startsWith('/profile') ||
+        path.startsWith('/friends') ||
+        path.startsWith('/messages')
+    ) return 'social';
+    // '/' hosts BOTH the chat and the feed (toggled by uiStore.mainView):
+    // pick the matching sidebar panel so chat keeps its discussion list.
+    if (path === '/') return uiStore.mainView === 'feed' ? 'social' : 'chat';
     return 'chat';
 });
 
@@ -283,11 +298,12 @@ async function handlePlusClick() {
            so each studio owns the "list" surface inside the global sidebar. -->
       <template v-if="isSidebarOpen">
         <div class="flex flex-col h-full">
-          <!-- Shared studio-selection header: always visible, highlights the
-               active studio regardless of which studio context is loaded. -->
+          <!-- Shared studio-selection header: visible in EVERY context (chat,
+               feed/social and all studios) so the user can always switch. -->
           <StudioTabBar class="shrink-0" />
           <div class="flex-1 min-h-0">
-            <VideoProjectList v-if="currentContext === 'video'" class="h-full" />
+            <SocialSidebarNav v-if="currentContext === 'social'" class="h-full" />
+            <VideoProjectList v-else-if="currentContext === 'video'" class="h-full" />
             <PersonalityList v-else-if="currentContext === 'personality'" class="h-full" />
             <VoicesStudioList v-else-if="currentContext === 'voices'" class="h-full" />
             <ComicProjectList v-else-if="currentContext === 'comic'" class="h-full" />

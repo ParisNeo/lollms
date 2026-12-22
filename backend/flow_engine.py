@@ -1,3 +1,4 @@
+
 """Flow Engine — executes graph-based workflows defined by the Flow Studio.
 
 SECURITY NOTE
@@ -11,20 +12,24 @@ UNTRUSTED once persisted. This module therefore:
    conservative allow-list (no ``__import__``, ``open``, ``eval``, ``exec``,
    ``compile``, ``getattr`` on private names, ``input``, etc.).
 2. Denies imports at runtime; nodes must receive capabilities through the
-   ``NodeContext`` object (``context.lollms_client``, ``context.get_client``).
+   ``NodeContext`` object (``context.lollms_client``, ``context.get_client``,
+   ``context.b64encode``, ...).
 3. Strips ``__builtins__`` from the exec globals entirely.
 4. Logs every node execution (who, which node, which definition) so that
    flows provide an audit trail.
 
-Note: ``backend.security.verify_custom_node_code`` is still invoked as a
-secondary (AST-level) gate; the runtime restrictions here are the primary
-defense because AST analysis alone cannot guarantee safety across Python
-versions.
+``backend.security.verify_custom_node_code`` is still invoked as a secondary
+(AST-level) gate; the runtime restrictions here are the primary defense.
 """
 
-import traceback
+import base64
+import json
 import logging
-from typing import Any, Dict
+import os
+import re
+import tempfile
+import traceback
+from typing import Any, Callable, Dict, List, Optional
 
 from ascii_colors import ASCIIColors
 from sqlalchemy.orm import Session
@@ -33,7 +38,6 @@ from backend.db import session as db_session_module
 from backend.db.models.flow import FlowNodeDefinition
 from backend.db.models.user import User as DBUser
 from backend.session import build_lollms_client_from_params
-from backend.settings import settings
 
 
 logger = logging.getLogger(__name__)
@@ -42,77 +46,220 @@ logger = logging.getLogger(__name__)
 # Conservative allow-list of builtins available to node code. Anything that
 # enables arbitrary I/O, dynamic code execution, or reflection is excluded.
 _SAFE_NODE_BUILTINS = {
-    "abs": abs,
-    "all": all,
-    "any": any,
-    "bool": bool,
-    "bytes": bytes,
-    "callable": callable,
-    "chr": chr,
-    "dict": dict,
-    "divmod": divmod,
-    "enumerate": enumerate,
-    "filter": filter,
-    "float": float,
-    "format": format,
-    "frozenset": frozenset,
-    "hash": hash,
-    "hex": hex,
-    "int": int,
-    "isinstance": isinstance,
-    "issubclass": issubclass,
-    "iter": iter,
-    "len": len,
-    "list": list,
-    "map": map,
-    "max": max,
-    "min": min,
-    "next": next,
-    "oct": oct,
-    "ord": ord,
-    "pow": pow,
-    "range": range,
-    "repr": repr,
-    "reversed": reversed,
-    "round": round,
-    "set": set,
-    "slice": slice,
-    "sorted": sorted,
-    "str": str,
-    "sum": sum,
-    "tuple": tuple,
-    "type": type,
-    "zip": zip,
-    # Safe exception types so nodes can catch common errors.
-    "Exception": Exception,
-    "ValueError": ValueError,
-    "TypeError": TypeError,
-    "KeyError": KeyError,
-    "IndexError": IndexError,
-    "AttributeError": AttributeError,
-    "RuntimeError": RuntimeError,
-    "ZeroDivisionError": ZeroDivisionError,
-    "StopIteration": StopIteration,
-    "True": True,
-    "False": False,
-    "None": None,
+    name: __builtins__[name] if isinstance(__builtins__, dict) else getattr(__builtins__, name)
+    for name in (
+        # Required to execute `class` statements in node code — without it every
+        # node fails with "NameError: __build_class__ not found".
+        "__build_class__",
+        "abs", "all", "any", "bool", "bytes", "callable", "chr", "dict",
+        "divmod", "enumerate", "filter", "float", "format", "frozenset",
+        "hash", "hex", "int", "isinstance", "issubclass", "iter", "len",
+        "list", "map", "max", "min", "next", "oct", "ord", "pow", "range",
+        "repr", "reversed", "round", "set", "slice", "sorted", "str", "sum",
+        "tuple", "type", "zip",
+        "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
+        "AttributeError", "RuntimeError", "ZeroDivisionError", "StopIteration",
+        "True", "False", "None",
+    )
+    if (isinstance(__builtins__, dict) and name in __builtins__)
+    or (not isinstance(__builtins__, dict) and hasattr(__builtins__, name))
 }
 
 
+# Modalities the engine pre-loads on the shared client so nodes can reach
+# every configured capability (LLM, image, speech, video, music).
+_LOADED_CAPABILITIES = dict(
+    load_llm=True,
+    load_tti=True,
+    load_tts=True,
+    load_stt=True,
+    load_ttv=True,
+    load_ttm=True,
+)
+
+
+class NodeContext:
+    """Capability object handed to every node's ``execute(inputs, context)``.
+
+    Node code cannot import modules, so every privileged operation it needs
+    (base64, temp files for STT, the TTM binding, structured logging) is
+    exposed here as a small, auditable helper.
+    """
+
+    def __init__(self, engine: "FlowEngine", owner: str):
+        self.engine = engine
+        self.lollms_client = engine.lollms_client
+        self.owner_username = owner
+        self._temp_files: List[str] = []
+
+    # --- Model access -------------------------------------------------------
+    def get_client(self, model_name=None):
+        if not model_name:
+            return self.lollms_client
+        return build_lollms_client_from_params(
+            self.owner_username,
+            model_name=model_name,
+            load_tti=True,
+            load_tts=True,
+            load_stt=True,
+        )
+
+    def get_subclient(self, name: str):
+        """Return a capability sub-client (``tti``/``tts``/``stt``/``ttv``) or None."""
+        return getattr(self.lollms_client, name, None)
+
+    def call_first(self, obj: Any, method_names: List[str], *args, **kwargs):
+        """Call the first existing method of ``obj`` among ``method_names``."""
+        if obj is None:
+            return None
+        for method_name in method_names:
+            fn = getattr(obj, method_name, None)
+            if callable(fn):
+                return fn(*args, **kwargs)
+        return None
+
+    def read_file_b64(self, path: Any) -> str:
+        """Read a file path (as returned by some media bindings) as base64."""
+        try:
+            with open(str(path), "rb") as fh:
+                return self.b64encode(fh.read())
+        except OSError:
+            return ""
+
+    def get_ttm(self, binding_name=None, model_name=None):
+        """Return a Text-To-Music binding instance (None when unavailable)."""
+        try:
+            from lollms_client.lollms_ttm_binding import LollmsTTMBindingManager
+
+            manager = LollmsTTMBindingManager()
+            available = manager.get_available_bindings()
+            if not available:
+                return None
+            chosen = binding_name if binding_name in available else (
+                os.environ.get("MUSIC_STUDIO_DEFAULT_BINDING") or available[0]
+            )
+            if chosen not in available:
+                return None
+            kwargs = {"model_name": model_name} if model_name else {}
+            return manager.create_binding(chosen, **kwargs)
+        except Exception:
+            logger.exception("FlowEngine: unable to create TTM binding")
+            return None
+
+    # --- Encoding helpers ---------------------------------------------------
+    def b64encode(self, raw: Any) -> str:
+        if raw is None:
+            return ""
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        return base64.b64encode(bytes(raw)).decode("utf-8")
+
+    def b64decode(self, data: str) -> bytes:
+        if not data:
+            return b""
+        if isinstance(data, bytes):
+            return data
+        if data.startswith("data:"):
+            # Strip the "data:image/png;base64," prefix.
+            _, _, data = data.partition(",")
+        return base64.b64decode(data)
+
+    # --- Data helpers -------------------------------------------------------
+    def parse_json(self, text: str) -> Any:
+        """Parse a JSON string, returning ``{}`` when invalid."""
+        if not text:
+            return {}
+        try:
+            return json.loads(text)
+        except (ValueError, TypeError):
+            return {}
+
+    def regex_find(self, pattern: str, text: str) -> List[str]:
+        """Return all regex matches (tuples flattened to space-joined strings)."""
+        if not pattern or not text:
+            return []
+        try:
+            matches = re.findall(pattern, text)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex: {exc}")
+        results: List[str] = []
+        for match in matches:
+            if isinstance(match, tuple):
+                results.append(" ".join(str(p) for p in match))
+            else:
+                results.append(str(match))
+        return results
+
+    def rag_query(self, datastore: str, query: str, top_k: int = 5) -> str:
+        """Query a datastore owned by the user and return joined passages."""
+        try:
+            store = self.engine.get_safe_store(datastore)
+            result = store.query(query, top_k=top_k)
+        except Exception as exc:
+            raise RuntimeError(f"RAG query failed: {exc}")
+        passages: List[str] = []
+        if isinstance(result, dict):
+            for item in result.get("chunks") or result.get("results") or []:
+                passages.append(str(item.get("text") or item.get("content") or item))
+        elif isinstance(result, (list, tuple)):
+            passages = [str(p) for p in result]
+        return "\n\n".join(passages)
+
+    # --- Temp files (STT, uploads) -----------------------------------------
+    def temp_file(self, data: Any, suffix: str = ".wav") -> str:
+        """Write ``data`` (bytes or base64) to a temp file and return its path.
+
+        The file is deleted automatically when the node finishes.
+        """
+        raw = self.b64decode(data) if isinstance(data, str) else bytes(data or b"")
+        handle, path = tempfile.mkstemp(prefix="flow_node_", suffix=suffix)
+        with os.fdopen(handle, "wb") as fh:
+            fh.write(raw)
+        self._temp_files.append(path)
+        return path
+
+    def cleanup(self) -> None:
+        for path in self._temp_files:
+            try:
+                if path and os.path.exists(path):
+                    os.remove(path)
+            except OSError:
+                logger.debug("FlowEngine: unable to remove temp file %s", path)
+        self._temp_files.clear()
+
+    # --- Diagnostics --------------------------------------------------------
+    def log(self, message: str, level: str = "INFO") -> None:
+        self.engine._emit({"type": "log", "message": str(message), "level": level})
+
+    def run_subnode(self, node_id: str, inputs: Optional[Dict[str, Any]] = None):
+        """Re-run another node of the current graph with custom inputs.
+
+        Always passes ``inputs`` by keyword: the second positional parameter of
+        ``execute_node_isolated`` is ``graph_data``, not the input payload.
+        """
+        return self.engine.execute_node_isolated(
+            node_id, graph_data=None, inputs=inputs or {}
+        )
+
+
 class FlowEngine:
+    """Executes a graph-based workflow defined by the Flow Studio.
+
+    Nodes are resolved from the database by ``type`` and executed in dependency
+    order. An optional ``on_event`` callback receives structured progress
+    events (``node_start`` / ``node_done`` / ``node_error`` / ``log``) so callers
+    such as task-backed runs can stream a live timeline to the UI.
     """
-    Executes a graph-based workflow defined by the Flow Studio.
-    Handles node instantiation, dependency management (auto-install), and execution order.
-    """
-    def __init__(self, username: str):
+
+    def __init__(self, username: str, on_event: Optional[Callable[[Dict[str, Any]], None]] = None):
         self.username = username
         self.node_instances = {}
         self.results = {}
         self.db_session_factory = db_session_module.SessionLocal
         self._lollms_client = None
         self._is_admin = False
+        self.on_event = on_event
 
-        # Determine if user is admin once
         db = self.db_session_factory()
         try:
             u = db.query(DBUser).filter(DBUser.username == username).first()
@@ -121,19 +268,46 @@ class FlowEngine:
         finally:
             db.close()
 
+    # --- Events -------------------------------------------------------------
+    def _emit(self, event: Dict[str, Any]) -> None:
+        if self.on_event:
+            try:
+                self.on_event(event)
+            except Exception:
+                logger.exception("FlowEngine: event callback failed")
+
     @property
     def lollms_client(self):
         """Lazy load the client with all user-configured capabilities enabled."""
         if not self._lollms_client:
-            # Explicitly load all capabilities so nodes have access to TTI, TTS, etc.
             self._lollms_client = build_lollms_client_from_params(
-                self.username,
-                load_llm=True,
-                load_tti=True,
-                load_tts=True,
-                load_stt=True,
+                self.username, **_LOADED_CAPABILITIES
             )
         return self._lollms_client
+
+    def get_safe_store(self, store_name: str):
+        """Resolve a datastore by id or name for the current user (SafeStore)."""
+        from backend.db.models.datastore import DataStore as DBDataStore
+        from backend.session import get_safe_store_instance
+
+        db = self.db_session_factory()
+        try:
+            record = (
+                db.query(DBDataStore).filter(DBDataStore.id == store_name).first()
+                if len(store_name) >= 32
+                else None
+            )
+            if not record:
+                record = (
+                    db.query(DBDataStore)
+                    .filter(DBDataStore.name == store_name)
+                    .first()
+                )
+            if not record:
+                raise ValueError(f"Datastore '{store_name}' not found.")
+            return get_safe_store_instance(self.username, record.id, db)
+        finally:
+            db.close()
 
     def _ensure_requirements(self, node_def: FlowNodeDefinition):
         """Uses pipmaster to dynamically install requirements if missing."""
@@ -151,24 +325,50 @@ class FlowEngine:
     def _build_exec_globals(self) -> Dict[str, Any]:
         """Return a fresh, locked-down globals dict for exec().
 
-        We intentionally do NOT provide ``__builtins__`` or ``__import__``.
-        Nodes must use ``NodeContext`` for any privileged operations.
+        We intentionally do NOT provide ``__builtins__`` beyond the safe
+        allow-list, and never ``__import__``.
         """
         return {
             "__builtins__": dict(_SAFE_NODE_BUILTINS),
             "__name__": "flow_node",
         }
 
-    def execute_node_isolated(self, node_id: str, graph_data: Dict[str, Any], inputs: Dict[str, Any]):
-        """Executes a single node, resolving its logic from the database."""
-        db = self.db_session_factory()
-        try:
-            # 1. Find Node in graph
-            node_in_graph = next((n for n in graph_data["nodes"] if n["id"] == node_id), None)
-            if not node_in_graph:
-                raise ValueError(f"Node {node_id} not found in graph data.")
+    def execute_node_isolated(
+        self,
+        node_id: str,
+        graph_data: Optional[Dict[str, Any]] = None,
+        inputs: Optional[Dict[str, Any]] = None,
+        _node_lookup: Optional[Dict[str, Dict[str, Any]]] = None,
+    ):
+        """Executes a single node, resolving its logic from the database.
 
-            # 2. Load definition from DB
+        ``graph_data`` may be omitted when called from a running node (the
+        engine keeps the graph it is currently executing).
+        """
+        # Defensive: a caller may pass an input payload where ``graph_data`` is
+        # expected. Only a dict that actually carries a "nodes" list is a graph.
+        if isinstance(graph_data, dict) and "nodes" not in graph_data:
+            if inputs is None:
+                inputs = graph_data
+            graph_data = None
+        graph = graph_data if graph_data is not None else getattr(self, "_current_graph", None)
+        if not graph or not isinstance(graph, dict):
+            raise ValueError("No graph data available to resolve the node.")
+
+        node_lookup = _node_lookup or getattr(self, "_node_lookup", None) or {}
+        node_in_graph = node_lookup.get(node_id) or next(
+            (n for n in graph.get("nodes", []) if n.get("id") == node_id), None
+        )
+        if not node_in_graph:
+            raise ValueError(f"Node {node_id} not found in graph data.")
+
+        node_label = node_in_graph.get("label") or node_in_graph.get("type") or node_id
+        self._emit({"type": "node_start", "node_id": node_id, "label": node_label})
+
+        db = self.db_session_factory()
+        context: Optional[NodeContext] = None
+        try:
+            # Load definition from DB
             node_def = db.query(FlowNodeDefinition).filter(
                 FlowNodeDefinition.name == node_in_graph["type"]
             ).first()
@@ -188,7 +388,6 @@ class FlowEngine:
                 )
                 raise RuntimeError(f"Security Rejection: {error_msg}")
 
-            # Audit trail: record every node execution with the triggering user.
             logger.info(
                 "FlowEngine: executing node '%s' (class=%s) for user='%s'",
                 node_def.name,
@@ -196,15 +395,11 @@ class FlowEngine:
                 self.username,
             )
 
-            # 3. Handle Dependencies
             self._ensure_requirements(node_def)
 
-            # 4. Instantiate & Execute in a restricted environment.
             local_scope: Dict[str, Any] = {}
             try:
-                compiled_code = compile(
-                    node_def.code, f"node_logic:{node_def.name}", "exec"
-                )
+                compiled_code = compile(node_def.code, f"node_logic:{node_def.name}", "exec")
                 exec(compiled_code, self._build_exec_globals(), local_scope)
             except Exception as e:
                 error_msg = f"Syntax/Compilation Error in node '{node_def.label}': {str(e)}"
@@ -216,87 +411,87 @@ class FlowEngine:
             if not NodeClass:
                 raise ValueError(f"Class '{node_def.class_name}' not found in node code.")
 
-            # Context provided to the node (capability-based access to privileged ops)
-            class NodeContext:
-                def __init__(self, engine, owner):
-                    self.engine = engine
-                    self.lollms_client = engine.lollms_client
-                    self.owner_username = owner
-
-                def get_client(self, model_name=None):
-                    if not model_name:
-                        return self.lollms_client
-                    return build_lollms_client_from_params(
-                        self.owner_username,
-                        model_name=model_name,
-                        load_tti=True,
-                        load_tts=True,
-                    )
-
             context = NodeContext(self, self.username)
             instance = NodeClass()
-
-            combined_inputs = {**(node_in_graph.get("data", {})), **inputs}
+            combined_inputs = {**(node_in_graph.get("data") or {}), **(inputs or {})}
 
             try:
-                return instance.execute(combined_inputs, context)
+                result = instance.execute(combined_inputs, context)
             except Exception as e:
-                error_prefix = f"Runtime Error in node '{node_def.label}': "
                 logger.exception(
-                    "FlowEngine: node '%s' failed for user='%s'",
-                    node_def.name,
-                    self.username,
+                    "FlowEngine: node '%s' failed for user='%s'", node_def.name, self.username
                 )
+                message = f"Runtime Error in node '{node_def.label}': {str(e)}"
                 if self._is_admin:
-                    tb = traceback.format_exc()
-                    raise RuntimeError(f"{error_prefix}{str(e)}\n\nDetailed Traceback:\n{tb}")
-                raise RuntimeError(f"{error_prefix}{str(e)}")
+                    message += f"\n\nDetailed Traceback:\n{traceback.format_exc()}"
+                self._emit({
+                    "type": "node_error",
+                    "node_id": node_id,
+                    "label": node_label,
+                    "error": str(e),
+                })
+                raise RuntimeError(message)
+            finally:
+                if context:
+                    context.cleanup()
 
+            self._emit({"type": "node_done", "node_id": node_id, "label": node_label})
+            return result
         finally:
             db.close()
 
     def execute_graph(self, graph_data: Dict[str, Any]):
-        """Runs the whole graph by resolving dependencies."""
+        """Runs the whole graph by resolving dependencies level by level."""
+        self._current_graph = graph_data
+        self._node_lookup = {n["id"]: n for n in graph_data.get("nodes", [])}
         self.results = {}
         nodes = graph_data.get("nodes", [])
         edges = graph_data.get("edges", [])
 
-        executed_nodes = set()
+        pending = [n for n in nodes if n.get("id")]
+        executed = set()
+        total = max(len(pending), 1)
 
-        while len(executed_nodes) < len(nodes):
-            progress_made = False
-            for node in nodes:
-                if node["id"] in executed_nodes:
-                    continue
-
-                incoming_edges = [e for e in edges if e["target"] == node["id"]]
-                can_execute = True
-                node_inputs = {}
+        while pending:
+            progressed = False
+            for node in list(pending):
+                node_id = node["id"]
+                incoming_edges = [e for e in edges if e.get("target") == node_id]
+                ready = True
+                node_inputs: Dict[str, Any] = {}
 
                 for edge in incoming_edges:
-                    source_id = edge["source"]
+                    source_id = edge.get("source")
                     if source_id not in self.results:
-                        can_execute = False
+                        ready = False
                         break
-
                     source_res = self.results[source_id]
-                    if isinstance(source_res, dict) and edge["sourceHandle"] in source_res:
-                        node_inputs[edge["targetHandle"]] = source_res[edge["sourceHandle"]]
+                    source_handle = edge.get("sourceHandle")
+                    if isinstance(source_res, dict) and source_handle in source_res:
+                        node_inputs[edge.get("targetHandle")] = source_res[source_handle]
 
-                if can_execute:
-                    ASCIIColors.info(
-                        f"FlowEngine: Executing node {node['id']} ({node['type']})..."
-                    )
-                    self.results[node["id"]] = self.execute_node_isolated(
-                        node["id"], graph_data, node_inputs
-                    )
-                    executed_nodes.add(node["id"])
-                    progress_made = True
+                if not ready:
+                    continue
 
-            if not progress_made and len(executed_nodes) < len(nodes):
-                unexecuted = [n["id"] for n in nodes if n["id"] not in executed_nodes]
+                ASCIIColors.info(f"FlowEngine: Executing node {node_id} ({node.get('type')})...")
+                self.results[node_id] = self.execute_node_isolated(
+                    node_id, graph_data, node_inputs, _node_lookup=self._node_lookup
+                )
+                executed.add(node_id)
+                pending.remove(node)
+                progressed = True
+                self._emit({
+                    "type": "progress",
+                    "progress": int(round(100 * len(executed) / total)),
+                    "executed": len(executed),
+                    "total": total,
+                })
+
+            if not progressed:
+                blocked = [n["id"] for n in pending]
                 raise RuntimeError(
-                    f"Workflow stalled. Unmet dependencies or circular loop for nodes: {unexecuted}"
+                    "Workflow stalled. Unmet dependencies or circular loop for nodes: "
+                    f"{blocked}"
                 )
 
         return self.results

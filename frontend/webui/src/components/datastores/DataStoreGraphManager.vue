@@ -407,17 +407,13 @@ function styleSheet() {
     ];
 }
 
-function loadCytoscape() {
-    return new Promise((resolve) => {
-        if (window.cytoscape) {
-            resolve(window.cytoscape);
-            return;
-        }
-        const script = document.createElement('script');
-        script.src = 'https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.28.1/cytoscape.min.js';
-        script.onload = () => resolve(window.cytoscape);
-        document.head.appendChild(script);
-    });
+/**
+ * Cytoscape is an npm dependency bundled by Vite — no public CDN, no dynamic
+ * <script> injection (which also broke offline/air-gapped deployments).
+ */
+async function loadCytoscape() {
+    const mod = await import('cytoscape');
+    return mod.default || mod;
 }
 
 async function initCytoscape() {

@@ -1,306 +1,211 @@
+
 <script setup>
-import { onMounted, computed, ref, watch } from 'vue';
+import { onMounted, computed, ref, watch, onBeforeUnmount, nextTick } from 'vue';
 import { storeToRefs } from 'pinia';
+import { useRouter } from 'vue-router';
 import { useSocialStore } from '../../stores/social';
 import { useAuthStore } from '../../stores/auth';
+import { useUiStore } from '../../stores/ui';
 import CreatePostForm from './CreatePostForm.vue';
 import PostCard from './PostCard.vue';
-import DmFooter from '../layout/DmFooter.vue';
 import UserAvatar from '../ui/Cards/UserAvatar.vue';
 import IconRefresh from '../../assets/icons/IconRefresh.vue';
 import IconMagnifyingGlass from '../../assets/icons/IconMagnifyingGlass.vue';
-import IconTag from '../../assets/icons/IconTag.vue';
-import IconXMark from '../../assets/icons/IconXMark.vue';
-import IconSparkles from '../../assets/icons/IconSparkles.vue';
 
 const socialStore = useSocialStore();
 const authStore = useAuthStore();
+const router = useRouter();
+
 const showCreateForm = ref(false);
+const searchInput = ref('');
+const sentinel = ref(null);
+let observer = null;
 
-const { feedPosts, isLoadingFeed, themes, tags, activeTheme, activeTag, searchQuery, searchResults, isSearching } = storeToRefs(socialStore);
+const {
+  feedPosts, isLoadingFeed, isLoadingMore, hasMoreFeed, feedTab,
+  newPostsQueue, trending, suggestions
+} = storeToRefs(socialStore);
+
+const uiStore = useUiStore();
+const quoteTarget = computed(() => uiStore.socialQuoteTarget);
+
+// Automatically open the composer when a post is quoted from anywhere.
+watch(quoteTarget, (t) => { if (t) showCreateForm.value = true; });
+
 const user = computed(() => authStore.user);
+const canPost = computed(() => !!user.value);
 
-const canPost = computed(() => user.value && user.value.user_ui_level >= 2);
-const canChat = computed(() => user.value && user.value.chat_active && user.value.user_ui_level >= 2);
+const tabs = [
+  { id: 'for_you', label: 'For you' },
+  { id: 'following', label: 'Following' },
+  { id: 'latest', label: 'Latest' },
+];
 
-const isFiltering = computed(() => !!(activeTheme.value || activeTag.value || searchQuery.value.trim()));
-const displayedPosts = computed(() => isFiltering.value ? searchResults.value : feedPosts.value);
+onMounted(async () => {
+  if (feedPosts.value.length === 0) socialStore.fetchFeed({ tab: feedTab.value });
+  socialStore.fetchTrending();
+  socialStore.fetchSuggestions();
 
-const themeColors = {
-  Technology: 'from-blue-500 to-cyan-500',
-  Science: 'from-emerald-500 to-teal-500',
-  Art: 'from-pink-500 to-rose-500',
-  Politics: 'from-amber-500 to-orange-500',
-  Health: 'from-red-500 to-pink-500',
-  Business: 'from-indigo-500 to-purple-500',
-  Entertainment: 'from-fuchsia-500 to-pink-500',
-  Education: 'from-violet-500 to-indigo-500',
-  Sports: 'from-lime-500 to-green-500',
-  Other: 'from-gray-500 to-slate-500'
-};
-
-function themeGradient(theme) {
-  return themeColors[theme] || 'from-gray-500 to-slate-500';
-}
-
-onMounted(() => {
-  if (feedPosts.value.length === 0) socialStore.fetchFeed();
-  socialStore.fetchThemes();
-  socialStore.fetchTags();
+  await nextTick();
+  if (sentinel.value && 'IntersectionObserver' in window) {
+    observer = new IntersectionObserver((entries) => {
+      if (entries[0].isIntersecting && hasMoreFeed.value && !isLoadingMore.value) {
+        socialStore.loadMoreFeed();
+      }
+    }, { rootMargin: '400px' });
+    observer.observe(sentinel.value);
+  }
 });
+
+onBeforeUnmount(() => observer?.disconnect());
+
+function switchTab(tab) {
+  socialStore.setFeedTab(tab);
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
 
 function refreshFeed() {
-  socialStore.fetchFeed();
-  socialStore.fetchThemes();
-  socialStore.fetchTags();
+  socialStore.fetchFeed({ tab: feedTab.value, append: false });
+  socialStore.fetchTrending();
 }
 
-let searchTimer = null;
-watch(searchQuery, (val) => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => {
-    if (val.trim() || activeTheme.value || activeTag.value) {
-      socialStore.searchPosts({ q: val, tag: activeTag.value, theme: activeTheme.value });
-    } else {
-      searchResults.value = [];
-    }
-  }, 300);
-});
-
-function selectTheme(theme) {
-  activeTheme.value = activeTheme.value === theme ? null : theme;
-  if (activeTheme.value || activeTag.value || searchQuery.value.trim()) {
-    socialStore.searchPosts({ q: searchQuery.value, tag: activeTag.value, theme: activeTheme.value });
-  } else {
-    searchResults.value = [];
-  }
+function submitSearch() {
+  const q = searchInput.value.trim();
+  if (q) router.push({ name: 'Explore', query: { q } });
 }
 
-function selectTag(tag) {
-  activeTag.value = activeTag.value === tag ? null : tag;
-  if (activeTheme.value || activeTag.value || searchQuery.value.trim()) {
-    socialStore.searchPosts({ q: searchQuery.value, tag: activeTag.value, theme: activeTheme.value });
-  } else {
-    searchResults.value = [];
-  }
-}
-
-function clearFilters() {
-  activeTheme.value = null;
-  activeTag.value = null;
-  searchQuery.value = '';
-  searchResults.value = [];
+function onCreated() {
+  showCreateForm.value = false;
+  uiStore.clearQuoteTarget();
 }
 </script>
 
 <template>
-  <div class="flex flex-col h-full">
-    <div class="grow bg-[var(--brand-bg-app)] overflow-y-auto">
-      <div class="feed-zone mx-auto py-4 px-4 w-full min-w-0 box-border">
+  <div class="flex h-full min-w-0 bg-[var(--brand-bg-app)] text-[var(--brand-text-main)]">
+    <!-- ================= CENTER TIMELINE ================= -->
+    <main class="flex-1 min-w-0 border-r border-[var(--brand-border-main)] overflow-y-auto">
+      <!-- Sticky header with tabs -->
+      <header class="sticky top-0 z-20 bg-[var(--brand-bg-app)]/90 backdrop-blur border-b border-[var(--brand-border-main)]">
+        <div class="flex items-center justify-between px-4 py-2.5">
+          <h1 class="text-lg font-black tracking-tight">Home</h1>
+          <button @click="refreshFeed" class="p-2 rounded-full hover:bg-[var(--brand-bg-hover)] transition-colors" :disabled="isLoadingFeed" title="Refresh">
+            <IconRefresh class="w-4 h-4" :class="{ 'animate-spin': isLoadingFeed }" />
+          </button>
+        </div>
+        <div class="flex">
+          <button
+            v-for="t in tabs"
+            :key="t.id"
+            @click="switchTab(t.id)"
+            class="flex-1 py-3 text-sm font-bold transition-colors relative"
+            :class="feedTab === t.id ? 'text-[var(--brand-text-main)]' : 'text-[var(--brand-text-dim)] hover:bg-[var(--brand-bg-hover)]'"
+          >
+            {{ t.label }}
+            <span v-if="feedTab === t.id" class="absolute bottom-0 left-1/2 -translate-x-1/2 h-1 w-14 rounded-full bg-[var(--brand-primary)]"></span>
+          </button>
+        </div>
+      </header>
 
-        <!-- Theme-aware Hero Header -->
-        <div class="relative mb-4 rounded-2xl overflow-hidden shadow-lg border border-[var(--brand-border-main)]">
-          <div class="absolute inset-0 bg-gradient-to-r from-[var(--brand-primary)] via-[var(--brand-secondary)] to-[var(--brand-accent)]"></div>
-          <div class="absolute inset-0 opacity-20" style="background-image: radial-gradient(circle at 20% 30%, rgba(255,255,255,0.5) 0, transparent 40%), radial-gradient(circle at 80% 70%, rgba(255,255,255,0.4) 0, transparent 40%);"></div>
-          <div class="relative px-5 py-4 flex items-center justify-between">
-            <div>
-              <h1 class="text-2xl font-black text-[var(--brand-text-on-primary)] tracking-tight flex items-center gap-2 drop-shadow-sm">
-                <IconSparkles class="w-6 h-6" />
-                Home Feed
-              </h1>
-              <p class="text-[var(--brand-text-on-primary)] opacity-85 text-xs mt-0.5 font-medium">Discover what's buzzing across your network</p>
-            </div>
-            <button
-              @click="refreshFeed"
-              class="p-2 rounded-full bg-white/20 hover:bg-white/30 backdrop-blur-sm transition-all text-[var(--brand-text-on-primary)] border border-white/30"
-              :disabled="isLoadingFeed"
-              title="Refresh Feed"
-            >
-              <IconRefresh class="w-4 h-4" :class="{'animate-spin': isLoadingFeed}" />
-            </button>
-          </div>
+      <!-- New-posts arrival pill -->
+      <button
+        v-if="newPostsQueue.length > 0"
+        @click="socialStore.flushNewPosts()"
+        class="w-full py-2.5 text-sm font-bold text-[var(--brand-primary)] bg-[var(--brand-primary)]/10 hover:bg-[var(--brand-primary)]/20 border-b border-[var(--brand-border-main)] transition-colors"
+      >
+        ↑ {{ newPostsQueue.length }} new post{{ newPostsQueue.length > 1 ? 's' : '' }}
+      </button>
+
+      <!-- Composer -->
+      <div v-if="canPost" class="px-4 py-3 border-b border-[var(--brand-border-main)]">
+        <div v-if="!showCreateForm" @click="showCreateForm = true" class="flex items-center gap-3 cursor-pointer">
+          <UserAvatar :icon="user.icon" :username="user.username || 'User'" size-class="h-10 w-10" />
+          <div class="text-[var(--brand-text-dim)] text-base flex-1">What is happening?!</div>
+        </div>
+        <CreatePostForm v-else :quote-post="quoteTarget" @posted="onCreated" @close="showCreateForm = false; uiStore.clearQuoteTarget()" />
+      </div>
+
+      <!-- Timeline body -->
+      <div>
+        <div v-if="isLoadingFeed && feedPosts.length === 0" class="text-center py-12">
+          <div class="inline-block animate-spin rounded-full h-8 w-8 border-4 border-[var(--brand-primary)] border-t-transparent"></div>
+          <p class="text-[var(--brand-text-dim)] mt-3 text-sm">Loading timeline…</p>
         </div>
 
-        <!-- Two-column layout on wide screens (collapses to single column when sidebar is empty) -->
-        <div
-          class="grid grid-cols-1 gap-4"
-          :class="(themes.length > 0 || tags.length > 0) ? 'lg:grid-cols-[minmax(0,1fr)_320px]' : 'lg:grid-cols-1'"
-        >
-
-          <!-- Main column -->
-          <div class="min-w-0 w-full col-span-1">
-            <!-- Search Bar -->
-            <div class="mb-3 relative">
-              <IconMagnifyingGlass class="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--brand-text-dim)] pointer-events-none" />
-              <input
-                v-model="searchQuery"
-                type="text"
-                placeholder="Search posts, tags, or themes..."
-                class="w-full pl-10 pr-9 py-2.5 rounded-xl bg-[var(--brand-input-bg)] border border-[var(--brand-input-border)] shadow-sm focus:ring-2 focus:outline-none focus:ring-[var(--brand-primary)] focus:border-[var(--brand-primary)] transition-all text-sm text-[var(--brand-text-main)]"
-              />
-              <button v-if="searchQuery" @click="searchQuery = ''" class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-full hover:bg-[var(--brand-bg-hover)]">
-                <IconXMark class="w-3.5 h-3.5 text-[var(--brand-text-dim)]" />
-              </button>
-            </div>
-
-            <!-- Create Post -->
-            <div v-if="canPost" class="mb-4">
-              <div v-if="!showCreateForm" @click="showCreateForm = true" class="w-full flex items-center p-3 bg-[var(--brand-bg-card)] rounded-xl shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all cursor-pointer border border-[var(--brand-border-main)]">
-                <UserAvatar v-if="user" :icon="user.icon" :username="user.username || 'User'" size-class="h-9 w-9" />
-                <div class="ml-3 text-[var(--brand-text-dim)] text-sm">What's on your mind, {{ user.username }}?</div>
-              </div>
-              <CreatePostForm
-                v-else
-                @posted="showCreateForm = false"
-                @close="showCreateForm = false"
-              />
-            </div>
-
-            <!-- Filter indicator -->
-            <div v-if="isFiltering" class="mb-3 flex items-center gap-1.5 text-[11px] text-[var(--brand-text-dim)]">
-              <span>Filtering:</span>
-              <span v-if="activeTheme" class="px-2 py-0.5 rounded-full text-white font-bold bg-gradient-to-r" :class="themeGradient(activeTheme)">{{ activeTheme }}</span>
-              <span v-if="activeTag" class="px-2 py-0.5 rounded-full bg-[var(--brand-primary)] text-[var(--brand-text-on-primary)] font-bold">#{{ activeTag }}</span>
-              <span v-if="searchQuery" class="px-2 py-0.5 rounded-full bg-[var(--brand-bg-hover)] font-bold">"{{ searchQuery }}"</span>
-            </div>
-
-            <!-- Posts -->
-            <div>
-              <div v-if="(isLoadingFeed || isSearching) && displayedPosts.length === 0" class="text-center py-10">
-                <div class="inline-block animate-spin rounded-full h-8 w-8 border-4 border-[var(--brand-primary)] border-t-transparent"></div>
-                <p class="text-[var(--brand-text-dim)] mt-3 text-sm">Loading...</p>
-              </div>
-
-              <div v-else-if="!isLoadingFeed && !isSearching && displayedPosts.length === 0" class="text-center py-10 bg-[var(--brand-bg-card)] rounded-2xl shadow-sm border border-[var(--brand-border-main)]">
-                <div class="text-5xl mb-2">🌱</div>
-                <h3 class="text-base font-bold text-[var(--brand-text-main)]">
-                  {{ isFiltering ? 'No posts match your filters' : 'Your Feed is Empty' }}
-                </h3>
-                <p class="mt-1 text-xs text-[var(--brand-text-dim)]">
-                  {{ isFiltering ? 'Try clearing filters or searching for something else.' : 'Follow people or create your first post to see content here.' }}
-                </p>
-                <button v-if="isFiltering" @click="clearFilters" class="mt-3 btn btn-primary btn-sm">Clear Filters</button>
-              </div>
-
-              <div v-else class="space-y-3">
-                <PostCard
-                  v-for="post in displayedPosts"
-                  :key="post.id"
-                  :post="post"
-                />
-              </div>
-            </div>
-          </div>
-
-          <!-- Sidebar column (themes + tags) -->
-          <aside class="hidden lg:block">
-            <div class="sticky top-4 space-y-3">
-              <!-- Themes card -->
-              <div v-if="themes.length > 0" class="bg-[var(--brand-bg-card)] rounded-xl shadow-sm border border-[var(--brand-border-main)] p-3">
-                <div class="flex items-center justify-between mb-2">
-                  <span class="text-[10px] font-black uppercase tracking-widest text-[var(--brand-text-dim)]">Themes</span>
-                  <button v-if="activeTheme || activeTag" @click="clearFilters" class="text-[10px] font-bold text-[var(--brand-primary)] hover:underline">Clear</button>
-                </div>
-                <div class="flex flex-wrap gap-1.5">
-                  <button
-                    v-for="t in themes"
-                    :key="t.theme"
-                    @click="selectTheme(t.theme)"
-                    :class="[
-                      'px-2.5 py-1 rounded-full text-[11px] font-bold transition-all shadow-sm border',
-                      activeTheme === t.theme
-                        ? `bg-gradient-to-r ${themeGradient(t.theme)} text-white border-transparent shadow-md scale-105`
-                        : 'bg-[var(--brand-bg-hover)] text-[var(--brand-text-main)] border-[var(--brand-border-main)] hover:shadow-md hover:-translate-y-0.5'
-                    ]"
-                  >
-                    {{ t.theme }}
-                    <span class="ml-1 opacity-70 text-[9px]">{{ t.count }}</span>
-                  </button>
-                </div>
-              </div>
-
-              <!-- Tags card -->
-              <div v-if="tags.length > 0" class="bg-[var(--brand-bg-card)] rounded-xl shadow-sm border border-[var(--brand-border-main)] p-3">
-                <div class="flex items-center gap-1.5 mb-2">
-                  <IconTag class="w-3 h-3 text-[var(--brand-text-dim)]" />
-                  <span class="text-[10px] font-black uppercase tracking-widest text-[var(--brand-text-dim)]">Popular Tags</span>
-                </div>
-                <div class="flex flex-wrap gap-1">
-                  <button
-                    v-for="tg in tags.slice(0, 24)"
-                    :key="tg.tag"
-                    @click="selectTag(tg.tag)"
-                    :class="[
-                      'px-2 py-0.5 rounded-md text-[10px] font-semibold transition-all border',
-                      activeTag === tg.tag
-                        ? 'bg-[var(--brand-primary)] text-[var(--brand-text-on-primary)] border-[var(--brand-primary)] shadow-md'
-                        : 'bg-[var(--brand-bg-subtle)] text-[var(--brand-primary)] border-[var(--brand-border-main)] hover:bg-[var(--brand-bg-hover)]'
-                    ]"
-                  >
-                    #{{ tg.tag }}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </aside>
+        <div v-else-if="!isLoadingFeed && feedPosts.length === 0" class="text-center py-16 px-6">
+          <div class="text-5xl mb-3">🌱</div>
+          <h3 class="text-lg font-bold">Nothing here yet</h3>
+          <p class="mt-1 text-sm text-[var(--brand-text-dim)]">
+            {{ feedTab === 'following' ? 'Follow people to see their posts here.' : 'Be the first to post something.' }}
+          </p>
         </div>
 
-        <!-- Mobile-only theme/tag pills (below posts) -->
-        <div class="lg:hidden mt-4 space-y-3">
-          <div v-if="themes.length > 0" class="bg-[var(--brand-bg-card)] rounded-xl shadow-sm border border-[var(--brand-border-main)] p-3">
-            <div class="flex items-center justify-between mb-2">
-              <span class="text-[10px] font-black uppercase tracking-widest text-[var(--brand-text-dim)]">Themes</span>
-              <button v-if="activeTheme || activeTag" @click="clearFilters" class="text-[10px] font-bold text-[var(--brand-primary)] hover:underline">Clear</button>
-            </div>
-            <div class="flex flex-wrap gap-1.5">
-              <button
-                v-for="t in themes"
-                :key="t.theme"
-                @click="selectTheme(t.theme)"
-                :class="[
-                  'px-2.5 py-1 rounded-full text-[11px] font-bold transition-all shadow-sm border',
-                  activeTheme === t.theme
-                    ? `bg-gradient-to-r ${themeGradient(t.theme)} text-white border-transparent shadow-md`
-                    : 'bg-[var(--brand-bg-hover)] text-[var(--brand-text-main)] border-[var(--brand-border-main)]'
-                ]"
-              >
-                {{ t.theme }} <span class="ml-1 opacity-70 text-[9px]">{{ t.count }}</span>
-              </button>
-            </div>
+        <template v-else>
+          <PostCard v-for="post in feedPosts" :key="post.id" :post="post" />
+
+          <!-- Infinite scroll sentinel -->
+          <div ref="sentinel" class="h-10"></div>
+
+          <div v-if="isLoadingMore" class="text-center py-6">
+            <div class="inline-block animate-spin rounded-full h-6 w-6 border-4 border-[var(--brand-primary)] border-t-transparent"></div>
           </div>
-          <div v-if="tags.length > 0" class="bg-[var(--brand-bg-card)] rounded-xl shadow-sm border border-[var(--brand-border-main)] p-3">
-            <div class="flex items-center gap-1.5 mb-2">
-              <IconTag class="w-3 h-3 text-[var(--brand-text-dim)]" />
-              <span class="text-[10px] font-black uppercase tracking-widest text-[var(--brand-text-dim)]">Popular Tags</span>
+          <div v-else-if="!hasMoreFeed" class="text-center py-6 text-xs text-[var(--brand-text-dim)]">
+            You're all caught up ✨
+          </div>
+        </template>
+      </div>
+    </main>
+
+    <!-- ================= RIGHT EXPLORE RAIL ================= -->
+    <aside class="hidden lg:block w-[320px] shrink-0 px-4 py-3 overflow-y-auto">
+      <div class="sticky top-3 space-y-4">
+        <!-- Search -->
+        <form @submit.prevent="submitSearch" class="relative">
+          <IconMagnifyingGlass class="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--brand-text-dim)]" />
+          <input
+            v-model="searchInput"
+            type="text"
+            placeholder="Search LoLLMs"
+            class="w-full pl-10 pr-4 py-2.5 rounded-full bg-[var(--brand-input-bg)] border border-[var(--brand-input-border)] focus:ring-2 focus:ring-[var(--brand-primary)] focus:outline-none text-sm"
+          />
+        </form>
+
+        <!-- Trending -->
+        <div class="rounded-2xl bg-[var(--brand-bg-card)] border border-[var(--brand-border-main)] overflow-hidden">
+          <div class="px-4 py-3 border-b border-[var(--brand-border-main)]">
+            <h2 class="font-black text-base">Trending</h2>
+          </div>
+          <div v-if="trending.length === 0" class="px-4 py-6 text-sm text-[var(--brand-text-dim)]">No trends yet.</div>
+          <router-link
+            v-for="(item, idx) in trending.slice(0, 8)"
+            :key="`${item.kind}-${item.value}`"
+            :to="item.kind === 'tag' ? `/hashtag/${item.value}` : `/explore?theme=${encodeURIComponent(item.value)}`"
+            class="block px-4 py-3 hover:bg-[var(--brand-bg-hover)] transition-colors no-underline"
+          >
+            <div class="text-[11px] text-[var(--brand-text-dim)]">
+              {{ item.kind === 'tag' ? `Trending #${idx + 1}` : 'Theme' }}
             </div>
-            <div class="flex flex-wrap gap-1">
-              <button
-                v-for="tg in tags.slice(0, 16)"
-                :key="tg.tag"
-                @click="selectTag(tg.tag)"
-                :class="[
-                  'px-2 py-0.5 rounded-md text-[10px] font-semibold transition-all border',
-                  activeTag === tg.tag
-                    ? 'bg-[var(--brand-primary)] text-[var(--brand-text-on-primary)] border-[var(--brand-primary)]'
-                    : 'bg-[var(--brand-bg-subtle)] text-[var(--brand-primary)] border-[var(--brand-border-main)]'
-                ]"
-              >
-                #{{ tg.tag }}
-              </button>
+            <div class="font-bold text-sm text-[var(--brand-text-main)]">{{ item.kind === 'tag' ? '#' + item.value : item.value }}</div>
+            <div class="text-[11px] text-[var(--brand-text-dim)]">{{ item.post_count }} post{{ item.post_count !== 1 ? 's' : '' }}</div>
+          </router-link>
+        </div>
+
+        <!-- Who to follow -->
+        <div v-if="suggestions.length > 0" class="rounded-2xl bg-[var(--brand-bg-card)] border border-[var(--brand-border-main)] overflow-hidden">
+          <div class="px-4 py-3 border-b border-[var(--brand-border-main)]">
+            <h2 class="font-black text-base">Who to follow</h2>
+          </div>
+          <div v-for="s in suggestions" :key="s.user.id" class="flex items-center gap-2 px-4 py-3 hover:bg-[var(--brand-bg-hover)] transition-colors">
+            <router-link :to="`/u/${s.user.username}`" class="shrink-0">
+              <UserAvatar :icon="s.user.icon" :username="s.user.username" size-class="h-9 w-9" />
+            </router-link>
+            <div class="min-w-0 flex-1">
+              <router-link :to="`/u/${s.user.username}`" class="font-bold text-sm truncate block hover:underline no-underline text-[var(--brand-text-main)]">{{ s.user.username }}</router-link>
+              <div class="text-xs text-[var(--brand-text-dim)] truncate">{{ s.followers_count }} follower{{ s.followers_count !== 1 ? 's' : '' }}</div>
             </div>
+            <button @click="socialStore.followUser(s.user.id)" class="btn btn-primary btn-sm px-3">Follow</button>
           </div>
         </div>
       </div>
-    </div>
-    <DmFooter v-if="canChat" />
+    </aside>
   </div>
 </template>
-
-<style scoped>
-.feed-zone {
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-}
-</style>

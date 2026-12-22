@@ -13,7 +13,7 @@
                 <span>CHAT</span>
             </button>
             <button
-                v-if="user && user.user_ui_level >= 2"
+                v-if="user"
                 @click="handleTabClick('feed')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'feed' ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -260,7 +260,17 @@ function handleTabClick(tab) {
 
 // Keep the highlighted tab in sync with the current route.
 function syncTabFromRoute(path) {
-    if (path.startsWith('/profile')) {
+    if (
+        path.startsWith('/profile') ||
+        path.startsWith('/explore') ||
+        path.startsWith('/notifications') ||
+        path.startsWith('/bookmarks') ||
+        path.startsWith('/hashtag') ||
+        path.startsWith('/posts') ||
+        path.startsWith('/u/') ||
+        path.startsWith('/friends') ||
+        path.startsWith('/messages')
+    ) {
         activeTab.value = 'feed';
     } else if (path.startsWith('/news')) {
         activeTab.value = 'news';

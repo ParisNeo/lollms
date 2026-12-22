@@ -1,69 +1,94 @@
-# Administrator Documentation
-
-Welcome to the **LoLLMs Admin Panel**. This guide covers the advanced tools and settings available to administrators for managing the server, users, and AI infrastructure.
-
-## 1. Dashboard Overview
-
-The revamped Dashboard provides a real-time command center for your LoLLMs instance.
-
-### Key Metrics
-*   **Total Users**: The count of all registered accounts.
-*   **Active (24h)**: Users who have interacted with the system in the last 24 hours.
-*   **Pending Approval**: If "Admin Approval" registration mode is on, this shows how many users are waiting for activation. Click the card to open the approval manager.
-
-### System Health
-*   **Global Activity**: A chart showing AI generation usage over time.
-*   **Hardware Status**:
-    *   **CPU & RAM**: Monitor system load.
-    *   **Disks**: Visual indicators for "Code" (application) and "Data" (user files) storage drives.
-    *   **GPU Monitoring**: For NVIDIA GPUs, view VRAM usage, Compute Load, and a list of active processes. You can terminate stuck processes directly from the dashboard.
-
-### Quick Actions
-*   **Secure Backup**: Creates an AES-encrypted ZIP archive of your entire `data/` folder. You must provide a password for encryption.
-*   **Purge Temp Files**: Frees up disk space by deleting temporary uploads and generated assets older than 24 hours.
-*   **Broadcast**: Send a system-wide popup message to all currently connected users.
-
-### Log Analysis
-An AI-powered diagnostic tool. Click **"Analyze Logs"** to have the system's default LLM scan recent error logs and generate a report with potential root causes and recommended fixes.
 
 ---
+title: Administrator guide
+summary: Run the server: dashboard, hardware monitoring, backups, server settings, bindings and model zoos.
+group: administration
+order: 1
+audience: admin
+icon: settings
+aliases: admin, administration, administrator
+---
+# Administrator guide
 
-## 2. Server Configuration
+The **Admin Panel** is the command centre for the server: monitoring, configuration, users, bindings and the zoos. Open it from the user menu (visible only to administrators).
 
-Located under **Settings > Server Settings**.
+## Dashboard
+
+### Key metrics
+
+- **Total users** — all registered accounts.
+- **Active (24h)** — users who interacted in the last day.
+- **Pending approval** — accounts waiting when *Admin approval* registration is on (click the card to open the approval manager).
+
+### System health
+
+- **Global activity** — AI generation usage over time.
+- **CPU & RAM** — load indicators.
+- **Disks** — free space on the *code* (application) and *data* (user files) drives.
+- **GPU** — for NVIDIA cards: VRAM use, compute load and a list of running processes. Stuck processes can be terminated from here.
+- **Log analysis** — *Analyze logs* sends recent error logs to the default LLM and returns probable causes and fixes.
+
+### Quick actions
+
+- **Secure backup** — creates an AES-encrypted ZIP of the `data/` folder. You must set a password.
+- **Purge temp files** — deletes temporary uploads and generated assets older than 24 hours.
+- **Broadcast** — send a pop-up message to every connected user.
+
+## Server settings
+
+Under **Admin → Settings**.
 
 ### Connectivity
-*   **Host/Port**: Define the listening address (e.g., `0.0.0.0` for network access) and port.
-*   **HTTPS (SSL)**:
-    *   **Generate**: Create a self-signed certificate instantly to secure your connection.
-    *   **Upload**: Use your own `.pem` certificate and key files.
-    *   **Download**: Download the active certificate for verification.
 
-### User Access
-*   **Registration Mode**:
-    *   *Direct*: New users can log in immediately.
-    *   *Admin Approval*: New accounts remain inactive until an admin approves them.
-*   **Default Settings**: Set the default model, context size, and UI level for new users.
+- **Host / port** — the listening address (`0.0.0.0` for network access) and port.
+- **HTTPS / TLS** — *generate* a self-signed certificate, *upload* your own `.pem` + key, or *download* the active one.
 
----
+### User defaults
 
-## 3. User Management
+- **Registration mode** — *Direct* or *Admin approval*.
+- **Default profile** — the model, context size and UI level a new user starts with.
+- **Settings policy** — lock or force settings (e.g. force a model, hide a section) per user or per role.
+- **Token quotas** — cap token consumption per user, per key or per source.
 
-Located under the **Users** tab.
+## Users
 
-*   **User Table**: Search and filter users by status (Online, Active/Inactive).
-*   **Edit User**: Promote users to Moderators/Admins, reset passwords, or change their allocated resources (e.g., context size limits).
-*   **Batch Actions**: Select multiple users to send bulk emails or apply settings presets.
+**Admin → Users** lists every account, filterable by status.
 
----
+| Action | Effect |
+|---|---|
+| **Promote** | Make a user moderator or administrator. |
+| **Reset password** | Issue a new temporary password. |
+| **Allocate resources** | Change context size, quotas, or the model profile. |
+| **Deactivate** | Block sign-in without deleting the account. |
+| **Batch** | Send emails or apply a settings preset to a selection. |
 
-## 4. Models & Bindings
+See **[Users, SSO & security](/help?topic=users-and-security)** for registration modes, SSO, SCIM and moderation.
 
-The core of LoLLMs is its bindings system.
+## Bindings
 
-*   **LLM Bindings**: Connect to text generation engines (Llama.cpp, Ollama, OpenAI, vLLM, etc.).
-*   **TTI Bindings**: Configure Text-to-Image engines (Stable Diffusion, Flux, Dall-E).
-*   **TTS/STT**: Configure Voice interaction services.
-*   **RAG Bindings**: Manage Vectorizers for the retrieval-augmented generation system.
+The core of the server is its **bindings** — the adapters to each engine.
 
-Use the **Zoos** tabs to download new models, personalities, or extensions directly from the central repository.
+- **LLM bindings** — Llama.cpp, Ollama, vLLM, OpenAI, …
+- **TTI bindings** — Stable Diffusion, Flux, DALL·E.
+- **TTS / STT** — voice services.
+- **TTV / TTM** — video and music engines.
+- **RAG bindings** — vectorizers for the datastores.
+
+For each binding you can add **profiles** (a model + settings), mark one as the **beginner default**, and set it as the **instance default**.
+
+## The Zoos
+
+**Admin → Zoos** installs **system-wide**: apps, personalities, skills, prompts, MCP servers and model downloads. A system install lands in the global handbag and is available to every user.
+
+## Operations
+
+- **Task manager** — every server-side job (notebooks, videos, backups) with progress, logs and a cancel button.
+- **System logs** — the live server log buffer.
+- **Alerts** — scheduled or triggered notifications (disk full, model errors).
+- **Services management** — enable/disable the REST APIs and set their key requirements.
+
+## Related
+
+- **[Users, SSO & security](/help?topic=users-and-security)**
+- **[Bindings & models](/help?topic=bindings-and-models)**
+- **[The Zoos](/help?topic=zoos-and-extensions)**

@@ -74,6 +74,8 @@ function getCaretCoordinates(element, position) {
 }
 
 const comments = computed(() => socialStore.getCommentsForPost(props.postId));
+// Flat list -> top-level comments only; nested replies are shown inline via reply_count.
+const topLevelComments = computed(() => (comments.value || []).filter(c => !c.parent_id));
 const isLoading = computed(() => socialStore.isLoadingComments[props.postId] ?? false);
 const user = computed(() => authStore.user);
 const canComment = computed(() => user.value && user.value.user_ui_level >= 2);
@@ -197,9 +199,9 @@ function selectMention(user) {
     </div>
 
     <div v-if="comments && comments.length > 0" class="space-y-2">
-      <CommentCard 
-        v-for="comment in comments" 
-        :key="comment.id" 
+      <CommentCard
+        v-for="comment in topLevelComments"
+        :key="comment.id"
         :comment="comment"
         :post-id="props.postId"
       />

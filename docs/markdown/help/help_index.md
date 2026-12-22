@@ -1,28 +1,46 @@
-﻿# LoLLMs Help Center
+﻿
+---
+title: Help index
+summary: A flat list of every help topic.
+group: getting-started
+order: 99
+audience: beginner
+hidden: true
+---
+# LoLLMs Help Center
 
 Welcome to the Documentation Portal. LoLLMs is a multi-modal AI orchestration platform designed to run locally on your hardware while providing professional-grade features.
 
-Please select a guide based on your role and experience level:
+### Getting started
+*   [**Quick start**](quick-start.md) - Get from zero to your first conversation in one minute.
+*   [**The chat**](the-chat.md) - Everything on the conversation screen.
+*   [**Personalities**](personalities.md) - How to use and build AI personas.
+*   [**Settings & themes**](settings-and-themes.md) - UI levels, themes, vibes and context.
 
-### ðŸš€ Getting Started
-*   [**Beginner's Guide**](level_0_beginner.md) - The basics of chatting, managing your profile, and basic settings.
-*   [**Understanding Personalities**](level_0_beginner.md#personalities) - How to use different AI "personas".
+### Core features
+*   [**Data stores & RAG**](data-stores-rag.md) - Teach the AI to read your documents.
+*   [**Image generation & editing**](image-generation.md) - Text-to-image, vision and the editor.
+*   [**Notebooks**](notebooks.md) - Long-form reports, books and slides.
+*   [**Artefacts**](artefacts.md) - Versioned files produced in a conversation.
+*   [**Notes, skills & tasks**](notes-and-tasks.md) - Scratch notes, reusable skills, background jobs.
+*   [**Social & friends**](social-friends.md) - Feed, DMs, friends and sharing.
 
-### Apps Studio
-*   [**Apps Studio - Complete Guide**](apps_studio_guide.md) - Build apps with AI: templates, backend, AI powers, vision, multiplayer, export and publishing.
+### Studios
+*   [**Apps Studio**](apps_studio_guide.md#apps-studio-complete-guide) - Build apps with AI: backend, powers, multiplayer, export.
+*   [**Flow Studio**](flow-studio.md) - Visual multi-step AI workflows.
+*   [**Voices & music**](voices-and-music.md) - Speech, custom voices, music and meetings.
+*   [**Comic & Character studios**](comic-and-character.md) - Consistent characters and multi-panel comics.
+*   [**Image editor**](image-editor.md) - Inpaint, outpaint, crop and export.
 
-### Core Features
-*   [**Intermediate Guide**](level_2_intermediate.md) - Deep dive into RAG (Data Stores), Image Generation, and Social features.
-*   [**RAG & Data Stores**](level_2_intermediate.md#data-stores) - Teaching the AI to read your private documents.
-*   [**Image Generation**](level_2_intermediate.md#image-generation) - Using the TTI engines for visual creation.
+### Power users
+*   [**API keys**](apis-and-keys.md) - Personal keys for the REST API.
+*   [**Bindings & models**](bindings-and-models.md) - Engines, profiles and context size.
+*   [**The Zoos**](zoos-and-extensions.md) - Install personalities, apps, skills, MCPs.
+*   [**API reference**](api_reference.md) - The native, OpenAI and Ollama APIs.
 
-### âš¡ Power Usage
-*   [**Expert Guide**](level_4_expert.md) - For developers and power users. Bindings, Models, and APIs.
-*   [**The Zoos**](level_4_expert.md#the-zoos) - Installing personalities, extensions, and apps.
-*   [**API Documentation**](level_4_expert.md#api-access) - Connecting external tools via the OpenAI-compatible API.
-
-### ðŸ›¡ï¸ Administration
-*   [**Administrator Guide**](admin_specific_help.md) - Server management, security, and hardware monitoring.
+### Administration
+*   [**Administrator guide**](admin_specific_help.md) - Dashboard, server settings, bindings.
+*   [**Users, SSO & security**](users-and-security.md) - Accounts, SSO, SCIM, moderation, security.
 
 ---
-*Tip: You can use the search bar at the top of the help page to find specific keywords across all documents.*
+*Tip: use the search bar at the top of the Help page to search across every document.*

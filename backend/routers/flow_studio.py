@@ -1,17 +1,37 @@
-import uuid
-import json
-import traceback
 import base64
+import copy
+import io
+import json
 import re
-from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, status
+import traceback
+import zipfile
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.db import get_db
 from backend.db.models.flow import Flow as DBFlow, FlowNodeDefinition as DBFlowNodeDefinition
 from backend.db.models.user import User as DBUser
-from backend.models.flow import FlowCreate, FlowUpdate, FlowPublic, FlowExecuteRequest, FlowNodeDefCreate, FlowNodeDefPublic
+from backend.flow_templates import (
+    build_template_graph,
+    get_template_meta,
+    list_templates,
+)
+from backend.models.flow import (
+    FlowCreate,
+    FlowExecuteRequest,
+    FlowInstantiateRequest,
+    FlowNodeDefCreate,
+    FlowNodeDefPublic,
+    FlowOutputItem,
+    FlowOutputsZipRequest,
+    FlowPublic,
+    FlowTemplatePublic,
+    FlowUpdate,
+)
 from backend.security import send_generic_email, _convert_html_to_text
 from backend.session import get_current_active_user, get_current_admin_user, build_lollms_client_from_params
 from backend.models import UserAuthDetails, TaskInfo
@@ -253,6 +273,107 @@ def test_node_code(
     except Exception as e:
         return {"status": "error", "error": f"System Error: {str(e)}"}
 
+# --- Output downloads ---
+
+_MIME_EXTENSIONS = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/ogg": "ogg",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+}
+
+
+def _decode_data_url(data_url: str) -> bytes:
+    """Decode a ``data:<mime>;base64,<payload>`` URL into raw bytes."""
+    if not data_url:
+        return b""
+    header, sep, payload = data_url.partition(",")
+    if not sep:
+        payload = data_url
+    return base64.b64decode(payload)
+
+
+def _ext_for_data_url(data_url: str) -> str:
+    match = re.match(r"^data:([^;,]+)", data_url or "")
+    mime = (match.group(1).lower() if match else "")
+    return _MIME_EXTENSIONS.get(mime, "bin")
+
+
+@router.post("/outputs/zip")
+def download_outputs_zip(
+    payload: FlowOutputsZipRequest,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Bundle a flow run's outputs (data URLs) into a downloadable zip archive."""
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="No items to package.")
+    if len(payload.items) > 200:
+        raise HTTPException(status_code=400, detail="Too many items (max 200).")
+
+    safe_base = re.sub(r"[^A-Za-z0-9_\-]+", "_", payload.base_name or "results").strip("_") or "results"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for index, item in enumerate(payload.items, start=1):
+            raw = _decode_data_url(item.data_url)
+            if not raw:
+                continue
+            ext = _ext_for_data_url(item.data_url)
+            name = re.sub(r"[^A-Za-z0-9_\-]+", "_", item.name or f"item_{index}").strip("_") or f"item_{index}"
+            archive.writestr(f"{name}.{ext}", raw)
+
+    buffer.seek(0)
+    filename = f"{safe_base}.zip"
+    return StreamingResponse(
+        buffer,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# --- Templates ---
+
+@router.get("/templates", response_model=List[FlowTemplatePublic])
+def list_flow_templates(current_user: UserAuthDetails = Depends(get_current_active_user)):
+    """Return the built-in workflow templates (capability requirements included)."""
+    return list_templates()
+
+
+@router.post("/templates/{template_id}/instantiate", response_model=FlowPublic)
+def instantiate_template(
+    template_id: str,
+    payload: FlowInstantiateRequest,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """Create a new flow, pre-populated with the template's graph."""
+    meta = get_template_meta(template_id)
+    graph = build_template_graph(template_id)
+    if not meta or not graph:
+        raise HTTPException(status_code=404, detail="Template not found")
+
+    name = (payload.name or "").strip() or meta["title"]
+    description = (payload.description or "").strip() or meta["description"]
+
+    new_flow = DBFlow(
+        name=name,
+        description=description,
+        data=graph,
+        owner_user_id=current_user.id,
+    )
+    db.add(new_flow)
+    db.commit()
+    db.refresh(new_flow)
+    return new_flow
+
+
 # --- Workflows ---
 
 @router.get("", response_model=List[FlowPublic])
@@ -322,23 +443,44 @@ def delete_flow(
     return {"message": "Flow deleted"}
 
 def _execute_flow_task(task: Task, username: str, flow_id: str, graph_data: dict, inputs: dict = None):
-    engine = FlowEngine(username)
+    """Run a flow in a background task, streaming node events to the task log."""
+    # Work on a copy so the persisted flow document is never mutated by a run.
+    graph = copy.deepcopy(graph_data or {"nodes": [], "edges": []})
     if inputs:
-        node_map = {n['id']: n for n in graph_data.get('nodes', [])}
+        node_map = {n["id"]: n for n in graph.get("nodes", [])}
         for node_id, node_inputs in inputs.items():
             if node_id in node_map:
-                if 'data' not in node_map[node_id]: node_map[node_id]['data'] = {}
-                node_map[node_id]['data'].update(node_inputs)
-    
+                node_map[node_id].setdefault("data", {})
+                node_map[node_id]["data"].update(node_inputs or {})
+
+    def forward_event(event: Dict[str, Any]) -> None:
+        kind = event.get("type")
+        if kind == "node_start":
+            task.log(f"Running: {event.get('label') or event.get('node_id')}")
+        elif kind == "node_done":
+            task.log(f"Done: {event.get('label') or event.get('node_id')}")
+        elif kind == "node_error":
+            task.log(
+                f"Failed: {event.get('label') or event.get('node_id')} — {event.get('error')}",
+                level="ERROR",
+            )
+        elif kind == "progress":
+            # Reserve the last 5% for serialisation and cleanup.
+            task.set_progress(max(5, min(95, int(event.get("progress", 0) * 0.95))))
+        elif kind == "log":
+            task.log(event.get("message", ""), level=event.get("level", "INFO"))
+
+    engine = FlowEngine(username, on_event=forward_event)
     task.log("Starting flow execution...")
-    task.set_progress(10)
+    task.set_progress(5)
     try:
-        results = engine.execute_graph(graph_data)
+        results = engine.execute_graph(graph)
         task.set_progress(100)
+        task.log("Flow execution completed.")
         return results
     except Exception as e:
         task.log(f"Execution failed: {str(e)}", level="ERROR")
-        raise e
+        raise
 
 @router.post("/execute", response_model=TaskInfo)
 def execute_flow(

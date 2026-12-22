@@ -14,6 +14,16 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import text
 from lollms_client import LollmsClient, list_bindings, get_binding_desc
 from backend.lollms_init_watcher import lollms_init_watcher
+from backend.routers.admin.binding_command_schema import (
+    SCOPE_PROFILE,
+    build_profile_dict,
+    command_by_name,
+    command_scope,
+    extract_rich_outputs,
+    normalize_declared_commands,
+    resolve_default,
+    resolve_options,
+)
 from backend.db import get_db
 from backend.db.models.user import User as DBUser
 from backend.db.models.config import (
@@ -67,6 +77,14 @@ def invalidate_model_cache(db: Session) -> None:
     except Exception as e:
         trace_exception(e)
 
+    # The LoLLMs v1 service caches its capabilities + models payload; drop it so
+    # the next /lollms/v1/capabilities call reflects the new bindings.
+    try:
+        from backend.routers.services.lollms_v1 import invalidate_capabilities_cache
+        invalidate_capabilities_cache(db)
+    except Exception as e:
+        trace_exception(e)
+
 
 def _purge_user_client_caches(db: Session) -> None:
     """Force every live user session to rebuild its LLM client.
@@ -99,6 +117,12 @@ bindings_management_router = APIRouter()
 class BindingCommandRequest(BaseModel):
     command_name: str
     parameters: Dict[str, Any] = {}
+    # Profile scope: when the command is declared under ``profile_commands`` the
+    # runner passes the full profile dict (see ``build_profile_dict``) as the
+    # ``profile`` kwarg. ``profile_alias`` selects which alias to assemble
+    # (omitted -> the binding's default profile).
+    profile_alias: Optional[str] = None
+    profile: Optional[Dict[str, Any]] = None
 
 class ZooInstallRequest(BaseModel):
     index: int
@@ -292,47 +316,23 @@ def _normalize_binding_desc(name: str, desc: Dict[str, Any], binding_type: str =
             desc['model_parameters'] = []
 
     # -- Command help normalization ----------------------------------------
-    # Normalize the commands block from description.yaml (title/description/
-    # parameters/output/callback/templates) into a stable, UI-ready shape so
-    # the UI can render a command list, help/detail panel and one-click
-    # templates without binding-specific knowledge. Mirrors
-    # LollmsBaseBinding.get_command_help() on the client side.
-    def _norm_param(p):
-        p = p or {}
-        return {
-            "name": p.get("name", ""),
-            "type": p.get("type", "str"),
-            "description": p.get("description", ""),
-            "mandatory": bool(p.get("mandatory", False)),
-            "default": p.get("default"),
-            "options": p.get("options"),
-        }
-
-    normalized_commands = []
+    # Normalize BOTH command families declared in description.yaml via the
+    # shared lollms_client command schema (``binding_command_schema``):
+    #   * ``commands:``         -> binding scope   (binding.<name>(**params))
+    #   * ``profile_commands:`` -> profile scope   (binding.<name>(profile=..., **params))
+    # Each entry carries scope/interactive/co_commands and the full parameter
+    # vocabulary (options_from, default_from, show_if, widget, is_secret) so the
+    # admin UI renders every declared control without binding-specific knowledge.
+    #
     # ``invocable`` must be True only when the binding actually exposes the
-    # command's method - exactly like ``LollmsBaseBinding.get_command_help()``
-    # on the client side (``callable(getattr(self, name))``). Discovery happens
-    # without instantiating the binding, so we reflect on the binding CLASS:
-    # declared-but-unimplemented commands then surface as greyed-out in the UI
-    # instead of failing at run time.
+    # command's method - exactly like ``LollmsBaseBinding.get_command_help()``.
+    # Discovery happens without instantiating the binding, so we reflect on the
+    # binding CLASS: declared-but-unimplemented commands then surface as
+    # greyed-out in the UI instead of failing at run time.
     command_methods = _resolve_binding_command_methods(name, binding_type)
-    for cmd in (desc.get('commands') or []):
-        if not isinstance(cmd, dict):
-            continue
-        cname = cmd.get("name", "")
-        invocable = bool(cname) and (cname in command_methods if command_methods is not None else False)
-        normalized_commands.append({
-            "name": cname,
-            "title": cmd.get("title") or cname.replace('_', ' ').title(),
-            "description": cmd.get("description", "") or "",
-            "parameters": [_norm_param(p) for p in (cmd.get("parameters") or [])],
-            "output": [_norm_param(p) for p in cmd["output"]] if cmd.get("output") else None,
-            "callback": [_norm_param(p) for p in cmd["callback"]] if cmd.get("callback") else None,
-            "templates": cmd.get("templates") or [],
-            "invocable": invocable,
-        })
-    desc['commands'] = normalized_commands
-
+    normalized = normalize_declared_commands(desc, command_methods)
+    desc['commands'] = normalized.get("commands", [])
+    desc['profile_commands'] = normalized.get("profile_commands", [])
 
     return desc
 
@@ -456,7 +456,61 @@ def _get_binding_instance(binding_type: str, binding_name: str, config: Dict[str
             pass
     return getattr(_lc, attr, None)
 
-def _execute_binding_command_task(task: Task, binding_type: str, binding_data: Dict, command_name: str, parameters: Dict[str, Any], username: str):
+def _resolve_command_parameter_safe(
+    binding_data: Dict[str, Any],
+    binding_type: str,
+    payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Shared implementation for dynamic parameter option/default resolution.
+
+    Never raises: any failure (missing binding class, hook error, ...) yields an
+    empty ``options`` list and ``default: None`` so the UI keeps its static form.
+    """
+    try:
+        command_name = str(payload.get("command_name") or "")
+        param_name = str(payload.get("parameter") or "")
+        profile_alias = payload.get("profile_alias")
+        raw_desc = get_binding_desc(binding_data.get("name"), binding_type) or {}
+        decl = command_by_name(raw_desc, command_name) or {}
+        pdecl = None
+        for p in (decl.get("parameters") or []):
+            if isinstance(p, dict) and p.get("name") == param_name:
+                pdecl = p
+                break
+        if not pdecl:
+            return {"options": [], "default": None}
+        effective_config = _get_effective_config(binding_data)
+        service = _get_binding_instance(binding_type, binding_data["name"], effective_config, binding_data.get("alias"))
+        profile = build_profile_dict(binding_data, profile_alias) if command_scope(raw_desc, command_name) == SCOPE_PROFILE else None
+        options = resolve_options(service, pdecl, profile=profile) if pdecl.get("options_from") else (pdecl.get("options") or [])
+        default = resolve_default(service, pdecl, profile=profile) if pdecl.get("default_from") else pdecl.get("default")
+        return {"options": options or [], "default": default}
+    except Exception as e:
+        trace_exception(e)
+        return {"options": [], "default": None}
+
+
+def _is_profile_command(binding_name: Optional[str], binding_type: str, command_name: str) -> bool:
+    """True when ``command_name`` is declared under ``profile_commands:``."""
+    if not binding_name or not command_name:
+        return False
+    try:
+        raw = get_binding_desc(binding_name, binding_type)
+    except Exception:
+        return False
+    return command_scope(raw or {}, command_name) == SCOPE_PROFILE
+
+
+def _execute_binding_command_task(
+    task: Task,
+    binding_type: str,
+    binding_data: Dict,
+    command_name: str,
+    parameters: Dict[str, Any],
+    username: str,
+    profile_alias: Optional[str] = None,
+    profile: Optional[Dict[str, Any]] = None,
+):
     task.log(f"Starting execution of command '{command_name}' for {binding_type.upper()} binding '{binding_data['alias']}'...")
     task.set_progress(10)
     try:
@@ -526,6 +580,54 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
              method = getattr(service, command_name)
              if callable(method):
                  sig = inspect.signature(method)
+
+                 # Profile-scope commands (``profile_commands:`` in
+                 # description.yaml) are invoked as
+                 # ``binding.<name>(profile=<profile dict>, **params)``. The full
+                 # profile dict aggregates the per-profile config keys plus an
+                 # ``alias`` entry. It is injected ONLY when the method declares
+                 # a ``profile`` parameter (or accepts **kwargs) so binding-scope
+                 # commands are unaffected.
+                 _profile_dict: Optional[Dict[str, Any]] = None
+                 if profile is not None or profile_alias:
+                     _profile_dict = build_profile_dict(binding_data, profile_alias)
+                     # An explicit profile payload from the caller wins over the
+                     # assembled one (lets a UI pass a dirty profile).
+                     if isinstance(profile, dict):
+                         _profile_dict = {**(_profile_dict or {}), **profile}
+                 elif _is_profile_command(binding_data.get('name'), binding_type, command_name):
+                     _profile_dict = build_profile_dict(binding_data, None)
+
+                 _has_profile_param = 'profile' in sig.parameters or any(
+                     p.kind is inspect.Parameter.VAR_KEYWORD
+                     for p in sig.parameters.values()
+                 )
+                 if _profile_dict is not None and _has_profile_param:
+                     parameters = dict(parameters)
+                     parameters['profile'] = _profile_dict
+
+                 # Seed any undeclared/missing parameter default using the
+                 # manifest's ``default_from`` dynamic hook (profile-aware),
+                 # e.g. a profile command's current voice.
+                 _raw_desc = None
+                 try:
+                     _raw_desc = get_binding_desc(binding_data.get('name'), binding_type)
+                 except Exception:
+                     _raw_desc = None
+                 if _raw_desc:
+                     _cmd_decl = command_by_name(_raw_desc, command_name)
+                     for _pdecl in ((_cmd_decl or {}).get("parameters") or []):
+                         if not isinstance(_pdecl, dict):
+                             continue
+                         _pname = _pdecl.get("name")
+                         if not _pname:
+                             continue
+                         if parameters.get(_pname) in (None, "") and (
+                             _pdecl.get("default_from") or _pdecl.get("default") is not None
+                         ):
+                             _resolved = resolve_default(service, _pdecl, profile=_profile_dict)
+                             if _resolved is not None:
+                                 parameters[_pname] = _resolved
 
                  # Progress hook. lollms_client bindings are NOT consistent about
                  # the kwarg name: the commands contract documents ``callback``,
@@ -603,7 +705,7 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
                  # Python TypeError.
                  missing: list[str] = []
                  for p_name, p_obj in sig.parameters.items():
-                     if p_name in ("self", "callback", "progress_callback", "request_input"):
+                     if p_name in ("self", "callback", "progress_callback", "request_input", "profile"):
                          continue
                      if p_obj.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                          continue
@@ -630,6 +732,16 @@ def _execute_binding_command_task(task: Task, binding_type: str, binding_data: D
                  ok, failure_message = _interpret_command_result(command_name, result)
                  if not ok:
                      raise Exception(failure_message)
+
+                 # Rich output envelope: a command may additionally return an
+                 # ``outputs[]`` list (audio clip, options list, table, action,
+                 # ...) documented by the manifest. Surface it on the task result
+                 # so the admin UI can render rich widgets without special-casing
+                 # the binding.
+                 rich_outputs = extract_rich_outputs(result)
+                 if rich_outputs and isinstance(result, dict):
+                     result = dict(result)
+                     result["outputs"] = rich_outputs
 
                  task.log(f"Command '{command_name}' completed successfully.")
                  task.set_progress(100)
@@ -1517,11 +1629,36 @@ async def execute_llm_binding_command(
     task = task_manager.submit_task(
         name=f"Execute {payload.command_name} on {binding.alias}",
         target=_execute_binding_command_task,
-        args=("llm", binding_data, payload.command_name, payload.parameters, current_admin.username),
+        args=("llm", binding_data, payload.command_name, payload.parameters, current_admin.username, payload.profile_alias, payload.profile),
         description=f"Executing {payload.command_name} on LLM binding {binding.alias}",
         owner_username=current_admin.username
     )
     return task
+
+@bindings_management_router.post("/bindings/{binding_id}/resolve_command_param", response_model=Dict[str, Any])
+async def resolve_llm_command_param(
+    binding_id: int,
+    payload: Dict[str, Any],
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    """Resolve a command parameter's dynamic ``options_from`` / ``default_from``.
+
+    Profile-aware hooks (e.g. a TTS profile's voice catalogue) receive the full
+    profile dict assembled from ``profile_alias`` (or the binding default).
+    Body: ``{command_name, parameter, profile_alias?}``. Returns
+    ``{options: [...], default: <value>}``.
+    """
+    binding = db.query(DBLLMBinding).filter(DBLLMBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="Binding not found.")
+    binding_data = {
+        "id": binding.id, "name": binding.name, "alias": binding.alias,
+        "config": binding.config, "default_model_name": binding.default_model_name,
+        "model_aliases": binding.model_aliases,
+    }
+    return _resolve_command_parameter_safe(binding_data, "llm", payload)
+
 
 @bindings_management_router.get("/bindings/{binding_id}/zoo", response_model=List[Dict[str, Any]])
 async def get_llm_binding_zoo(binding_id: int, db: Session = Depends(get_db)):
@@ -2357,11 +2494,30 @@ async def execute_tti_binding_command(
     task = task_manager.submit_task(
         name=f"Execute {payload.command_name} on {binding.alias}",
         target=_execute_binding_command_task,
-        args=("tti", binding_data, payload.command_name, payload.parameters, current_admin.username),
+        args=("tti", binding_data, payload.command_name, payload.parameters, current_admin.username, payload.profile_alias, payload.profile),
         description=f"Executing {payload.command_name} on TTI binding {binding.alias}",
         owner_username=current_admin.username
     )
     return task
+
+
+@bindings_management_router.post("/tti-bindings/{binding_id}/resolve_command_param", response_model=Dict[str, Any])
+async def resolve_tti_command_param(
+    binding_id: int,
+    payload: Dict[str, Any],
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    """Resolve dynamic ``options_from``/``default_from`` for a TTI command parameter."""
+    binding = db.query(DBTTIBinding).filter(DBTTIBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="TTI Binding not found.")
+    binding_data = {
+        "id": binding.id, "name": binding.name, "alias": binding.alias,
+        "config": binding.config, "default_model_name": binding.default_model_name,
+        "model_aliases": binding.model_aliases,
+    }
+    return _resolve_command_parameter_safe(binding_data, "tti", payload)
 
 @bindings_management_router.get("/tti-bindings/{binding_id}/zoo", response_model=List[Dict[str, Any]])
 async def get_tti_binding_zoo(binding_id: int, db: Session = Depends(get_db)):
@@ -2591,11 +2747,30 @@ async def execute_tts_binding_command(
     task = task_manager.submit_task(
         name=f"Execute {payload.command_name} on {binding.alias}",
         target=_execute_binding_command_task,
-        args=("tts", binding_data, payload.command_name, payload.parameters, current_admin.username),
+        args=("tts", binding_data, payload.command_name, payload.parameters, current_admin.username, payload.profile_alias, payload.profile),
         description=f"Executing {payload.command_name} on TTS binding {binding.alias}",
         owner_username=current_admin.username
     )
     return task
+
+
+@bindings_management_router.post("/tts-bindings/{binding_id}/resolve_command_param", response_model=Dict[str, Any])
+async def resolve_tts_command_param(
+    binding_id: int,
+    payload: Dict[str, Any],
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    """Resolve dynamic ``options_from``/``default_from`` for a TTS command parameter."""
+    binding = db.query(DBTTSBinding).filter(DBTTSBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="TTS Binding not found.")
+    binding_data = {
+        "id": binding.id, "name": binding.name, "alias": binding.alias,
+        "config": binding.config, "default_model_name": binding.default_model_name,
+        "model_aliases": binding.model_aliases,
+    }
+    return _resolve_command_parameter_safe(binding_data, "tts", payload)
 
 @bindings_management_router.get("/tts-bindings/{binding_id}/zoo", response_model=List[Dict[str, Any]])
 async def get_tts_binding_zoo(binding_id: int, db: Session = Depends(get_db)):
@@ -2880,11 +3055,30 @@ async def execute_stt_binding_command(
     task = task_manager.submit_task(
         name=f"Execute {payload.command_name} on {binding.alias}",
         target=_execute_binding_command_task,
-        args=("stt", binding_data, payload.command_name, payload.parameters, current_admin.username),
+        args=("stt", binding_data, payload.command_name, payload.parameters, current_admin.username, payload.profile_alias, payload.profile),
         description=f"Executing {payload.command_name} on STT binding {binding.alias}",
         owner_username=current_admin.username
     )
     return task
+
+
+@bindings_management_router.post("/stt-bindings/{binding_id}/resolve_command_param", response_model=Dict[str, Any])
+async def resolve_stt_command_param(
+    binding_id: int,
+    payload: Dict[str, Any],
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    """Resolve dynamic ``options_from``/``default_from`` for an STT command parameter."""
+    binding = db.query(DBSTTBinding).filter(DBSTTBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="STT Binding not found.")
+    binding_data = {
+        "id": binding.id, "name": binding.name, "alias": binding.alias,
+        "config": binding.config, "default_model_name": binding.default_model_name,
+        "model_aliases": binding.model_aliases,
+    }
+    return _resolve_command_parameter_safe(binding_data, "stt", payload)
 
 @bindings_management_router.get("/stt-bindings/{binding_id}/zoo", response_model=List[Dict[str, Any]])
 async def get_stt_binding_zoo(binding_id: int, db: Session = Depends(get_db)):
@@ -3069,11 +3263,30 @@ async def execute_ttv_binding_command(
     task = task_manager.submit_task(
         name=f"Execute {payload.command_name} on {binding.alias}",
         target=_execute_binding_command_task,
-        args=("ttv", binding_data, payload.command_name, payload.parameters, current_admin.username),
+        args=("ttv", binding_data, payload.command_name, payload.parameters, current_admin.username, payload.profile_alias, payload.profile),
         description=f"Executing {payload.command_name} on TTV binding {binding.alias}",
         owner_username=current_admin.username
     )
     return task
+
+
+@bindings_management_router.post("/ttv-bindings/{binding_id}/resolve_command_param", response_model=Dict[str, Any])
+async def resolve_ttv_command_param(
+    binding_id: int,
+    payload: Dict[str, Any],
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    """Resolve dynamic ``options_from``/``default_from`` for a TTV command parameter."""
+    binding = db.query(DBTTVBinding).filter(DBTTVBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="TTV Binding not found.")
+    binding_data = {
+        "id": binding.id, "name": binding.name, "alias": binding.alias,
+        "config": binding.config, "default_model_name": binding.default_model_name,
+        "model_aliases": binding.model_aliases,
+    }
+    return _resolve_command_parameter_safe(binding_data, "ttv", payload)
 
 @bindings_management_router.get("/ttv-bindings/{binding_id}/zoo", response_model=List[Dict[str, Any]])
 async def get_ttv_binding_zoo(binding_id: int, db: Session = Depends(get_db)):
@@ -3258,11 +3471,30 @@ async def execute_ttm_binding_command(
     task = task_manager.submit_task(
         name=f"Execute {payload.command_name} on {binding.alias}",
         target=_execute_binding_command_task,
-        args=("ttm", binding_data, payload.command_name, payload.parameters, current_admin.username),
+        args=("ttm", binding_data, payload.command_name, payload.parameters, current_admin.username, payload.profile_alias, payload.profile),
         description=f"Executing {payload.command_name} on TTM binding {binding.alias}",
         owner_username=current_admin.username
     )
     return task
+
+
+@bindings_management_router.post("/ttm-bindings/{binding_id}/resolve_command_param", response_model=Dict[str, Any])
+async def resolve_ttm_command_param(
+    binding_id: int,
+    payload: Dict[str, Any],
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    """Resolve dynamic ``options_from``/``default_from`` for a TTM command parameter."""
+    binding = db.query(DBTTMBinding).filter(DBTTMBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="TTM Binding not found.")
+    binding_data = {
+        "id": binding.id, "name": binding.name, "alias": binding.alias,
+        "config": binding.config, "default_model_name": binding.default_model_name,
+        "model_aliases": binding.model_aliases,
+    }
+    return _resolve_command_parameter_safe(binding_data, "ttm", payload)
 
 @bindings_management_router.get("/ttm-bindings/{binding_id}/zoo", response_model=List[Dict[str, Any]])
 async def get_ttm_binding_zoo(binding_id: int, db: Session = Depends(get_db)):

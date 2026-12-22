@@ -24,7 +24,15 @@ from backend.tasks.social_tasks import _respond_to_mention_task, _moderate_conte
 from backend.db import get_db
 from backend.db.base import PostVisibility, FriendshipStatus, follows_table
 from backend.db.models.user import User as DBUser, Friendship as DBFriendship
-from backend.db.models.social import Post as DBPost, Comment as DBComment, PostLike as DBPostLike
+from backend.db.models.social import (
+    Post as DBPost,
+    Comment as DBComment,
+    PostLike as DBPostLike,
+    PostRepost as DBPostRepost,
+    PostBookmark as DBPostBookmark,
+    CommentLike as DBCommentLike,
+    SocialNotification as DBSocialNotification,
+)
 from backend.models import (
     PostCreate,
     PostUpdate,
@@ -38,7 +46,12 @@ from backend.models.social import (
     GeneratePostDraftRequest,
     GeneratePostDraftResponse,
     TagSuggestionResponse,
-    ThemeSummary
+    ThemeSummary,
+    TimelinePage,
+    SocialNotificationPublic,
+    SocialProfilePublic,
+    SocialUserSuggestion,
+    TrendingItem,
 )
 from backend.tasks.social_tasks import _distill_search_query
 from backend.session import (
@@ -97,66 +110,166 @@ def notify_mentioned_users(db: Session, text_content: str, author_user: Any, ite
             }, target_user.id)
 
 # --- Helpers ---
+def _is_bot_author(author) -> bool:
+    return bool(author and (author.username or "").lower() == "lollms")
+
+
+def _serialize_comment(c: DBComment, comment_like_counts: Dict[int, int], user_comment_likes: set,
+                       comment_reply_counts: Dict[int, int]) -> CommentPublic:
+    c_pub = CommentPublic.model_validate(c)
+    c_pub.is_ai_generated = _is_bot_author(c.author)
+    c_pub.like_count = comment_like_counts.get(c.id, 0)
+    c_pub.has_liked = c.id in user_comment_likes
+    c_pub.reply_count = comment_reply_counts.get(c.id, 0)
+    return c_pub
+
+
+def _batch_comment_likes(db: Session, comments: List[DBComment], current_user_id: int):
+    ids = [c.id for c in comments]
+    if not ids:
+        return {}, set(), {}
+    rows = db.query(DBCommentLike.comment_id, func.count(DBCommentLike.user_id)).filter(
+        DBCommentLike.comment_id.in_(ids)
+    ).group_by(DBCommentLike.comment_id).all()
+    counts = {r[0]: r[1] for r in rows}
+    mine = {r[0] for r in db.query(DBCommentLike.comment_id).filter(
+        DBCommentLike.comment_id.in_(ids), DBCommentLike.user_id == current_user_id
+    ).all()}
+    # Reply counts (comments whose parent_id is one of these comments)
+    parent_ids = [c.parent_id for c in comments if c.parent_id]
+    reply_counts: Dict[int, int] = {}
+    if parent_ids:
+        rc = db.query(DBComment.parent_id, func.count(DBComment.id)).filter(
+            DBComment.parent_id.in_(parent_ids), DBComment.moderation_status != 'flagged'
+        ).group_by(DBComment.parent_id).all()
+        reply_counts = {r[0]: r[1] for r in rc}
+    return counts, mine, reply_counts
+
+
+def _create_social_notification(db: Session, recipient_id: Optional[int], actor,
+                                kind: str, post_id: Optional[int] = None,
+                                comment_id: Optional[int] = None, preview: Optional[str] = None):
+    """Durably records a social notification and pushes it over WS. Never notifies the actor."""
+    if not recipient_id or (actor is not None and recipient_id == getattr(actor, 'id', None)):
+        return
+    try:
+        notif = DBSocialNotification(
+            recipient_id=recipient_id,
+            actor_id=getattr(actor, 'id', None),
+            kind=kind,
+            post_id=post_id,
+            comment_id=comment_id,
+            preview=(preview or "")[:280] or None,
+        )
+        db.add(notif)
+        db.commit()
+        db.refresh(notif)
+        manager.send_personal_message_sync({
+            "type": "social_notification",
+            "data": SocialNotificationPublic.model_validate(notif).model_dump(mode="json"),
+        }, recipient_id)
+    except Exception as e:
+        db.rollback()
+        trace_exception(e)
+
+
 def get_post_public(db: Session, post: DBPost, current_user_id: int) -> PostPublic:
-    like_count = db.query(DBPostLike).filter(DBPostLike.post_id == post.id).count()
-    has_liked = db.query(exists().where(and_(DBPostLike.post_id == post.id, DBPostLike.user_id == current_user_id))).scalar()
+    return get_posts_public_batched(db, [post], current_user_id)[0]
 
-    post_public = PostPublic.model_validate(post)
-    post_public.like_count = like_count
-    post_public.has_liked = bool(has_liked)
-    post_public.is_pinned = getattr(post, 'is_pinned', False) or False
-    post_public.is_ai_generated = bool(post.author and post.author.username.lower() == 'lollms')
-
-    if post.comments:
-        valid_comments = [c for c in post.comments if c.moderation_status != 'flagged']
-        comment_objs = []
-        for c in valid_comments:
-            c_pub = CommentPublic.model_validate(c)
-            c_pub.is_ai_generated = bool(c.author and c.author.username.lower() == 'lollms')
-            comment_objs.append(c_pub)
-        post_public.comments = comment_objs
-
-    return post_public
 
 def get_posts_public_batched(db: Session, posts: List[DBPost], current_user_id: int) -> List[PostPublic]:
     """
-    Optimized helper to convert a list of DBPosts to PostPublic objects,
-    fetching like counts and user like status in bulk to avoid N+1 queries.
+    Bulk-converts DBPosts to PostPublic with all X-style engagement counts resolved
+    in grouped queries (no per-post N+1).
     """
     if not posts:
         return []
 
     post_ids = [p.id for p in posts]
 
-    like_counts_rows = db.query(
-        DBPostLike.post_id,
-        func.count(DBPostLike.user_id)
-    ).filter(DBPostLike.post_id.in_(post_ids)).group_by(DBPostLike.post_id).all()
+    def _count_map(model, key_attr, val_attr='user_id'):
+        rows = db.query(key_attr, func.count(getattr(model, val_attr))).filter(
+            key_attr.in_(post_ids)
+        ).group_by(key_attr).all()
+        return {r[0]: r[1] for r in rows}
 
-    like_counts = {r[0]: r[1] for r in like_counts_rows}
+    def _mine_set(model):
+        rows = db.query(model.post_id).filter(
+            model.post_id.in_(post_ids), model.user_id == current_user_id
+        ).all()
+        return {r[0] for r in rows}
 
-    user_likes_rows = db.query(DBPostLike.post_id).filter(
-        DBPostLike.post_id.in_(post_ids),
-        DBPostLike.user_id == current_user_id
-    ).all()
-    user_likes = set(r[0] for r in user_likes_rows)
+    like_counts = _count_map(DBPostLike, DBPostLike.post_id)
+    user_likes = _mine_set(DBPostLike)
+    repost_counts = _count_map(DBPostRepost, DBPostRepost.post_id)
+    user_reposts = _mine_set(DBPostRepost)
+    bookmark_counts = _count_map(DBPostBookmark, DBPostBookmark.post_id)
+    user_bookmarks = _mine_set(DBPostBookmark)
+    quote_counts = _count_map(DBPost, DBPost.repost_of_id, val_attr='id')
+    reply_counts = _count_map(DBPost, DBPost.reply_to_id, val_attr='id')
 
-    results = []
+    # Comment counts (non-flagged) per post via a single grouped query
+    comment_rows = db.query(DBComment.post_id, func.count(DBComment.id)).filter(
+        DBComment.post_id.in_(post_ids), DBComment.moderation_status != 'flagged'
+    ).group_by(DBComment.post_id).all()
+    comment_counts = {r[0]: r[1] for r in comment_rows}
+
+    # Batch-resolve comment likes across all posts in this page
+    all_comments = [c for p in posts for c in (p.comments or []) if c.moderation_status != 'flagged']
+    cl_counts, cl_mine, cl_reply_counts = _batch_comment_likes(db, all_comments, current_user_id)
+
+    # Resolve quoted posts (one level) to embed as `repost_of`
+    quoted_ids = [p.repost_of_id for p in posts if p.repost_of_id]
+    quoted_public_map: Dict[int, PostPublic] = {}
+    if quoted_ids:
+        quoted_dbs = db.query(DBPost).options(
+            joinedload(DBPost.author),
+            joinedload(DBPost.comments).joinedload(DBComment.author),
+        ).filter(DBPost.id.in_(quoted_ids), DBPost.moderation_status != 'flagged').all()
+        if quoted_dbs:
+            for qp in get_posts_public_batched(db, quoted_dbs, current_user_id):
+                quoted_public_map[qp.id] = qp
+
+    # Reply-to author projection for inline "Replying to @x"
+    parent_ids = [p.reply_to_id for p in posts if p.reply_to_id]
+    reply_parents: Dict[int, Any] = {}
+    if parent_ids:
+        parents = db.query(DBPost).options(joinedload(DBPost.author)).filter(DBPost.id.in_(parent_ids)).all()
+        reply_parents = {p.id: p.author for p in parents}
+
+    results: List[PostPublic] = []
     for post in posts:
         post_public = PostPublic.model_validate(post)
         post_public.like_count = like_counts.get(post.id, 0)
         post_public.has_liked = post.id in user_likes
         post_public.is_pinned = getattr(post, 'is_pinned', False) or False
-        post_public.is_ai_generated = bool(post.author and post.author.username.lower() == 'lollms')
+        post_public.is_ai_generated = _is_bot_author(post.author)
 
-        if post.comments:
-            valid_comments = [c for c in post.comments if c.moderation_status != 'flagged']
-            comment_objs = []
-            for c in valid_comments:
-                c_pub = CommentPublic.model_validate(c)
-                c_pub.is_ai_generated = bool(c.author and c.author.username.lower() == 'lollms')
-                comment_objs.append(c_pub)
-            post_public.comments = comment_objs
+        post_public.repost_count = repost_counts.get(post.id, 0)
+        post_public.has_reposted = post.id in user_reposts
+        post_public.bookmark_count = bookmark_counts.get(post.id, 0)
+        post_public.has_bookmarked = post.id in user_bookmarks
+        post_public.quote_count = quote_counts.get(post.id, 0)
+        post_public.reply_count = max(reply_counts.get(post.id, 0) + comment_counts.get(post.id, 0), 0)
+        post_public.view_count = getattr(post, 'view_count', 0) or 0
+
+        if getattr(post, 'reply_to_id', None):
+            post_public.reply_to_id = post.reply_to_id
+            parent_author = reply_parents.get(post.reply_to_id)
+            if parent_author:
+                post_public.reply_to_author = AuthorPublic.model_validate(parent_author)
+
+        if getattr(post, 'repost_of_id', None):
+            post_public.repost_of_id = post.repost_of_id
+            post_public.repost_of = quoted_public_map.get(post.repost_of_id)
+
+        valid_comments = [c for c in (post.comments or []) if c.moderation_status != 'flagged']
+        if valid_comments:
+            post_public.comments = [
+                _serialize_comment(c, cl_counts, cl_mine, cl_reply_counts) for c in valid_comments
+            ]
+        else:
+            post_public.comments = []
 
         results.append(post_public)
 
@@ -190,6 +303,7 @@ def follow_user(
     stmt = insert(follows_table).values(follower_id=current_user.id, following_id=target_user_id)
     db.execute(stmt)
     db.commit()
+    _create_social_notification(db, target_user_id, current_user, "follow", preview=None)
     return
 
 @social_router.delete("/users/{target_user_id}/follow", status_code=status.HTTP_204_NO_CONTENT)
@@ -666,17 +780,47 @@ def create_post(
     is_pinned = bool(post_data.is_pinned and getattr(current_user, 'is_admin', False))
     clean_media = _sanitize_media_items(post_data.media)
 
+    # --- Resolve thread/quote targets (X-style replies & quoted posts) ---
+    reply_to_id = post_data.reply_to_id
+    quote_of_id = post_data.quote_of_id
+    reply_target_author_id = None
+    quote_target_author_id = None
+    if reply_to_id:
+        parent = db.query(DBPost).options(joinedload(DBPost.author)).filter(DBPost.id == reply_to_id).first()
+        if not parent:
+            raise HTTPException(status_code=404, detail="The post you are replying to does not exist.")
+        reply_target_author_id = parent.author_id
+    if quote_of_id:
+        quoted = db.query(DBPost).options(joinedload(DBPost.author)).filter(DBPost.id == quote_of_id).first()
+        if not quoted:
+            raise HTTPException(status_code=404, detail="The post you are quoting does not exist.")
+        quote_target_author_id = quoted.author_id
+
     new_post = DBPost(
         author_id=current_user.id,
         content=clean_content,
         visibility=post_data.visibility,
         is_pinned=is_pinned,
         media=clean_media if clean_media else None,
-        moderation_status=initial_status
+        moderation_status=initial_status,
+        reply_to_id=reply_to_id,
+        repost_of_id=quote_of_id,
     )
     db.add(new_post)
     db.commit()
     db.refresh(new_post, ['author'])
+
+    # Notify the replied-to / quoted author
+    if reply_target_author_id:
+        _create_social_notification(
+            db, reply_target_author_id, current_user, "reply",
+            post_id=new_post.id, preview=clean_content
+        )
+    if quote_target_author_id:
+        _create_social_notification(
+            db, quote_target_author_id, current_user, "quote",
+            post_id=new_post.id, preview=clean_content
+        )
     
     # Notify human users mentioned in the post
     notify_mentioned_users(db, clean_content, current_user, "post", new_post.id)
@@ -1045,6 +1189,8 @@ def like_post(
         new_like = DBPostLike(user_id=current_user.id, post_id=post_id)
         db.add(new_like)
         db.commit()
+        _create_social_notification(db, post.author_id, current_user, "like",
+                                    post_id=post_id, preview=post.content)
     return {"message": "Post liked successfully."}
 
 @social_router.delete("/posts/{post_id}/like", status_code=204)
@@ -1059,11 +1205,222 @@ def unlike_post(
         db.commit()
     return
 
-@social_router.get("/feed", response_model=List[PostPublic])
-def get_main_feed(
+
+# --- Repost / Bookmark / View endpoints (X-style) ---
+
+@social_router.post("/posts/{post_id}/repost", status_code=201)
+def repost_post(
+    post_id: int,
     db: Session = Depends(get_db),
     current_user: UserAuthDetails = Depends(get_current_active_user)
 ):
+    """Native boost/repost toggle-on (no content). Idempotent."""
+    post = db.query(DBPost).filter(DBPost.id == post_id).first()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    existing = db.query(DBPostRepost).filter_by(user_id=current_user.id, post_id=post_id).first()
+    if not existing:
+        db.add(DBPostRepost(user_id=current_user.id, post_id=post_id))
+        db.commit()
+        _create_social_notification(db, post.author_id, current_user, "repost",
+                                    post_id=post_id, preview=post.content)
+    return {"message": "Reposted."}
+
+
+@social_router.delete("/posts/{post_id}/repost", status_code=204)
+def unrepost_post(
+    post_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    row = db.query(DBPostRepost).filter_by(user_id=current_user.id, post_id=post_id).first()
+    if row:
+        db.delete(row)
+        db.commit()
+    return
+
+
+@social_router.post("/posts/{post_id}/bookmark", status_code=201)
+def bookmark_post(
+    post_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    post = db.query(DBPost).filter(DBPost.id == post_id).first()
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found.")
+    existing = db.query(DBPostBookmark).filter_by(user_id=current_user.id, post_id=post_id).first()
+    if not existing:
+        db.add(DBPostBookmark(user_id=current_user.id, post_id=post_id))
+        db.commit()
+    return {"message": "Bookmarked."}
+
+
+@social_router.delete("/posts/{post_id}/bookmark", status_code=204)
+def unbookmark_post(
+    post_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    row = db.query(DBPostBookmark).filter_by(user_id=current_user.id, post_id=post_id).first()
+    if row:
+        db.delete(row)
+        db.commit()
+    return
+
+
+@social_router.post("/posts/{post_id}/view", status_code=204)
+def register_post_view(
+    post_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    """Lightweight impression counter — fired by the client when a post scrolls into view."""
+    post = db.query(DBPost).filter(DBPost.id == post_id).first()
+    if not post:
+        return
+    try:
+        post.view_count = (post.view_count or 0) + 1
+        db.commit()
+    except Exception:
+        db.rollback()
+    return
+
+
+@social_router.get("/bookmarks", response_model=List[PostPublic])
+def get_my_bookmarks(
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    rows = db.query(DBPostBookmark.post_id).filter(
+        DBPostBookmark.user_id == current_user.id
+    ).order_by(DBPostBookmark.created_at.desc()).limit(200).all()
+    ids = [r[0] for r in rows]
+    if not ids:
+        return []
+    posts_db = db.query(DBPost).options(
+        joinedload(DBPost.author),
+        joinedload(DBPost.comments).joinedload(DBComment.author),
+    ).filter(DBPost.id.in_(ids), DBPost.moderation_status != 'flagged').all()
+    by_id = {p.id: p for p in posts_db}
+    ordered = [by_id[i] for i in ids if i in by_id]
+    return get_posts_public_batched(db, ordered, current_user.id)
+
+
+@social_router.get("/posts/{post_id}/thread", response_model=List[PostPublic])
+def get_post_thread(
+    post_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    """Returns the ancestor chain (root -> ... -> post) for a thread view."""
+    chain: List[DBPost] = []
+    seen = set()
+    cursor_id = post_id
+    while cursor_id and cursor_id not in seen and len(chain) < 25:
+        seen.add(cursor_id)
+        p = db.query(DBPost).options(joinedload(DBPost.author)).filter(
+            DBPost.id == cursor_id, DBPost.moderation_status != 'flagged'
+        ).first()
+        if not p:
+            break
+        chain.append(p)
+        cursor_id = p.reply_to_id
+    chain.reverse()
+    return get_posts_public_batched(db, chain, current_user.id)
+
+
+# --- Social Notifications ---
+
+@social_router.get("/notifications", response_model=List[SocialNotificationPublic])
+def list_social_notifications(
+    unread_only: bool = Query(False),
+    limit: int = Query(60, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    q = db.query(DBSocialNotification).options(
+        joinedload(DBSocialNotification.actor)
+    ).filter(DBSocialNotification.recipient_id == current_user.id)
+    if unread_only:
+        q = q.filter(DBSocialNotification.is_read == False)
+    rows = q.order_by(DBSocialNotification.created_at.desc()).limit(limit).all()
+    return [SocialNotificationPublic.model_validate(r) for r in rows]
+
+
+@social_router.get("/notifications/unread-count")
+def get_unread_social_notification_count(
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    count = db.query(func.count(DBSocialNotification.id)).filter(
+        DBSocialNotification.recipient_id == current_user.id,
+        DBSocialNotification.is_read == False
+    ).scalar() or 0
+    return {"count": count}
+
+
+@social_router.post("/notifications/read", status_code=204)
+def mark_social_notifications_read(
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    db.query(DBSocialNotification).filter(
+        DBSocialNotification.recipient_id == current_user.id,
+        DBSocialNotification.is_read == False
+    ).update({DBSocialNotification.is_read: True}, synchronize_session=False)
+    db.commit()
+    return
+
+
+# --- Comment likes ---
+
+@social_router.post("/comments/{comment_id}/like", status_code=201)
+def like_comment(
+    comment_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    comment = db.query(DBComment).filter(DBComment.id == comment_id).first()
+    if not comment:
+        raise HTTPException(status_code=404, detail="Comment not found.")
+    existing = db.query(DBCommentLike).filter_by(user_id=current_user.id, comment_id=comment_id).first()
+    if not existing:
+        db.add(DBCommentLike(user_id=current_user.id, comment_id=comment_id))
+        db.commit()
+        _create_social_notification(db, comment.author_id, current_user, "comment_like",
+                                    post_id=comment.post_id, comment_id=comment_id,
+                                    preview=comment.content)
+    return {"message": "Comment liked."}
+
+
+@social_router.delete("/comments/{comment_id}/like", status_code=204)
+def unlike_comment(
+    comment_id: int,
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    row = db.query(DBCommentLike).filter_by(user_id=current_user.id, comment_id=comment_id).first()
+    if row:
+        db.delete(row)
+        db.commit()
+    return
+
+@social_router.get("/feed", response_model=List[PostPublic])
+def get_main_feed(
+    tab: str = Query("for_you"),
+    limit: int = Query(50, ge=1, le=100),
+    before: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    """
+    Main timeline. `tab` selects the ranking mode:
+      - 'for_you'   : affinity + engagement + recency decay (default)
+      - 'following' : strict reverse-chronological of followed users + self
+      - 'latest'    : global reverse-chronological
+    `before` is an ISO timestamp cursor for pagination (posts strictly older than it).
+    """
     try:
         following_ids_query = select(follows_table.c.following_id).where(follows_table.c.follower_id == current_user.id)
         following_ids_res = db.execute(following_ids_query).scalars().all()
@@ -1098,14 +1455,31 @@ def get_main_feed(
 
         visibility_conditions = or_(*conditions)
 
-        candidates = db.query(DBPost).options(
+        # 'following' tab: only people you follow (plus yourself)
+        if tab == "following":
+            scope_ids = list(following_ids | {current_user.id})
+            visibility_conditions = and_(
+                visibility_conditions,
+                DBPost.author_id.in_(scope_ids)
+            )
+
+        base_query = db.query(DBPost).options(
             joinedload(DBPost.author),
             joinedload(DBPost.comments).joinedload(DBComment.author),
             joinedload(DBPost.likes)
         ).filter(
             visibility_conditions,
             DBPost.moderation_status != 'flagged'
-        ).order_by(DBPost.created_at.desc()).limit(200).all()
+        )
+
+        if before:
+            try:
+                cursor_dt = datetime.datetime.fromisoformat(before.replace("Z", "+00:00"))
+                base_query = base_query.filter(DBPost.created_at < cursor_dt)
+            except ValueError:
+                pass
+
+        candidates = base_query.order_by(DBPost.created_at.desc()).limit(200).all()
 
         now = datetime.datetime.now(datetime.timezone.utc)
 
@@ -1148,12 +1522,146 @@ def get_main_feed(
 
             return (affinity + engagement) * decay
 
-        sorted_candidates = sorted(candidates, key=calculate_post_score, reverse=True)[:50]
-        return get_posts_public_batched(db, sorted_candidates, current_user.id)
+        if tab in ("following", "latest"):
+            ordered = candidates[:limit]
+        else:
+            ordered = sorted(candidates, key=calculate_post_score, reverse=True)[:limit]
+
+        return get_posts_public_batched(db, ordered, current_user.id)
 
     except Exception as e:
         trace_exception(e)
         raise HTTPException(status_code=500, detail="An error occurred while fetching the feed.")
+
+
+@social_router.get("/trending", response_model=List[TrendingItem])
+def get_trending(
+    limit: int = Query(20, ge=1, le=50),
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    """Trending hashtags + themes ranked by engagement (likes + comments + reposts)."""
+    since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=7)
+    recent = db.query(DBPost).filter(
+        DBPost.created_at >= since,
+        DBPost.moderation_status != 'flagged',
+        DBPost.visibility == PostVisibility.public,
+    ).all()
+
+    tag_scores: Dict[str, Dict[str, int]] = {}
+    theme_scores: Dict[str, Dict[str, int]] = {}
+
+    like_rows = db.query(DBPostLike.post_id, func.count(DBPostLike.user_id)).group_by(DBPostLike.post_id).all()
+    like_map = {r[0]: r[1] for r in like_rows}
+    repost_rows = db.query(DBPostRepost.post_id, func.count(DBPostRepost.user_id)).group_by(DBPostRepost.post_id).all()
+    repost_map = {r[0]: r[1] for r in repost_rows}
+
+    for p in recent:
+        engagement = like_map.get(p.id, 0) * 2 + repost_map.get(p.id, 0) * 3 + len(p.comments or [])
+        if isinstance(p.tags, list):
+            for t in p.tags:
+                if isinstance(t, str) and t:
+                    entry = tag_scores.setdefault(t.lower(), {"post_count": 0, "engagement": 0})
+                    entry["post_count"] += 1
+                    entry["engagement"] += engagement
+        if p.theme:
+            entry = theme_scores.setdefault(p.theme, {"post_count": 0, "engagement": 0})
+            entry["post_count"] += 1
+            entry["engagement"] += engagement
+
+    items: List[TrendingItem] = []
+    for tag, data in tag_scores.items():
+        items.append(TrendingItem(kind="tag", value=tag, post_count=data["post_count"], engagement=data["engagement"]))
+    for theme, data in theme_scores.items():
+        items.append(TrendingItem(kind="theme", value=theme, post_count=data["post_count"], engagement=data["engagement"]))
+
+    items.sort(key=lambda i: (i.engagement, i.post_count), reverse=True)
+    return items[:limit]
+
+
+@social_router.get("/profile/{username}", response_model=SocialProfilePublic)
+def get_social_profile(
+    username: str,
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    target = db.query(DBUser).filter(DBUser.username == username).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    followers_count = db.query(func.count()).select_from(follows_table).filter(
+        follows_table.c.following_id == target.id
+    ).scalar() or 0
+    following_count = db.query(func.count()).select_from(follows_table).filter(
+        follows_table.c.follower_id == target.id
+    ).scalar() or 0
+    post_count = db.query(func.count(DBPost.id)).filter(
+        DBPost.author_id == target.id, DBPost.moderation_status != 'flagged'
+    ).scalar() or 0
+
+    is_following = db.query(exists().where(and_(
+        follows_table.c.follower_id == current_user.id,
+        follows_table.c.following_id == target.id
+    ))).scalar()
+    follows_you = db.query(exists().where(and_(
+        follows_table.c.follower_id == target.id,
+        follows_table.c.following_id == current_user.id
+    ))).scalar()
+
+    friendship = db.query(DBFriendship).filter(
+        or_(
+            and_(DBFriendship.user1_id == current_user.id, DBFriendship.user2_id == target.id),
+            and_(DBFriendship.user1_id == target.id, DBFriendship.user2_id == current_user.id),
+        )
+    ).first()
+
+    return SocialProfilePublic(
+        user=AuthorPublic.model_validate(target),
+        bio=target.user_personal_info,
+        followers_count=followers_count,
+        following_count=following_count,
+        post_count=post_count,
+        is_following=bool(is_following),
+        follows_you=bool(follows_you),
+        friendship_status=friendship.status.value if friendship else None,
+        joined_at=target.created_at,
+    )
+
+
+@social_router.get("/suggestions", response_model=List[SocialUserSuggestion])
+def get_follow_suggestions(
+    limit: int = Query(5, ge=1, le=20),
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    """Who-to-follow: most-followed active users the current user does not already follow."""
+    followed = {r[0] for r in db.query(follows_table.c.following_id).filter(
+        follows_table.c.follower_id == current_user.id
+    ).all()}
+
+    follower_counts = db.query(
+        follows_table.c.following_id, func.count(follows_table.c.follower_id)
+    ).group_by(follows_table.c.following_id).all()
+    count_map = dict(follower_counts)
+
+    candidates = db.query(DBUser).filter(
+        DBUser.is_active == True,
+        DBUser.id != current_user.id,
+        DBUser.is_searchable == True,
+    ).limit(200).all()
+
+    suggestions = []
+    for u in candidates:
+        if u.id in followed:
+            continue
+        suggestions.append(SocialUserSuggestion(
+            user=AuthorPublic.model_validate(u),
+            bio=u.user_personal_info,
+            followers_count=count_map.get(u.id, 0),
+            is_following=False,
+        ))
+    suggestions.sort(key=lambda s: s.followers_count, reverse=True)
+    return suggestions[:limit]
 
 
 @social_router.get("/themes", response_model=List[ThemeSummary])
@@ -1250,7 +1758,8 @@ def retag_post(
 @social_router.get("/posts/{post_id}/comments", response_model=List[CommentPublic])
 def get_comments_for_post(
     post_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: UserAuthDetails = Depends(get_current_active_user)
 ):
     comments = db.query(DBComment).options(
         joinedload(DBComment.author)
@@ -1258,8 +1767,9 @@ def get_comments_for_post(
         DBComment.post_id == post_id,
         DBComment.moderation_status != 'flagged'
     ).order_by(DBComment.created_at.asc()).all()
-    
-    return [CommentPublic.model_validate(c) for c in comments]
+
+    cl_counts, cl_mine, cl_reply_counts = _batch_comment_likes(db, comments, current_user.id)
+    return [_serialize_comment(c, cl_counts, cl_mine, cl_reply_counts) for c in comments]
 
 @social_router.post("/posts/{post_id}/comments", response_model=CommentPublic, status_code=status.HTTP_201_CREATED)
 def add_comment_to_post(
@@ -1278,9 +1788,19 @@ def add_comment_to_post(
     # Sanitize comment content
     clean_content = sanitize_content(comment_data.content)
 
+    parent_id = getattr(comment_data, 'parent_id', None)
+    parent_comment = None
+    if parent_id:
+        parent_comment = db.query(DBComment).filter(
+            DBComment.id == parent_id, DBComment.post_id == post_id
+        ).first()
+        if not parent_comment:
+            parent_id = None
+
     new_comment = DBComment(
         post_id=post_id,
         author_id=current_user.id,
+        parent_id=parent_id,
         content=clean_content,
         moderation_status=initial_status
     )
@@ -1290,6 +1810,18 @@ def add_comment_to_post(
     
     # Notify human users mentioned in the comment
     notify_mentioned_users(db, clean_content, current_user, "comment", new_comment.id)
+
+    # Durable notification to the comment being replied to
+    if parent_comment:
+        _create_social_notification(
+            db, parent_comment.author_id, current_user, "reply",
+            post_id=post_id, comment_id=new_comment.id, preview=clean_content
+        )
+    # Durable notification to post author
+    _create_social_notification(
+        db, post.author_id, current_user, "reply",
+        post_id=post_id, comment_id=new_comment.id, preview=clean_content
+    )
 
     # Also notify post author if someone commented on their post and they weren't explicitly tagged
     if post.author_id != current_user.id and (post.author and post.author.username.lower() != 'lollms'):
@@ -1344,6 +1876,7 @@ def add_comment_to_post(
         )
 
     return CommentPublic.model_validate(new_comment)
+
 
 @social_router.delete("/comments/{comment_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_comment(

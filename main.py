@@ -544,6 +544,7 @@ def _do_startup_tasks():
         ("Skill Zoo repository setup",
          lambda: _ensure_zoo(DBSkillZooRepository, "lollms_skills_zoo",
                              "https://github.com/ParisNeo/lollms_skills_zoo.git", SKILLS_ZOO_ROOT_PATH), False),
+        ("Flow Studio node catalogue", _seed_flow_nodes, False),
         ("Filesystem-DB synchronization", lambda: _sync_fs_db(), False),
         ("Stale WebSocket & task cleanup", _cleanup_stale_state, False),
         ("Autostart & cleanup", _autostart, False),
@@ -574,6 +575,18 @@ def _do_startup_tasks():
 def _sync_fs_db():
     with db_scope() as db:
         synchronize_filesystem_and_db(db)
+
+
+def _seed_flow_nodes():
+    """Upsert the built-in Flow Studio node definitions."""
+    from backend.flow_node_catalog import seed_builtin_nodes
+
+    db = db_session_module.SessionLocal()
+    try:
+        inserted = seed_builtin_nodes(db)
+        ASCIIColors.info(f"[startup] Flow node catalogue synced ({inserted} new).")
+    finally:
+        db.close()
 
 
 def _bootstrap_personalities():

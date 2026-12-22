@@ -13,6 +13,7 @@ import { usePromptsStore } from '../../stores/prompts';
 import { useNotesStore } from '../../stores/notes';
 import { useSkillsStore } from '../../stores/skills';
 import placeholderParser from '../../services/placeholderParser';
+import { useChatVoiceInput } from '../../composables/useChatVoiceInput';
 import { storeToRefs } from 'pinia';
 import apiClient from '../../services/api';
 import useEventBus from '../../services/eventBus';
@@ -1761,20 +1762,73 @@ const filteredUserPromptsByCategory = computed(() => {
     return result;
 });
 
-let mediaRecorder = null;
-let audioChunks = [];
-async function toggleRecording() {
-    if (isRecording.value) { mediaRecorder?.stop(); isRecording.value = false; } else {
-        try {
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            mediaRecorder = new MediaRecorder(stream);
-            audioChunks = [];
-            mediaRecorder.ondataavailable = (e) => audioChunks.push(e.data);
-            mediaRecorder.onstop = async () => { const audioBlob = new Blob(audioChunks, { type: 'audio/wav' }); const text = await discussionsStore.transcribeAudio(audioBlob); if (text) messageText.value += (messageText.value ? ' ' : '') + text; stream.getTracks().forEach(track => track.stop()); };
-            mediaRecorder.start();
-            isRecording.value = true;
-        } catch (err) { uiStore.addNotification('Microphone access denied.', 'error'); }
+// --- In-chat voice input (STT) -------------------------------------------
+// Configurable insertion mode ("edit" = append to the current prompt,
+// "full" = replace it) and end-of-speech handling (manual stop vs. silence
+// auto-stop). Persisted in localStorage under lollms_input_stt_*.
+const sttMode = ref(localStorage.getItem('lollms_input_stt_mode') || 'edit');
+const sttAutoStop = ref(localStorage.getItem('lollms_input_stt_auto_stop') !== 'false');
+const sttSilenceMs = 1600;
+
+watch(sttMode, (v) => localStorage.setItem('lollms_input_stt_mode', v));
+watch(sttAutoStop, (v) => localStorage.setItem('lollms_input_stt_auto_stop', v ? 'true' : 'false'));
+
+const voiceInput = useChatVoiceInput();
+const { elapsedMs: recElapsedMs, levelHistory: recLevelHistory, isTranscribing } = voiceInput;
+// The composable owns the recording flag; mirror it into the pre-existing
+// ``isRecording`` ref so the template and other consumers stay in sync.
+watch(voiceInput.isRecording, (v) => { isRecording.value = v; });
+
+const recordingTimeLabel = computed(() => {
+    const total = Math.floor(recElapsedMs.value / 1000);
+    const m = String(Math.floor(total / 60)).padStart(2, '0');
+    const s = String(total % 60).padStart(2, '0');
+    return `${m}:${s}`;
+});
+
+function _insertTranscript(text) {
+    if (!text) return;
+    if (sttMode.value === 'full') {
+        messageText.value = text.trim();
+    } else {
+        const sep = messageText.value && !/\s$/.test(messageText.value) ? ' ' : '';
+        messageText.value = (messageText.value || '') + sep + text.trim();
     }
+    nextTick(adjustTextareaHeight);
+}
+
+async function _finishAndTranscribe() {
+    const blob = await voiceInput.stop();
+    if (!blob) return;
+    voiceInput.isTranscribing.value = true;
+    try {
+        const text = await discussionsStore.transcribeAudio(blob);
+        if (text) _insertTranscript(text);
+    } finally {
+        voiceInput.isTranscribing.value = false;
+    }
+}
+
+// Silence auto-stop: the composable calls this once sustained silence is met.
+voiceInput.setAutoStopHandler(() => { _finishAndTranscribe(); });
+
+async function toggleRecording() {
+    if (voiceInput.isRecording.value) {
+        await _finishAndTranscribe();
+        return;
+    }
+    try {
+        await voiceInput.start({
+            silenceMs: sttAutoStop.value ? sttSilenceMs : 0,
+            minMs: 600,
+        });
+    } catch (err) {
+        uiStore.addNotification(err?.message || 'Microphone access denied.', 'error');
+    }
+}
+
+function cancelRecording() {
+    voiceInput.cancel();
 }
 
 async function handleSendMessage() {
@@ -2751,6 +2805,76 @@ onUnmounted(() => {
                     </div>
                 </div>
 
+                <!-- Live animated recording bar (waveform + timer + controls) -->
+                <Transition name="rec-slide">
+                    <div v-if="isRecording" class="rec-bar flex items-center gap-3 px-3 py-2 mx-1 my-1 rounded-2xl border border-red-300/70 dark:border-red-800/70 bg-gradient-to-r from-red-50 via-rose-50 to-red-50 dark:from-red-900/30 dark:via-rose-900/20 dark:to-red-900/30 shadow-sm relative overflow-hidden">
+                        <!-- pulsing halo -->
+                        <span class="rec-halo absolute -left-6 top-1/2 -translate-y-1/2 w-16 h-16 rounded-full bg-red-400/30 blur-2xl"></span>
+                        <!-- live dot -->
+                        <span class="rec-dot relative w-2.5 h-2.5 rounded-full bg-red-500 shrink-0">
+                            <span class="absolute inset-0 rounded-full bg-red-400 animate-ping opacity-75"></span>
+                        </span>
+                        <!-- animated waveform bars driven by live level history -->
+                        <div class="rec-wave flex items-end gap-[2px] h-7 shrink-0">
+                            <span
+                                v-for="(lvl, i) in recLevelHistory"
+                                :key="i"
+                                class="rec-wave-bar w-[3px] rounded-full bg-gradient-to-t from-red-500 to-rose-400 dark:from-red-400 dark:to-rose-300 transition-all duration-75"
+                                :style="{ height: Math.max(3, Math.round(lvl * 26)) + 'px' }"
+                            ></span>
+                        </div>
+                        <!-- elapsed timer -->
+                        <span class="rec-timer font-mono text-xs font-bold text-red-600 dark:text-red-300 tabular-nums shrink-0">
+                            {{ isTranscribing ? 'Transcribing…' : recordingTimeLabel }}
+                        </span>
+                        <div class="grow"></div>
+                        <!-- mode + auto-stop toggles -->
+                        <div class="flex items-center gap-1.5 shrink-0">
+                            <button
+                                type="button"
+                                @click="sttMode = sttMode === 'edit' ? 'full' : 'edit'"
+                                class="text-[10px] font-bold uppercase tracking-wide px-2 py-1 rounded-full border transition-colors"
+                                :class="sttMode === 'full'
+                                    ? 'bg-indigo-600 text-white border-indigo-600'
+                                    : 'bg-white/70 dark:bg-gray-800/70 text-indigo-600 dark:text-indigo-300 border-indigo-200 dark:border-indigo-700'"
+                                :title="sttMode === 'full' ? 'Full prompt mode: transcript replaces the text' : 'Edit mode: transcript is appended to the text'"
+                            >
+                                {{ sttMode === 'full' ? 'Full' : 'Edit' }}
+                            </button>
+                            <button
+                                type="button"
+                                @click="sttAutoStop = !sttAutoStop"
+                                class="text-[10px] font-bold uppercase tracking-wide px-2 py-1 rounded-full border transition-colors"
+                                :class="sttAutoStop
+                                    ? 'bg-emerald-600 text-white border-emerald-600'
+                                    : 'bg-white/70 dark:bg-gray-800/70 text-emerald-600 dark:text-emerald-300 border-emerald-200 dark:border-emerald-700'"
+                                :title="sttAutoStop ? 'Auto-stop on silence: ON' : 'Auto-stop on silence: OFF (manual stop)'"
+                            >
+                                Auto
+                            </button>
+                        </div>
+                        <!-- cancel + stop -->
+                        <button
+                            type="button"
+                            @click="cancelRecording"
+                            class="w-7 h-7 flex items-center justify-center rounded-full bg-white/80 dark:bg-gray-800/80 text-gray-500 hover:text-gray-700 dark:hover:text-gray-200 border border-gray-200 dark:border-gray-700 transition-colors shrink-0"
+                            title="Cancel recording"
+                        >
+                            <IconXMark class="w-4 h-4" />
+                        </button>
+                        <button
+                            type="button"
+                            @click="toggleRecording"
+                            :disabled="isTranscribing"
+                            class="w-8 h-8 flex items-center justify-center rounded-full bg-red-500 hover:bg-red-600 text-white shadow-sm transition-all active:scale-95 disabled:opacity-50 shrink-0"
+                            title="Stop & transcribe"
+                        >
+                            <IconStopCircle v-if="!isTranscribing" class="w-5 h-5" />
+                            <IconAnimateSpin v-else class="w-4 h-4" />
+                        </button>
+                    </div>
+                </Transition>
+
                 <div class="grow min-w-0 relative flex items-center">
                     <!-- Standard Auto-Growing Textarea (Always accessible for drafting) -->
                     <textarea 
@@ -2761,7 +2885,7 @@ onUnmounted(() => {
                         @paste="handlePaste" 
                         rows="1" 
                         class="w-full bg-transparent border-0 focus:ring-0 resize-none py-2.5 px-3 max-h-80 overflow-y-auto text-sm leading-relaxed transition-all duration-100 min-h-[42px]" 
-                        :placeholder="isRecording ? 'Recording... Click to stop.' : (generationInProgress ? 'Draft next message... (Ready when generation finishes)' : 'Type a message... (Shift+Enter for new line)')" 
+                        :placeholder="isRecording ? (isTranscribing ? 'Transcribing voice input…' : 'Recording… speak now, or click stop.') : (generationInProgress ? 'Draft next message... (Ready when generation finishes)' : 'Type a message... (Shift+Enter for new line)')" 
                     ></textarea>
                 </div>
 
@@ -2770,11 +2894,12 @@ onUnmounted(() => {
                             @click="toggleRecording" 
                             class="w-9 h-9 flex items-center justify-center rounded-xl transition-all shadow-sm border dark:border-gray-700 active:scale-95" 
                             :class="{
-                                'text-red-500 animate-pulse bg-red-50 dark:bg-red-900/30 border-red-200 dark:border-red-800': isRecording, 
+                                'text-red-500 bg-red-50 dark:bg-red-900/30 border-red-200 dark:border-red-800': isRecording, 
                                 'themed-btn-surface': !isRecording
                             }"
-                            title="Voice Input">
-                        <IconMicrophone class="w-5 h-5" />
+                            :title="isRecording ? 'Stop & transcribe' : 'Voice input'">
+                        <IconAnimateSpin v-if="isTranscribing" class="w-5 h-5" />
+                        <IconMicrophone v-else class="w-5 h-5" :class="{ 'animate-pulse': isRecording }" />
                     </button>
                     
                     <button v-if="!generationInProgress" @click="handleSendMessage" class="w-9 h-9 flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white rounded-xl shadow-sm transition-all active:scale-95 cursor-pointer">
@@ -3071,5 +3196,45 @@ textarea { scrollbar-width: thin; scrollbar-color: rgba(156, 163, 175, 0.5) tran
     background-color: var(--brand-bg-hover) !important;
     border-color: var(--brand-accent) !important;
     color: var(--brand-accent) !important;
+}
+
+/* --- Live recording bar (STT) ------------------------------------------- */
+.rec-bar { animation: recBarIn 0.22s ease-out; }
+@keyframes recBarIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to   { opacity: 1; transform: translateY(0); }
+}
+
+/* Breathing glow behind the live dot */
+.rec-halo { animation: recHalo 1.6s ease-in-out infinite; }
+@keyframes recHalo {
+    0%, 100% { opacity: 0.25; transform: translate(-50%, -50%) scale(0.85); }
+    50%      { opacity: 0.6;  transform: translate(-50%, -50%) scale(1.1); }
+}
+
+/* Individual waveform bars shimmer subtly so the bar feels alive even in
+   quiet moments; the real height is driven inline by the live level. */
+.rec-wave-bar { transform-origin: bottom; animation: recBarPulse 1s ease-in-out infinite; }
+.rec-wave-bar:nth-child(3n)   { animation-delay: 0.12s; }
+.rec-wave-bar:nth-child(3n+1) { animation-delay: 0.24s; }
+.rec-wave-bar:nth-child(3n+2) { animation-delay: 0.06s; }
+@keyframes recBarPulse {
+    0%, 100% { opacity: 0.75; transform: scaleY(0.92); }
+    50%      { opacity: 1;    transform: scaleY(1.05); }
+}
+
+/* Timer gently pulses while recording */
+.rec-timer { animation: recTimerBlink 1.4s ease-in-out infinite; }
+@keyframes recTimerBlink {
+    0%, 100% { opacity: 1; }
+    50%      { opacity: 0.55; }
+}
+
+/* Slide/fade transition for the whole bar */
+.rec-slide-enter-active, .rec-slide-leave-active { transition: all 0.2s ease; }
+.rec-slide-enter-from, .rec-slide-leave-to { opacity: 0; transform: translateY(6px); }
+
+@media (prefers-reduced-motion: reduce) {
+    .rec-bar, .rec-halo, .rec-wave-bar, .rec-timer { animation: none !important; }
 }
 </style>

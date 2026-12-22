@@ -520,29 +520,35 @@ export const useAdminStore = defineStore('admin', () => {
     async function getModelCtxSize(id, name) { const r = await apiClient.post(`/api/admin/bindings/${id}/context-size`, { model_name: name }); return r.data.ctx_size; }
     async function saveModelAlias(id, payload) { const r = await apiClient.put(`/api/admin/bindings/${id}/alias`, payload); const i = bindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(bindings.value[i], r.data); }
     async function deleteModelAlias(id, name) { const r = await apiClient.delete(`/api/admin/bindings/${id}/alias`, { data: { original_model_name: name } }); const i = bindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(bindings.value[i], r.data); }
-    async function executeBindingCommand(id, cmd, params = {}) { const r = await apiClient.post(`/api/admin/bindings/${id}/execute_command`, { command_name: cmd, parameters: params }); return r.data; }
+    async function executeBindingCommand(id, cmd, params = {}, profileAlias = null) { const r = await apiClient.post(`/api/admin/bindings/${id}/execute_command`, { command_name: cmd, parameters: params, profile_alias: profileAlias }); return r.data; }
+    async function resolveBindingCommandParam(id, cmd, parameter, profileAlias = null) { const r = await apiClient.post(`/api/admin/bindings/${id}/resolve_command_param`, { command_name: cmd, parameter, profile_alias: profileAlias }); return r.data; }
     async function fetchTtiBindingModels(id) { const r = await apiClient.get(`/api/admin/tti-bindings/${id}/models`); return r.data; }
     async function saveTtiModelAlias(id, payload) { const r = await apiClient.put(`/api/admin/tti-bindings/${id}/alias`, payload); const i = ttiBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(ttiBindings.value[i], r.data); }
     async function deleteTtiModelAlias(id, name) { const r = await apiClient.delete(`/api/admin/tti-bindings/${id}/alias`, { data: { original_model_name: name } }); const i = ttiBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(ttiBindings.value[i], r.data); }
-    async function executeTtiBindingCommand(id, cmd, params = {}) { const r = await apiClient.post(`/api/admin/tti-bindings/${id}/execute_command`, { command_name: cmd, parameters: params }); return r.data; }
+    async function executeTtiBindingCommand(id, cmd, params = {}, profileAlias = null) { const r = await apiClient.post(`/api/admin/tti-bindings/${id}/execute_command`, { command_name: cmd, parameters: params, profile_alias: profileAlias }); return r.data; }
+    async function resolveTtiBindingCommandParam(id, cmd, parameter, profileAlias = null) { const r = await apiClient.post(`/api/admin/tti-bindings/${id}/resolve_command_param`, { command_name: cmd, parameter, profile_alias: profileAlias }); return r.data; }
     async function fetchTtsBindingModels(id) { const r = await apiClient.get(`/api/admin/tts-bindings/${id}/models`); return r.data; }
     async function saveTtsModelAlias(id, payload) { const r = await apiClient.put(`/api/admin/tts-bindings/${id}/alias`, payload); const i = ttsBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(ttsBindings.value[i], r.data); }
     async function deleteTtsModelAlias(id, name) { const r = await apiClient.delete(`/api/admin/tts-bindings/${id}/alias`, { data: { original_model_name: name } }); const i = ttsBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(ttsBindings.value[i], r.data); }
-    async function executeTtsBindingCommand(id, cmd, params = {}) { const r = await apiClient.post(`/api/admin/tts-bindings/${id}/execute_command`, { command_name: cmd, parameters: params }); return r.data; }
+    async function executeTtsBindingCommand(id, cmd, params = {}, profileAlias = null) { const r = await apiClient.post(`/api/admin/tts-bindings/${id}/execute_command`, { command_name: cmd, parameters: params, profile_alias: profileAlias }); return r.data; }
+    async function resolveTtsBindingCommandParam(id, cmd, parameter, profileAlias = null) { const r = await apiClient.post(`/api/admin/tts-bindings/${id}/resolve_command_param`, { command_name: cmd, parameter, profile_alias: profileAlias }); return r.data; }
     async function fetchSttBindingModels(id) { const r = await apiClient.get(`/api/admin/stt-bindings/${id}/models`); return r.data; }
     async function saveSttModelAlias(id, payload) { const r = await apiClient.put(`/api/admin/stt-bindings/${id}/alias`, payload); const i = sttBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(sttBindings.value[i], r.data); }
     async function deleteSttModelAlias(id, name) { const r = await apiClient.delete(`/api/admin/stt-bindings/${id}/alias`, { data: { original_model_name: name } }); const i = sttBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(sttBindings.value[i], r.data); }
-    async function executeSttBindingCommand(id, cmd, params = {}) { const r = await apiClient.post(`/api/admin/stt-bindings/${id}/execute_command`, { command_name: cmd, parameters: params }); return r.data; }
+    async function executeSttBindingCommand(id, cmd, params = {}, profileAlias = null) { const r = await apiClient.post(`/api/admin/stt-bindings/${id}/execute_command`, { command_name: cmd, parameters: params, profile_alias: profileAlias }); return r.data; }
+    async function resolveSttBindingCommandParam(id, cmd, parameter, profileAlias = null) { const r = await apiClient.post(`/api/admin/stt-bindings/${id}/resolve_command_param`, { command_name: cmd, parameter, profile_alias: profileAlias }); return r.data; }
     
     async function fetchTtvBindingModels(id) { const r = await apiClient.get(`/api/admin/ttv-bindings/${id}/models`); return r.data; }
     async function saveTtvModelAlias(id, payload) { const r = await apiClient.put(`/api/admin/ttv-bindings/${id}/alias`, payload); const i = ttvBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(ttvBindings.value[i], r.data); }
     async function deleteTtvModelAlias(id, name) { const r = await apiClient.delete(`/api/admin/ttv-bindings/${id}/alias`, { data: { original_model_name: name } }); const i = ttvBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(ttvBindings.value[i], r.data); }
-    async function executeTtvBindingCommand(id, cmd, params = {}) { const r = await apiClient.post(`/api/admin/ttv-bindings/${id}/execute_command`, { command_name: cmd, parameters: params }); return r.data; }
+    async function executeTtvBindingCommand(id, cmd, params = {}, profileAlias = null) { const r = await apiClient.post(`/api/admin/ttv-bindings/${id}/execute_command`, { command_name: cmd, parameters: params, profile_alias: profileAlias }); return r.data; }
+    async function resolveTtvBindingCommandParam(id, cmd, parameter, profileAlias = null) { const r = await apiClient.post(`/api/admin/ttv-bindings/${id}/resolve_command_param`, { command_name: cmd, parameter, profile_alias: profileAlias }); return r.data; }
 
     async function fetchTtmBindingModels(id) { const r = await apiClient.get(`/api/admin/ttm-bindings/${id}/models`); return r.data; }
     async function saveTtmModelAlias(id, payload) { const r = await apiClient.put(`/api/admin/ttm-bindings/${id}/alias`, payload); const i = ttmBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(ttmBindings.value[i], r.data); }
     async function deleteTtmModelAlias(id, name) { const r = await apiClient.delete(`/api/admin/ttm-bindings/${id}/alias`, { data: { original_model_name: name } }); const i = ttmBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(ttmBindings.value[i], r.data); }
-    async function executeTtmBindingCommand(id, cmd, params = {}) { const r = await apiClient.post(`/api/admin/ttm-bindings/${id}/execute_command`, { command_name: cmd, parameters: params }); return r.data; }
+    async function executeTtmBindingCommand(id, cmd, params = {}, profileAlias = null) { const r = await apiClient.post(`/api/admin/ttm-bindings/${id}/execute_command`, { command_name: cmd, parameters: params, profile_alias: profileAlias }); return r.data; }
+    async function resolveTtmBindingCommandParam(id, cmd, parameter, profileAlias = null) { const r = await apiClient.post(`/api/admin/ttm-bindings/${id}/resolve_command_param`, { command_name: cmd, parameter, profile_alias: profileAlias }); return r.data; }
 
     async function fetchRagBindingModels(id) { const r = await apiClient.get(`/api/admin/rag-bindings/${id}/models`); return r.data; }
     async function saveRagModelAlias(id, payload) { const r = await apiClient.put(`/api/admin/rag-bindings/${id}/alias`, payload); const i = ragBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(ragBindings.value[i], r.data); }
@@ -1241,12 +1247,12 @@ export const useAdminStore = defineStore('admin', () => {
         uploadWelcomeLogo, removeWelcomeLogo, uploadSslFile, importOpenWebUIData, fetchAdminAvailableLollmsModels, generateIconForModel,
         
         autoCreateProfilesForBinding,
-        fetchBindings, fetchAvailableBindingTypes, addBinding, updateBinding, deleteBinding, fetchBindingModels, fetchModelProfileSchema, getModelCtxSize, saveModelAlias, deleteModelAlias, executeBindingCommand,
-        fetchTtiBindings, fetchAvailableTtiBindingTypes, addTtiBinding, updateTtiBinding, deleteTtiBinding, fetchTtiBindingModels, saveTtiModelAlias, deleteTtiModelAlias, executeTtiBindingCommand,
-        fetchTtsBindings, fetchAvailableTtsBindingTypes, addTtsBinding, updateTtsBinding, deleteTtsBinding, fetchTtsBindingModels, saveTtsModelAlias, deleteTtsModelAlias, executeTtsBindingCommand,
-        fetchSttBindings, fetchAvailableSttBindingTypes, addSttBinding, updateSttBinding, deleteSttBinding, fetchSttBindingModels, saveSttModelAlias, deleteSttModelAlias, executeSttBindingCommand,
-        fetchTtvBindings, fetchAvailableTtvBindingTypes, addTtvBinding, updateTtvBinding, deleteTtvBinding, fetchTtvBindingModels, saveTtvModelAlias, deleteTtvModelAlias, executeTtvBindingCommand,
-        fetchTtmBindings, fetchAvailableTtmBindingTypes, addTtmBinding, updateTtmBinding, deleteTtmBinding, fetchTtmBindingModels, saveTtmModelAlias, deleteTtmModelAlias, executeTtmBindingCommand,
+        fetchBindings, fetchAvailableBindingTypes, addBinding, updateBinding, deleteBinding, fetchBindingModels, fetchModelProfileSchema, getModelCtxSize, saveModelAlias, deleteModelAlias, executeBindingCommand, resolveBindingCommandParam,
+        fetchTtiBindings, fetchAvailableTtiBindingTypes, addTtiBinding, updateTtiBinding, deleteTtiBinding, fetchTtiBindingModels, saveTtiModelAlias, deleteTtiModelAlias, executeTtiBindingCommand, resolveTtiBindingCommandParam,
+        fetchTtsBindings, fetchAvailableTtsBindingTypes, addTtsBinding, updateTtsBinding, deleteTtsBinding, fetchTtsBindingModels, saveTtsModelAlias, deleteTtsModelAlias, executeTtsBindingCommand, resolveTtsBindingCommandParam,
+        fetchSttBindings, fetchAvailableSttBindingTypes, addSttBinding, updateSttBinding, deleteSttBinding, fetchSttBindingModels, saveSttModelAlias, deleteSttModelAlias, executeSttBindingCommand, resolveSttBindingCommandParam,
+        fetchTtvBindings, fetchAvailableTtvBindingTypes, addTtvBinding, updateTtvBinding, deleteTtvBinding, fetchTtvBindingModels, saveTtvModelAlias, deleteTtvModelAlias, executeTtvBindingCommand, resolveTtvBindingCommandParam,
+        fetchTtmBindings, fetchAvailableTtmBindingTypes, addTtmBinding, updateTtmBinding, deleteTtmBinding, fetchTtmBindingModels, saveTtmModelAlias, deleteTtmModelAlias, executeTtmBindingCommand, resolveTtmBindingCommandParam,
         fetchRagBindings, fetchAvailableRagBindingTypes, addRagBinding, updateRagBinding, deleteRagBinding, fetchRagBindingModels, saveRagModelAlias, deleteRagModelAlias, fetchRagModelsForType, addOrUpdateRagAlias, deleteRagAlias, fetchAvailableRagVectorizers,
 
         fetchZooRepositories, addZooRepository, deleteZooRepository, pullZooRepository, pullAllZooRepositories,

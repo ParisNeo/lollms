@@ -55,3 +55,28 @@ class FlowPublic(FlowBase):
 class FlowExecuteRequest(BaseModel):
     flow_id: str
     inputs: Optional[Dict[str, Any]] = None
+
+
+class FlowTemplatePublic(BaseModel):
+    id: str
+    title: str
+    description: str
+    category: str = "General"
+    icon: Optional[str] = None
+    tags: List[str] = []
+    required: List[str] = []
+
+
+class FlowInstantiateRequest(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+
+
+class FlowOutputItem(BaseModel):
+    name: str
+    data_url: str
+
+
+class FlowOutputsZipRequest(BaseModel):
+    base_name: str = "results"
+    items: List[FlowOutputItem] = []

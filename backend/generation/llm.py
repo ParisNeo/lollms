@@ -1393,20 +1393,23 @@ def build_llm_generation_router(router: APIRouter):
 
                 _companion_effort = read_companion(discussion_obj).get("effort")
                 if _companion_effort in ("low", "medium", "high", "max"):
-                    if explicit_thinking is None:
-                        explicit_thinking = True
-                        resolved_effort = _companion_effort
+                    # The companion's own level is authoritative for app turns:
+                    # override whatever the frontend sent (which is derived from
+                    # the user's GLOBAL reasoning settings, not the toggle).
+                    explicit_thinking = True
+                    resolved_effort = _companion_effort
                     _companion_effort_settled = True
                 elif _companion_effort in ("none", None):
                     # The companion Reasoning Effort switch is OFF (or Default):
                     # an app build must NEVER inherit the user's global
-                    # reasoning_activation. Without this the `explicit_thinking`
-                    # stays None and the strict block below falls back to the
-                    # user's global setting -> the companion thinks even though
-                    # its own toggle says otherwise.
-                    if explicit_thinking is None:
-                        explicit_thinking = False
-                        resolved_effort = None
+                    # reasoning_activation. The frontend ALWAYS sends `thinking`
+                    # + `reasoning_effort` (from localStorage / user flags), so
+                    # `explicit_thinking` is already True/False here — a bare
+                    # `if explicit_thinking is None` guard never fired, letting
+                    # the companion think even though its toggle was OFF. Force
+                    # OFF unconditionally.
+                    explicit_thinking = False
+                    resolved_effort = None
                     _companion_effort_settled = True
             except Exception as _effort_err:
                 trace_exception(_effort_err)

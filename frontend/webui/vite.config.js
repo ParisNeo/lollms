@@ -18,6 +18,16 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
+      // Self-hosted CDN (cdn/server.mjs) — Pyodide and any other heavy asset
+      // resolved through `window.__LOLLMS_CDN__` (= page origin).
+      '/pyodide': {
+        target: 'http://127.0.0.1:9777',
+        changeOrigin: true,
+      },
+      '/npm': {
+        target: 'http://127.0.0.1:9777',
+        changeOrigin: true,
+      },
       '/api': {
         target: 'http://127.0.0.1:9642',
         changeOrigin: true,

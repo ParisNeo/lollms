@@ -73,7 +73,43 @@
                                     </button>
                                     <span class="text-sm font-medium">{{ inputValues[inp.nodeId][inp.inputName] ? 'Enabled' : 'Disabled' }}</span>
                                 </div>
-                                
+
+                                <!-- MODEL SELECTOR -->
+                                <select
+                                    v-else-if="inp.type === 'model_selection'"
+                                    v-model="inputValues[inp.nodeId][inp.inputName]"
+                                    class="input-field w-full"
+                                >
+                                    <option value="">Default model (from your settings)</option>
+                                    <optgroup
+                                        v-for="group in dataStore.availableLLMModelsGrouped"
+                                        :key="group.label"
+                                        :label="group.label"
+                                    >
+                                        <option v-for="item in group.items" :key="item.id" :value="item.id">{{ item.name }}</option>
+                                    </optgroup>
+                                </select>
+
+                                <!-- NODE PICKER (loop target, etc.) -->
+                                <select
+                                    v-else-if="inp.type === 'node_ref'"
+                                    v-model="inputValues[inp.nodeId][inp.inputName]"
+                                    class="input-field w-full"
+                                >
+                                    <option value="">Select a node...</option>
+                                    <option v-for="cand in nodeRefCandidates(inp.nodeId)" :key="cand.id" :value="cand.id">{{ cand.label }}</option>
+                                </select>
+
+                                <!-- DATASTORE PICKER -->
+                                <select
+                                    v-else-if="inp.type === 'datastore'"
+                                    v-model="inputValues[inp.nodeId][inp.inputName]"
+                                    class="input-field w-full"
+                                >
+                                    <option value="">Select a datastore...</option>
+                                    <option v-for="ds in datastoreOptions" :key="ds.id" :value="ds.name">{{ ds.name }}</option>
+                                </select>
+
                                 <input v-else v-model="inputValues[inp.nodeId][inp.inputName]" class="input-field w-full" placeholder="Enter value...">
                             </div>
                         </div>
@@ -96,7 +132,26 @@
 
                     <div class="grow overflow-y-auto p-6">
                         <div class="max-w-4xl mx-auto space-y-6">
-                            
+
+                            <!-- Live execution timeline (from task logs) -->
+                            <div v-if="runLogs.length > 0" class="bg-white dark:bg-gray-800 rounded-2xl border dark:border-gray-700 overflow-hidden">
+                                <div class="px-4 py-2 bg-gray-50 dark:bg-gray-800/50 border-b dark:border-gray-700 flex items-center justify-between">
+                                    <span class="text-[10px] font-black uppercase tracking-widest text-gray-400">Execution timeline</span>
+                                    <span class="text-[10px] font-mono text-gray-400">{{ runLogs.length }} steps</span>
+                                </div>
+                                <ul class="p-3 space-y-1 max-h-48 overflow-y-auto custom-scrollbar">
+                                    <li
+                                        v-for="(entry, idx) in runLogs"
+                                        :key="idx"
+                                        class="text-[11px] font-mono flex items-start gap-2"
+                                        :class="entry.level === 'ERROR' ? 'text-red-500' : 'text-gray-500'"
+                                    >
+                                        <span class="opacity-50 shrink-0">{{ formatLogTime(entry.timestamp) }}</span>
+                                        <span class="break-words">{{ entry.message }}</span>
+                                    </li>
+                                </ul>
+                            </div>
+
                             <!-- Error Alert -->
                             <div v-if="executionError" class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-2xl p-5 animate-in slide-in-from-top-2">
                                 <div class="flex items-start gap-4">
@@ -129,8 +184,60 @@
                                                     <div class="h-px grow bg-gray-100 dark:bg-gray-700"></div>
                                                 </div>
                                                 
+                                                <!-- LIST / GALLERY RENDERER (fan-out results, images/audio/video/text) -->
+                                                <div v-if="Array.isArray(val)" class="space-y-3">
+                                                    <div class="flex items-center justify-between">
+                                                        <span class="text-[11px] text-gray-500 font-medium">{{ val.length }} item(s)</span>
+                                                        <button
+                                                            @click="downloadAllItems(val, node.label || outKey)"
+                                                            class="btn btn-secondary btn-sm gap-1.5"
+                                                            title="Download all items"
+                                                        >
+                                                            <IconArrowDownTray class="w-4 h-4" /> Download all
+                                                        </button>
+                                                    </div>
+
+                                                    <!-- Image grid -->
+                                                    <div v-if="val.length && val.every(isDataImage)" class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                                                        <div v-for="(item, idx) in val" :key="idx" class="relative group/img rounded-xl overflow-hidden border dark:border-gray-700 bg-gray-100 dark:bg-gray-900">
+                                                            <img :src="item" class="w-full h-auto block" />
+                                                            <span class="absolute top-1.5 left-1.5 text-[10px] font-bold bg-black/60 text-white px-1.5 py-0.5 rounded">{{ idx + 1 }}</span>
+                                                            <div class="absolute top-1.5 right-1.5 flex gap-1 opacity-0 group-hover/img:opacity-100 transition-opacity">
+                                                                <button @click="openFullScreen(item)" class="p-1.5 bg-black/60 hover:bg-blue-600 text-white rounded-lg" title="Full screen"><IconMaximize class="w-4 h-4" /></button>
+                                                                <button @click="downloadOutputImage(item, `${outKey}_${idx + 1}`)" class="p-1.5 bg-black/60 hover:bg-green-600 text-white rounded-lg" title="Download"><IconArrowDownTray class="w-4 h-4" /></button>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+
+                                                    <!-- Audio list -->
+                                                    <div v-else-if="val.length && val.every(isDataAudio)" class="space-y-2">
+                                                        <div v-for="(item, idx) in val" :key="idx" class="flex items-center gap-2">
+                                                            <span class="text-[10px] font-bold text-gray-400 w-5 shrink-0">#{{ idx + 1 }}</span>
+                                                            <audio :src="item" controls class="grow"></audio>
+                                                            <button @click="downloadOutputFile(item, `${outKey}_${idx + 1}`)" class="p-1.5 bg-gray-100 dark:bg-gray-700 hover:bg-green-600 hover:text-white rounded-lg" title="Download"><IconArrowDownTray class="w-4 h-4" /></button>
+                                                        </div>
+                                                    </div>
+
+                                                    <!-- Video list -->
+                                                    <div v-else-if="val.length && val.every(isDataVideo)" class="space-y-3">
+                                                        <div v-for="(item, idx) in val" :key="idx" class="relative group/img">
+                                                            <video :src="item" controls class="w-full rounded-xl border dark:border-gray-700"></video>
+                                                            <button @click="downloadOutputFile(item, `${outKey}_${idx + 1}`)" class="absolute top-2 right-2 p-1.5 bg-black/60 hover:bg-green-600 text-white rounded-lg opacity-0 group-hover/img:opacity-100" title="Download"><IconArrowDownTray class="w-4 h-4" /></button>
+                                                        </div>
+                                                    </div>
+
+                                                    <!-- Text / generic list -->
+                                                    <div v-else class="space-y-1.5">
+                                                        <div v-for="(item, idx) in val" :key="idx" class="flex items-start gap-2 bg-gray-100 dark:bg-black/40 p-3 rounded-xl border dark:border-gray-800">
+                                                            <span class="text-[10px] font-bold text-gray-400 w-5 shrink-0 mt-0.5">#{{ idx + 1 }}</span>
+                                                            <pre class="text-xs font-mono whitespace-pre-wrap break-words grow m-0">{{ formatRaw(item) }}</pre>
+                                                            <button @click="downloadTextItem(item, `${outKey}_${idx + 1}`)" class="p-1 hover:text-green-600 text-gray-400" title="Download item"><IconArrowDownTray class="w-4 h-4" /></button>
+                                                        </div>
+                                                    </div>
+                                                </div>
+
                                                 <!-- IMAGE RENDERER (ENHANCED) -->
-                                                <div v-if="getOutputType(node, outKey) === 'image' || isDataImage(val)" class="relative group/img max-w-2xl mx-auto">
+                                                <div v-else-if="getOutputType(node, outKey) === 'image' || isDataImage(val)" class="relative group/img max-w-2xl mx-auto">
                                                     <div class="rounded-2xl overflow-hidden shadow-2xl border-4 border-white dark:border-gray-700 bg-gray-100 dark:bg-gray-900 ring-1 ring-black/5">
                                                         <img :src="val" class="w-full h-auto block" />
                                                     </div>
@@ -143,6 +250,16 @@
                                                             <IconArrowDownTray class="w-5 h-5" />
                                                         </button>
                                                     </div>
+                                                </div>
+
+                                                <!-- AUDIO RENDERER -->
+                                                <div v-else-if="getOutputType(node, outKey) === 'audio' || isDataAudio(val)" class="max-w-2xl mx-auto">
+                                                    <audio :src="val" controls class="w-full"></audio>
+                                                </div>
+
+                                                <!-- VIDEO RENDERER -->
+                                                <div v-else-if="getOutputType(node, outKey) === 'video' || isDataVideo(val)" class="max-w-2xl mx-auto">
+                                                    <video :src="val" controls class="w-full rounded-2xl shadow-xl border-4 border-white dark:border-gray-700"></video>
                                                 </div>
 
                                                 <!-- MARKDOWN RENDERER -->
@@ -203,6 +320,8 @@ import { ref, computed, onMounted, watch } from 'vue';
 import { useFlowStore } from '../../stores/flow';
 import { useTasksStore } from '../../stores/tasks';
 import { useUiStore } from '../../stores/ui';
+import { useDataStore } from '../../stores/data';
+import apiClient from '../../services/api';
 import IconXMark from '../../assets/icons/IconXMark.vue';
 import IconPlayCircle from '../../assets/icons/IconPlayCircle.vue';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
@@ -231,6 +350,7 @@ const emit = defineEmits(['close']);
 const flowStore = useFlowStore();
 const tasksStore = useTasksStore();
 const uiStore = useUiStore();
+const dataStore = useDataStore();
 
 const step = ref('inputs'); // 'inputs' | 'results'
 const isRunning = ref(false);
@@ -239,8 +359,34 @@ const executionResult = ref(null);
 const executionError = ref(null);
 const inputValues = ref({});
 const overallProgress = ref(0);
+const runLogs = ref([]);
 
 const jsonExtensions = [json(), oneDark];
+
+/**
+ * Node types whose ports must be driven by the runner rather than pre-set in
+ * the builder (e.g. a `loop` re-runs a target node, a `rag_query` targets a
+ * datastore). Ports on these nodes become form controls even when unset.
+ */
+const SELECTOR_TYPES = {
+    model_selection: 'Select an LLM model',
+    node_ref: 'Select a node in this graph',
+    datastore: 'Select a datastore',
+};
+
+/** Candidate target nodes for a `node_ref` port (any node but its owner). */
+function nodeRefCandidates(ownerNodeId) {
+    return (props.flowData.nodes || [])
+        .filter(n => n.id !== ownerNodeId)
+        .map(n => ({ id: n.id, label: n.label || n.type }));
+}
+
+/** All datastores visible to the user (owned + shared), as { id, name }. */
+const datastoreOptions = computed(() => {
+    const owned = (dataStore.ownedDataStores || []).map(ds => ({ id: ds.id, name: ds.name }));
+    const shared = (dataStore.sharedDataStores || []).map(ds => ({ id: ds.id, name: `${ds.name} (shared)` }));
+    return [...owned, ...shared];
+});
 
 const requiredInputs = computed(() => {
     const nodes = props.flowData.nodes || [];
@@ -256,20 +402,30 @@ const requiredInputs = computed(() => {
             const def = flowStore.nodeDefinitions.find(d => d.name === node.type);
             const inputDef = def?.inputs.find(i => i.name === inputName);
             const type = inputDef?.type || 'string';
+            const isSelector = type in SELECTOR_TYPES;
 
             if (inputValues.value[node.id][inputName] === undefined) {
                 const existingVal = node.data?.[inputName];
-                inputValues.value[node.id][inputName] = existingVal !== undefined ? existingVal : (type === 'int' || type === 'float' ? 0 : type === 'boolean' ? false : '');
+                const fallback = type === 'int' || type === 'float' ? 0 : type === 'boolean' ? false : '';
+                inputValues.value[node.id][inputName] = existingVal !== undefined ? existingVal : fallback;
             }
 
             const existingVal = node.data?.[inputName];
             const isSetInBuilder = existingVal !== undefined && existingVal !== '';
             const isTextInputNode = node.type?.toLowerCase().includes('text_input');
 
-            // Hide inputs already configured in the builder, unless it's a text input node
-            if (isSetInBuilder && !isTextInputNode) return;
+            // Hide inputs already configured in the builder, unless it's a text
+            // input node or the port demands a selector (always user-choosable).
+            if (isSetInBuilder && !isTextInputNode && !isSelector) return;
 
-            inputs.push({ key: `${node.id}-${inputName}`, nodeId: node.id, nodeLabel: node.label || node.id, inputName: inputName, type: type });
+            inputs.push({
+                key: `${node.id}-${inputName}`,
+                nodeId: node.id,
+                nodeLabel: node.label || node.id,
+                inputName: inputName,
+                type: type,
+                isSelector: isSelector,
+            });
         });
     });
     return inputs;
@@ -289,6 +445,24 @@ function isDataImage(val) {
     return typeof val === 'string' && val.startsWith('data:image/');
 }
 
+function isDataAudio(val) {
+    return typeof val === 'string' && val.startsWith('data:audio/');
+}
+
+function isDataVideo(val) {
+    return typeof val === 'string' && val.startsWith('data:video/');
+}
+
+function formatLogTime(iso) {
+    if (!iso) return '';
+    try {
+        const d = new Date(iso);
+        return d.toLocaleTimeString([], { hour12: false });
+    } catch {
+        return '';
+    }
+}
+
 function getOutputType(node, key) {
     const def = flowStore.nodeDefinitions.find(d => d.name === node.type);
     const outputDef = def?.outputs.find(o => o.name.toLowerCase() === key.toLowerCase());
@@ -306,6 +480,7 @@ async function runFlow() {
     executionResult.value = null;
     executionError.value = null;
     overallProgress.value = 0;
+    runLogs.value = [];
     
     // Switch to results page immediately
     step.value = 'results';
@@ -326,6 +501,9 @@ function monitorTask(id) {
     const unwatch = watch(() => tasksStore.tasks.find(t => t.id === id), (task) => {
         if (!task) return;
         overallProgress.value = task.progress || 0;
+        if (Array.isArray(task.logs)) {
+            runLogs.value = task.logs;
+        }
         if (task.status === 'completed') {
             executionResult.value = task.result;
             isRunning.value = false; unwatch();
@@ -352,7 +530,95 @@ function downloadOutputImage(src, name) {
     const link = document.createElement('a');
     link.href = src;
     link.download = `${name}_${Date.now()}.png`;
+    document.body.appendChild(link);
     link.click();
+    link.remove();
+}
+
+/** Infer a file extension from a data URL mime type. */
+function extFromDataUrl(src) {
+    const match = /^data:([^;,]+)/.exec(src || '');
+    const mime = match ? match[1].toLowerCase() : '';
+    if (mime.includes('image/png')) return 'png';
+    if (mime.includes('image/jpeg') || mime.includes('image/jpg')) return 'jpg';
+    if (mime.includes('image/webp')) return 'webp';
+    if (mime.includes('image/gif')) return 'gif';
+    if (mime.includes('audio/mpeg') || mime.includes('audio/mp3')) return 'mp3';
+    if (mime.includes('audio/wav') || mime.includes('audio/x-wav')) return 'wav';
+    if (mime.includes('audio/ogg')) return 'ogg';
+    if (mime.includes('video/mp4')) return 'mp4';
+    if (mime.includes('video/webm')) return 'webm';
+    return 'bin';
+}
+
+function downloadOutputFile(src, name) {
+    const ext = extFromDataUrl(src);
+    const link = document.createElement('a');
+    link.href = src;
+    link.download = `${name || 'output'}.${ext}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+}
+
+function downloadTextItem(item, name) {
+    const text = typeof item === 'string' ? item : JSON.stringify(item, null, 2);
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${name || 'item'}.txt`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+/**
+ * Download every item in a list.
+ * Data-URL items (image/audio/video) are bundled server-side into a zip via
+ * ``/api/flows/outputs/zip`` (no frontend zip dependency), falling back to
+ * sequential downloads on error. Text items are saved as a JSON bundle.
+ */
+async function downloadAllItems(items, baseName) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const safe = (baseName || 'results').replace(/[^a-z0-9-_]+/gi, '_').slice(0, 40);
+
+    const dataUrlItems = items.filter((it) => typeof it === 'string' && it.startsWith('data:'));
+    if (dataUrlItems.length === items.length) {
+        const payload = {
+            base_name: safe,
+            items: items.map((src, idx) => ({ name: `${safe}_${String(idx + 1).padStart(2, '0')}`, data_url: src })),
+        };
+        try {
+            const response = await apiClient.post('/api/flows/outputs/zip', payload, { responseType: 'blob' });
+            const blob = new Blob([response.data], { type: 'application/zip' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `${safe}.zip`;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            return;
+        } catch (error) {
+            console.warn('Zip download failed, falling back to sequential downloads', error);
+            items.forEach((src, idx) => downloadOutputFile(src, `${safe}_${idx + 1}`));
+            return;
+        }
+    }
+
+    // Text / generic: JSON bundle.
+    const bundle = JSON.stringify(items, null, 2);
+    const blob = new Blob([bundle], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${safe}_results.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 onMounted(() => {

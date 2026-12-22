@@ -50,16 +50,28 @@
         }, true);
     </script>
 
-    <!-- External libraries -->
-    
-    <!-- KaTeX for Math Rendering -->
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" crossorigin="anonymous">
-    <!-- Defer loading of heavy scripts -->
-    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js" crossorigin="anonymous"></script>
-    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
-    
-    <!-- Pyodide for Python execution (Heavy - Deferred) -->
-    <script defer src="https://cdn.jsdelivr.net/pyodide/v0.25.1/full/pyodide.js"></script>
+    <!--
+      Self-hosted CDN base for heavy runtime assets (Pyodide).
+
+      Everything small (KaTeX, Cytoscape, ...) ships inside the normal Vite
+      bundle from `node_modules`. Only the multi-megabyte Python runtime stays
+      out of the bundle and is loaded from our own Node CDN (`cdn/server.mjs`).
+      The base defaults to the page's own origin (`/cdn`-less root: the CDN
+      answers /pyodide/* and /npm/*), so a deployed server needs no config.
+      Local dev: Vite proxies /pyodide to the Node CDN (see vite.config.js).
+    -->
+    <script>
+        window.__LOLLMS_CDN__ = window.__LOLLMS_CDN__ || window.location.origin;
+    </script>
+    <script>
+        (function () {
+            var cdn = String(window.__LOLLMS_CDN__ || '').replace(/\/+$/, '');
+            var tag = document.createElement('script');
+            tag.src = cdn + '/pyodide/pyodide.js';
+            tag.defer = true;
+            document.head.appendChild(tag);
+        })();
+    </script>
 
     <!-- The main application script, a module handled by Vite -->
   <script type="module" crossorigin src="/assets/index.js"></script>
@@ -67,6 +79,7 @@
   <link rel="modulepreload" crossorigin href="/assets/vendor.js">
   <link rel="modulepreload" crossorigin href="/assets/vendor-viz.js">
   <link rel="stylesheet" crossorigin href="/assets/vendor-highlight.css">
+  <link rel="stylesheet" crossorigin href="/assets/vendor.css">
   <link rel="stylesheet" crossorigin href="/assets/index.css">
 </head>
 <body>

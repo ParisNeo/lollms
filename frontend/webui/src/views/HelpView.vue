@@ -1,304 +1,376 @@
+
 <!-- frontend/webui/src/views/HelpView.vue -->
+<!--
+  Documentation portal. A search-first landing page, a grouped sidebar, an
+  article view with an "on this page" outline, and anchored search results.
+
+  Deep links: /help?topic=<slug>&section=<anchor>. The panel opens as a drawer
+  below the md breakpoint; a "/" shortcut focuses the search input anywhere.
+-->
 <script setup>
-import { ref, onMounted, computed, watch, nextTick } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
 import PageViewLayout from '../components/layout/PageViewLayout.vue';
+import HelpSidebar from '../components/help/HelpSidebar.vue';
+import HelpLanding from '../components/help/HelpLanding.vue';
+import HelpArticle from '../components/help/HelpArticle.vue';
+import HelpSearchResults from '../components/help/HelpSearchResults.vue';
 import IconBookOpen from '../assets/icons/IconBookOpen.vue';
 import IconMagnifyingGlass from '../assets/icons/IconMagnifyingGlass.vue';
 import IconXMark from '../assets/icons/IconXMark.vue';
-import IconChevronRight from '../assets/icons/IconChevronRight.vue';
-import IconInfo from '../assets/icons/IconInfo.vue';
 import IconAnimateSpin from '../assets/icons/IconAnimateSpin.vue';
 import apiClient from '../services/api';
-import { marked } from 'marked';
-import hljs from 'highlight.js';
-import 'highlight.js/styles/github-dark.css';
 
 const route = useRoute();
 const router = useRouter();
 const authStore = useAuthStore();
 
-const userUiLevel = computed(() => authStore.user?.user_ui_level || 0);
+// --- State --------------------------------------------------------------
+const groups = ref([]);
+const isLoadingCatalog = ref(true);
+const catalogError = ref('');
 
-const helpIndex = ref([]);
-const helpContentHtml = ref('');
-const isLoadingContent = ref(true);
-const isLoadingIndex = ref(true);
+const document = ref(null);
+const isLoadingDocument = ref(false);
+const documentError = ref('');
+const pendingAnchor = ref('');
+
 const searchQuery = ref('');
-const currentTopic = ref(null);
-const mainContentAreaRef = ref(null);
+const searchResults = ref(null);
+const isSearching = ref(false);
+const searchError = ref('');
 
-// --- Robust Marked Configuration ---
-// Signature handles both v13 token objects and standard positional arguments
-marked.use({
-    renderer: {
-        heading(arg1, arg2, arg3) {
-            let text = "";
-            let depth = 1;
+const sidebarFilter = ref('');
+const collapsedGroups = ref({});
+const mobileNavOpen = ref(false);
+const viewMode = ref('home'); // 'home' | 'article' | 'search'
 
-            if (arg1 && typeof arg1 === 'object') {
-                // Version 13+ Token Object path
-                text = arg1.text || "";
-                depth = arg1.depth || 1;
-            } else {
-                // Positional arguments path
-                text = arg1 || "";
-                depth = arg2 || 1;
-            }
+const activeSlug = computed(() => document.value?.slug || '');
+const isAdmin = computed(() => Boolean(authStore.isAdmin));
 
-            const id = text.toLowerCase().replace(/[^\w]+/g, '-');
-            return `
-                <h${depth} id="${id}" class="scroll-mt-24 group flex items-center mb-6 mt-12 font-black tracking-tight text-gray-900 dark:text-white">
-                    ${text}
-                    <a href="#${id}" class="ml-3 opacity-0 group-hover:opacity-100 text-blue-500 transition-opacity text-base font-normal no-underline">#</a>
-                </h${depth}>`;
-        },
-        code(arg1, arg2) {
-            let code = "";
-            let language = "plaintext";
+// --- Catalog ------------------------------------------------------------
 
-            if (arg1 && typeof arg1 === 'object') {
-                code = arg1.text || "";
-                language = arg1.lang || "plaintext";
-            } else {
-                code = arg1 || "";
-                language = arg2 || "plaintext";
-            }
-
-            const validLanguage = hljs.getLanguage(language) ? language : 'plaintext';
-            const highlighted = hljs.highlight(code, { language: validLanguage }).value;
-            return `<pre class="hljs language-${validLanguage} rounded-2xl p-6 my-6 border border-gray-200 dark:border-gray-800 shadow-xl overflow-x-auto"><code>${highlighted}</code></pre>`;
-        }
-    },
-    gfm: true,
-    breaks: true
-});
-
-// --- Helpers ---
-
-function getDefaultFilename(level) {
-    if (level >= 4) return 'level_4_expert.md';
-    if (level >= 2) return 'level_2_intermediate.md';
-    return 'level_0_beginner.md';
-}
-
-function parseIndex(markdown) {
-    const sections = [];
-    let currentSection = null;
-    const lines = markdown.split('\n');
-
-    lines.forEach(line => {
-        if (line.startsWith('### ')) {
-            currentSection = { title: line.replace('### ', '').trim(), items: [] };
-            sections.push(currentSection);
-        } else if (line.trim().startsWith('*')) {
-            const match = line.match(/\[\*\*(.*?)\*\*\]\s*\((.*?\.md)(?:#(.*))?\)\s*-\s*(.*)/);
-            if (match && currentSection) {
-                currentSection.items.push({
-                    title: match[1],
-                    filename: match[2],
-                    sectionId: match[3] || null,
-                    description: match[4]
-                });
-            }
-        }
-    });
-    return sections;
-}
-
-const filteredIndex = computed(() => {
-    if (!searchQuery.value) return helpIndex.value;
-    const q = searchQuery.value.toLowerCase();
-    return helpIndex.value.map(section => ({
-        ...section,
-        items: section.items.filter(i => 
-            i.title.toLowerCase().includes(q) || 
-            (i.description && i.description.toLowerCase().includes(q))
-        )
-    })).filter(s => s.items.length > 0);
-});
-
-// --- Actions ---
-
-async function fetchTopic(filename, sectionId = null) {
-    if (!filename) return;
-    isLoadingContent.value = true;
+async function loadCatalog() {
+    isLoadingCatalog.value = true;
+    catalogError.value = '';
     try {
-        const res = await apiClient.get('/api/help/topic', { 
-            params: { topic_filename: filename } 
-        });
-        
-        helpContentHtml.value = await marked.parse(res.data);
-        currentTopic.value = filename;
-        
-        await nextTick();
-        if (sectionId) {
-            const el = document.getElementById(sectionId.toLowerCase().replace(/[^\w]+/g, '-'));
-            if (el) el.scrollIntoView({ behavior: 'smooth' });
-        } else {
-            mainContentAreaRef.value?.scrollTo({ top: 0 });
-        }
-    } catch (e) {
-        console.error("Documentation fetch error:", e);
-        const detail = e.response?.data?.detail || e.message;
-        helpContentHtml.value = `
-            <div class="p-8 bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-300 rounded-2xl border border-red-100 dark:border-red-800 flex flex-col items-center text-center">
-                <h3 class="text-xl font-black mb-2">Failed to load content</h3>
-                <p class="max-w-md text-sm opacity-80 mb-4 font-mono">${filename}</p>
-                <div class="bg-white/50 dark:bg-black/20 p-4 rounded-xl font-mono text-xs mb-6 w-full max-w-sm text-left border dark:border-gray-700">
-                    ${detail}
-                </div>
-                <button onclick="location.reload()" class="btn btn-primary px-6 py-2 rounded-xl shadow-lg">Retry Connection</button>
-            </div>`;
+        const response = await apiClient.get('/api/help/catalog');
+        groups.value = response.data?.groups || [];
+    } catch (error) {
+        console.error('[Help] catalog load failed:', error);
+        catalogError.value = error.response?.data?.detail || 'The documentation catalog could not be loaded.';
     } finally {
-        isLoadingContent.value = false;
+        isLoadingCatalog.value = false;
     }
 }
 
-async function handleSearch() {
-    if (!searchQuery.value.trim()) return;
-    isLoadingContent.value = true;
+// --- Documents ----------------------------------------------------------
+
+async function loadDocument(slug, anchor = '') {
+    if (!slug) return;
+    isLoadingDocument.value = true;
+    documentError.value = '';
     try {
-        const res = await apiClient.get('/api/help/search', { params: { query: searchQuery.value } });
-        helpContentHtml.value = await marked.parse(res.data);
-        currentTopic.value = 'search';
+        const response = await apiClient.get(`/api/help/doc/${encodeURIComponent(slug)}`);
+        document.value = response.data;
+        pendingAnchor.value = anchor;
+        viewMode.value = 'article';
+        searchResults.value = null;
+    } catch (error) {
+        console.error('[Help] document load failed:', error);
+        documentError.value = error.response?.data?.detail || 'This documentation topic could not be loaded.';
+        document.value = null;
     } finally {
-        isLoadingContent.value = false;
+        isLoadingDocument.value = false;
     }
 }
 
-function selectTopic(item) {
+function goHome() {
+    document.value = null;
+    searchResults.value = null;
+    viewMode.value = 'home';
+    router.push({ query: {} });
+}
+
+function selectTopic(topic, anchor = '') {
+    mobileNavOpen.value = false;
+    const slug = topic?.slug || topic;
+    if (!slug) return;
+    router.push({ query: anchor ? { topic: slug, section: anchor } : { topic: slug } });
+}
+
+function handleNavigate(payload) {
+    if (!payload?.slug) {
+        goHome();
+        return;
+    }
+    selectTopic(payload.slug, payload.anchor || '');
+}
+
+// --- Search -------------------------------------------------------------
+
+async function runSearch() {
+    const query = searchQuery.value.trim();
+    if (query.length < 2) {
+        searchResults.value = null;
+        viewMode.value = document.value ? 'article' : 'home';
+        return;
+    }
+    isSearching.value = true;
+    searchError.value = '';
+    viewMode.value = 'search';
+    try {
+        const response = await apiClient.get('/api/help/search', { params: { q: query } });
+        searchResults.value = response.data || { hits: [], total: 0, query };
+    } catch (error) {
+        console.error('[Help] search failed:', error);
+        searchError.value = error.response?.data?.detail || 'Search is unavailable right now.';
+        searchResults.value = { hits: [], total: 0, query };
+    } finally {
+        isSearching.value = false;
+    }
+}
+
+function selectSearchHit(hit) {
     searchQuery.value = '';
-    router.push({ query: { topic: item.filename, section: item.sectionId } });
+    selectTopic(hit.slug, hit.anchor && hit.anchor !== 'top' ? hit.anchor : '');
 }
 
-// --- Lifecycle ---
+function clearSearch() {
+    searchQuery.value = '';
+    searchResults.value = null;
+    viewMode.value = document.value ? 'article' : 'home';
+    if (route.query.topic) {
+        router.push({ query: { topic: route.query.topic } });
+    } else {
+        router.push({ query: {} });
+    }
+}
+
+let searchTimer = null;
+watch(searchQuery, (value) => {
+    const trimmed = value.trim();
+    if (trimmed.length < 2) return;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { runSearch(); }, 350);
+});
+
+// --- Group collapse ----------------------------------------------------
+
+function toggleGroup(groupId) {
+    collapsedGroups.value = { ...collapsedGroups.value, [groupId]: !collapsedGroups.value[groupId] };
+}
+
+// --- Keyboard shortcut ("/" focuses search) -----------------------------
+
+function isEditableTarget(target) {
+    if (!target) return false;
+    const tag = target.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
+}
+
+function handleGlobalKeydown(event) {
+    if (event.key === '/' && !isEditableTarget(event.target)) {
+        event.preventDefault();
+        const input = window.document.getElementById('help-search-input');
+        input?.focus();
+    }
+}
+
+// --- Routing sync ------------------------------------------------------
+
+function syncFromRoute() {
+    const topic = route.query.topic;
+    const section = route.query.section;
+    if (topic) {
+        const slug = Array.isArray(topic) ? topic[0] : String(topic);
+        loadDocument(slug.replace(/\.md$/, ''), section ? String(section) : '');
+    } else {
+        document.value = null;
+        viewMode.value = 'home';
+    }
+}
+
+watch(() => [route.query.topic, route.query.section], () => {
+    if (viewMode.value !== 'search') syncFromRoute();
+});
 
 onMounted(async () => {
-    isLoadingIndex.value = true;
-    try {
-        const res = await apiClient.get('/api/help/index');
-        helpIndex.value = parseIndex(res.data);
-    } catch (e) {
-        console.error("Index load failed:", e);
-    } finally {
-        isLoadingIndex.value = false;
-    }
-
-    const topic = route.query.topic || getDefaultFilename(userUiLevel.value);
-    fetchTopic(topic, route.query.section);
+    await loadCatalog();
+    syncFromRoute();
+    window.addEventListener('keydown', handleGlobalKeydown);
 });
 
-watch(() => route.query.topic, (newTopic) => {
-    if (newTopic && newTopic !== currentTopic.value) {
-        fetchTopic(newTopic, route.query.section);
-    }
-});
-
-watch(searchQuery, (newVal) => {
-    if (!newVal && currentTopic.value === 'search') {
-        fetchTopic(getDefaultFilename(userUiLevel.value));
-    }
+onBeforeUnmount(() => {
+    window.removeEventListener('keydown', handleGlobalKeydown);
+    clearTimeout(searchTimer);
 });
 </script>
 
 <template>
-  <PageViewLayout title="Documentation & Help" :title-icon="IconBookOpen">
+  <PageViewLayout title="Help & Documentation" :title-icon="IconBookOpen" :show-sidebar="true">
     <template #sidebar>
-        <!-- User Context Info -->
-        <div class="px-3 mb-6">
-            <div class="p-4 bg-blue-50 dark:bg-blue-900/20 rounded-2xl border border-blue-100 dark:border-blue-800 shadow-sm transition-all hover:shadow-md">
-                <div class="flex items-center gap-2 mb-2">
-                    <IconInfo class="w-3.5 h-3.5 text-blue-500" />
-                    <p class="text-[10px] font-black uppercase tracking-widest text-blue-600 dark:text-blue-400">Your Perspective</p>
-                </div>
-                <div class="flex items-center justify-between gap-2">
-                    <p class="text-sm font-bold text-gray-800 dark:text-gray-100">
-                        Level {{ userUiLevel }} Access
-                    </p>
-                    <span v-if="authStore.isAdmin" class="text-[9px] bg-red-500 text-white px-2 py-0.5 rounded-full font-black uppercase tracking-tighter shadow-sm">Admin</span>
-                </div>
-            </div>
-        </div>
-
-        <!-- Search Bar -->
-        <div class="px-3 mb-6">
+        <!-- Search -->
+        <div class="px-2 mb-4">
             <div class="relative group">
-                <div class="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none">
+                <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
                     <IconMagnifyingGlass class="h-4 w-4 text-gray-400 group-focus-within:text-blue-500 transition-colors" />
                 </div>
-                <input 
-                    type="text" 
-                    v-model="searchQuery" 
-                    @keyup.enter="handleSearch"
-                    placeholder="Search documentation..."
-                    class="w-full bg-gray-100 dark:bg-gray-800 border-none rounded-2xl py-2.5 pl-10 pr-10 text-sm focus:ring-2 focus:ring-blue-500 transition-all shadow-inner"
+                <input
+                    id="help-search-input"
+                    v-model="searchQuery"
+                    @keyup.enter="runSearch"
+                    type="search"
+                    placeholder="Search documentation…"
+                    aria-label="Search documentation"
+                    class="w-full rounded-xl border border-border-main bg-bg-card py-2 pl-9 pr-9 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
-                <button v-if="searchQuery" @click="searchQuery = ''" class="absolute inset-y-0 right-0 pr-3.5 flex items-center group/btn">
-                    <IconXMark class="h-4 w-4 text-gray-400 group-hover/btn:text-red-500 transition-colors" />
+                <button
+                    v-if="searchQuery"
+                    type="button"
+                    @click="clearSearch"
+                    class="absolute inset-y-0 right-0 pr-3 flex items-center"
+                    title="Clear search"
+                >
+                    <IconXMark class="h-4 w-4 text-gray-400 hover:text-red-500 transition-colors" />
                 </button>
             </div>
         </div>
 
-        <!-- Topic List -->
-        <div class="grow overflow-y-auto px-1 custom-scrollbar">
-            <div v-if="isLoadingIndex" class="space-y-4 p-4 animate-pulse">
-                <div class="h-4 bg-gray-200 dark:bg-gray-700 rounded w-1/2"></div>
-                <div class="h-12 bg-gray-100 dark:bg-gray-800 rounded-xl"></div>
-                <div class="h-12 bg-gray-100 dark:bg-gray-800 rounded-xl"></div>
+        <!-- Filter -->
+        <div v-if="!isLoadingCatalog && groups.length" class="px-2 mb-3">
+            <input
+                v-model="sidebarFilter"
+                type="text"
+                placeholder="Filter topics…"
+                aria-label="Filter topics"
+                class="w-full rounded-xl border border-border-main bg-bg-card px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+        </div>
+
+        <!-- Catalog -->
+        <div class="grow overflow-y-auto custom-scrollbar px-1 pb-10">
+            <div v-if="isLoadingCatalog" class="space-y-3 p-3 animate-pulse">
+                <div class="h-8 bg-gray-200 dark:bg-gray-700 rounded-lg w-1/2"></div>
+                <div class="h-10 bg-gray-100 dark:bg-gray-800 rounded-xl"></div>
+                <div class="h-10 bg-gray-100 dark:bg-gray-800 rounded-xl"></div>
+                <div class="h-10 bg-gray-100 dark:bg-gray-800 rounded-xl"></div>
             </div>
-            
-            <div v-else class="space-y-6 pb-10">
-                <div v-for="section in filteredIndex" :key="section.title">
-                    <h4 class="px-4 text-[10px] font-black uppercase tracking-[0.25em] text-gray-400 dark:text-gray-500 mb-3">{{ section.title }}</h4>
-                    <div class="space-y-1.5 px-1">
-                        <button 
-                            v-for="item in section.items" 
-                            :key="item.title"
-                            @click="selectTopic(item)"
-                            class="w-full text-left px-3.5 py-3 rounded-xl transition-all group relative overflow-hidden flex flex-col gap-0.5 border border-transparent"
-                            :class="currentTopic === item.filename ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/20 border-blue-500' : 'text-gray-600 dark:text-gray-400 hover:bg-white dark:hover:bg-gray-800 hover:border-gray-200 dark:hover:border-gray-700 hover:shadow-sm'"
-                        >
-                            <div class="flex items-center justify-between">
-                                <span class="font-bold text-sm truncate">{{ item.title }}</span>
-                                <IconChevronRight class="w-3.5 h-3.5 opacity-0 group-hover:opacity-100 transition-all transform group-hover:translate-x-0.5" />
-                            </div>
-                            <p v-if="item.description" class="text-[10px] line-clamp-1 opacity-70 group-hover:opacity-100">{{ item.description }}</p>
-                        </button>
-                    </div>
-                </div>
+
+            <div v-else-if="catalogError" class="mx-2 p-3 rounded-xl bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-xs text-red-700 dark:text-red-300">
+                {{ catalogError }}
+                <button type="button" @click="loadCatalog" class="mt-2 block font-bold underline">Retry</button>
             </div>
+
+            <HelpSidebar
+                v-else
+                :groups="groups"
+                :active-slug="activeSlug"
+                :filter="sidebarFilter"
+                :collapsed-groups="collapsedGroups"
+                @select="selectTopic"
+                @home="goHome"
+                @toggle-group="toggleGroup"
+            />
         </div>
     </template>
 
     <template #main>
-        <div ref="mainContentAreaRef" class="h-full overflow-y-auto custom-scrollbar bg-white dark:bg-gray-900 selection:bg-blue-100 dark:selection:bg-blue-900">
-            <div class="max-w-4xl mx-auto px-6 py-12 md:px-12 lg:py-16">
-                <div v-if="isLoadingContent" class="flex flex-col items-center justify-center py-24">
-                    <IconAnimateSpin class="w-12 h-12 text-blue-500 animate-spin mb-4" />
-                    <p class="text-gray-500 font-medium tracking-widest uppercase text-xs">Retrieving Documentation</p>
+        <div class="h-full flex flex-col min-h-0 bg-bg-app">
+            <!-- Mobile toolbar -->
+            <div class="md:hidden shrink-0 flex items-center gap-2 px-3 py-2 border-b border-border-main bg-bg-card">
+                <button
+                    type="button"
+                    @click="mobileNavOpen = true"
+                    class="btn btn-secondary btn-xs h-8 text-[11px] font-bold"
+                >☰ Topics</button>
+                <div class="relative grow">
+                    <input
+                        v-model="searchQuery"
+                        @keyup.enter="runSearch"
+                        type="search"
+                        placeholder="Search documentation…"
+                        aria-label="Search documentation"
+                        class="w-full rounded-lg border border-border-main bg-bg-card py-1.5 pl-3 pr-3 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
                 </div>
-                <article v-else class="prose prose-blue dark:prose-invert max-w-none 
-                    prose-headings:font-black prose-headings:tracking-tight
-                    prose-h1:text-5xl prose-h1:mb-10 prose-h1:pb-8 prose-h1:border-b-2 dark:prose-h1:border-gray-800
-                    prose-h2:text-2xl prose-h2:mt-16 prose-h2:mb-8 prose-h2:pb-2 prose-h2:border-b dark:prose-h2:border-gray-800
-                    prose-h3:text-xl prose-h3:mt-10 prose-h3:mb-6
-                    prose-a:text-blue-600 dark:prose-a:text-blue-400 prose-a:no-underline hover:prose-a:underline
-                    prose-pre:bg-gray-950 prose-pre:border prose-pre:border-gray-800 prose-pre:rounded-2xl prose-pre:shadow-2xl prose-pre:p-6
-                    prose-img:rounded-3xl prose-img:shadow-2xl prose-img:border dark:prose-img:border-gray-800
-                    prose-code:text-blue-600 dark:prose-code:text-blue-400 prose-code:bg-blue-50 dark:prose-code:bg-blue-900/30 prose-code:px-1.5 prose-code:py-0.5 prose-code:rounded-md prose-code:font-mono prose-code:before:content-[''] prose-code:after:content-['']
-                    animate-fade-in">
-                    <div v-html="helpContentHtml"></div>
-                </article>
+            </div>
 
-                <!-- Footer -->
-                <div class="mt-24 pt-10 border-t dark:border-gray-800 flex flex-col sm:flex-row justify-between items-center gap-6 text-[10px] font-black uppercase tracking-[0.25em] text-gray-400">
-                    <p>© ParisNeo 2025 · Core System Docs</p>
-                    <div class="flex gap-8">
-                        <a href="https://github.com/ParisNeo/lollms" target="_blank" class="hover:text-blue-500 transition-all flex items-center gap-2 group">GitHub</a>
-                        <a href="https://discord.gg/Mub9p6XF" target="_blank" class="hover:text-blue-500 transition-all flex items-center gap-2 group">Discord</a>
+            <!-- Mobile navigation drawer -->
+            <div v-if="mobileNavOpen" class="md:hidden fixed inset-0 z-40 flex">
+                <div class="absolute inset-0 bg-black/40" @click="mobileNavOpen = false"></div>
+                <nav class="relative w-72 max-w-[85vw] h-full bg-bg-card border-r border-border-main overflow-y-auto custom-scrollbar p-3">
+                    <div class="flex items-center justify-between mb-3">
+                        <span class="text-xs font-black uppercase tracking-widest text-gray-500">Documentation</span>
+                        <button type="button" @click="mobileNavOpen = false" class="btn btn-secondary btn-xs h-7">
+                            <IconXMark class="w-3.5 h-3.5" />
+                        </button>
                     </div>
+                    <HelpSidebar
+                        :groups="groups"
+                        :active-slug="activeSlug"
+                        :filter="sidebarFilter"
+                        :collapsed-groups="collapsedGroups"
+                        @select="selectTopic"
+                        @home="goHome"
+                        @toggle-group="toggleGroup"
+                    />
+                </nav>
+            </div>
+
+            <!-- Content -->
+            <div class="grow min-h-0 flex">
+                <!-- Document loading -->
+                <div v-if="isLoadingDocument" class="grow flex flex-col items-center justify-center py-24">
+                    <IconAnimateSpin class="w-10 h-10 text-blue-500 animate-spin mb-3" />
+                    <p class="text-xs font-black uppercase tracking-widest text-gray-400">Loading documentation…</p>
+                </div>
+
+                <!-- Search results -->
+                <div v-else-if="viewMode === 'search'" class="grow overflow-y-auto custom-scrollbar">
+                    <HelpSearchResults
+                        :query="searchQuery"
+                        :hits="searchResults?.hits || []"
+                        :total="searchResults?.total || 0"
+                        :loading="isSearching"
+                        :error="searchError"
+                        @select="selectSearchHit"
+                        @back="clearSearch"
+                    />
+                </div>
+
+                <!-- Document error -->
+                <div v-else-if="documentError" class="grow flex items-center justify-center p-6">
+                    <div class="max-w-md w-full p-6 rounded-2xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 text-center">
+                        <h2 class="text-lg font-black text-red-700 dark:text-red-300">Could not load this topic</h2>
+                        <p class="mt-1 text-sm text-red-600 dark:text-red-300">{{ documentError }}</p>
+                        <button type="button" @click="goHome" class="btn btn-primary btn-xs mt-4 h-8 text-[11px] font-bold">
+                            Back to documentation
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Article -->
+                <HelpArticle
+                    v-else-if="document && viewMode === 'article'"
+                    :document="document"
+                    :initial-anchor="pendingAnchor"
+                    :key="`${document.slug}-${pendingAnchor}`"
+                    class="grow"
+                    @navigate="handleNavigate"
+                    @back="goHome"
+                />
+
+                <!-- Landing -->
+                <div v-else class="grow overflow-y-auto custom-scrollbar">
+                    <HelpLanding
+                        :groups="groups"
+                        v-model:query="searchQuery"
+                        :is-admin="isAdmin"
+                        @select="selectTopic"
+                        @submit-search="runSearch"
+                    />
                 </div>
             </div>
         </div>
@@ -309,13 +381,6 @@ watch(searchQuery, (newVal) => {
 <style scoped>
 @reference "tailwindcss";
 
-.animate-fade-in {
-    animation: fadeIn 0.5s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-}
-@keyframes fadeIn {
-    from { opacity: 0; transform: translateY(15px); }
-    to { opacity: 1; transform: translateY(0); }
-}
 .custom-scrollbar::-webkit-scrollbar { width: 5px; }
-.custom-scrollbar::-webkit-scrollbar-thumb { @apply bg-gray-200 dark:bg-gray-700 rounded-full; }
+.custom-scrollbar::-webkit-scrollbar-thumb { @apply bg-gray-300 dark:bg-gray-600 rounded-full; }
 </style>

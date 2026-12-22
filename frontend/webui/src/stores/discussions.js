@@ -820,10 +820,11 @@ export const useDiscussionsStore = defineStore('discussions', () => {
                             const entry = discussions.value[discussion_id];
                             return entry?.discussion_metadata?.app_project_kind === 'app';
                         })();
+                        // Announce the end of the turn, but never refetch the whole
+                        // transcript: the streamed message is already current, and a
+                        // bulk reload flickers the view on every turn and on errors.
                         if (isAppDiscussion) {
                             emit('app:generation-finished', { discussion_id });
-                        } else if (typeof getActions().refreshActiveDiscussionMessages === 'function') {
-                            getActions().refreshActiveDiscussionMessages();
                         }
                     }
                 }

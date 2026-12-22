@@ -72,10 +72,32 @@ const selectedTypeDescriptor = computed(() => {
     }) || null;
 });
 
+// All runnable commands for this binding: the binding-scope ``commands:`` and
+// the profile-scope ``profile_commands:`` (documented peer block in
+// description.yaml, invoked as binding.<name>(profile=..., **params)). The
+// backend tags each entry with ``scope``.
+const allCommands = computed(() => {
+    const desc = selectedTypeDescriptor.value;
+    if (!desc) return [];
+    return [
+        ...(Array.isArray(desc.commands) ? desc.commands : []).map(c => ({ ...c, scope: c.scope || 'binding' })),
+        ...(Array.isArray(desc.profile_commands) ? desc.profile_commands : []).map(c => ({ ...c, scope: c.scope || 'profile' })),
+    ];
+});
+
+// Profiles of THIS binding (alias + title) used to drive profile-scoped commands.
+const bindingProfiles = computed(() => {
+    const ma = props.binding.model_aliases || {};
+    return Object.entries(ma).map(([alias, p]) => ({
+        alias,
+        title: (p && (p.title || p.model_name)) || alias,
+    }));
+});
+const selectedProfileAlias = ref(null);
+
 const hasCommands = computed(() => {
     if (!cfg.value.supportsCommands) return false;
-    const desc = selectedTypeDescriptor.value;
-    return !!(desc && Array.isArray(desc.commands) && desc.commands.length > 0);
+    return allCommands.value.length > 0;
 });
 
 const hasZoo = computed(() => {
@@ -204,9 +226,8 @@ function openDrawer(tab = 'settings') {
     // closeDrawer and on unmount).
     window.addEventListener('keydown', _handleModalEscape);
     if (hasCommands.value) {
-        const desc = selectedTypeDescriptor.value;
         const params = {};
-        (desc.commands || []).forEach(cmd => {
+        allCommands.value.forEach(cmd => {
             params[cmd.name] = {};
             (cmd.parameters || []).forEach(p => {
                 params[cmd.name][p.name] = p.default !== undefined ? p.default : '';
@@ -296,7 +317,10 @@ async function executeCommand(cmd) {
     try {
         const fn = adminStore[actions.value.executeCommand];
         if (typeof fn !== 'function') throw new Error('Command executor not available');
-        const taskInfo = await fn.call(adminStore, props.binding.id, cmd.name, commandParams.value[cmd.name] || {});
+        // Profile-scoped commands receive the selected profile alias; the backend
+        // assembles the full profile dict and passes it as ``profile=``.
+        const profileAlias = cmd.scope === 'profile' ? selectedProfileAlias.value : null;
+        const taskInfo = await fn.call(adminStore, props.binding.id, cmd.name, commandParams.value[cmd.name] || {}, profileAlias);
         if (taskInfo?.id) {
             currentCommandTaskId.value = taskInfo.id;
             tasksStore.addTask(taskInfo);
@@ -666,13 +690,22 @@ function openAndSelectTab(tab) {
 
                         <!-- Commands Tab -->
                         <div v-else-if="drawerTab === 'commands' && hasCommands" class="space-y-4">
-                            <div v-for="cmd in (selectedTypeDescriptor?.commands || [])" :key="cmd.name" class="p-4 bg-gray-50 dark:bg-gray-800/60 rounded-2xl border dark:border-gray-700">
+                            <!-- Profile selector for profile-scoped commands (profile_commands:) -->
+                            <div v-if="allCommands.some(c => c.scope === 'profile') && bindingProfiles.length" class="flex items-center gap-2 p-3 bg-indigo-50 dark:bg-indigo-900/20 rounded-xl border border-indigo-200 dark:border-indigo-800">
+                                <span class="text-[11px] font-bold uppercase text-indigo-600 dark:text-indigo-300">Profile</span>
+                                <select v-model="selectedProfileAlias" class="text-xs px-2 py-1 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-gray-800">
+                                    <option :value="null">Default profile</option>
+                                    <option v-for="p in bindingProfiles" :key="p.alias" :value="p.alias">{{ p.title }}</option>
+                                </select>
+                            </div>
+                            <div v-for="cmd in allCommands" :key="cmd.name + ':' + (cmd.scope || 'binding')" class="p-4 bg-gray-50 dark:bg-gray-800/60 rounded-2xl border dark:border-gray-700">
                                 <div class="flex items-start justify-between gap-3 mb-2">
                                     <div class="min-w-0">
                                         <h5 class="font-bold text-sm text-gray-900 dark:text-white flex items-center gap-2">
                                             <IconTerminal class="w-4 h-4 text-blue-500" />
                                             <span>{{ cmd.title || cmd.name }}</span>
                                             <code class="text-[10px] px-1.5 py-0.5 rounded bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300">{{ cmd.name }}</code>
+                                            <span v-if="cmd.scope === 'profile'" class="text-[9px] px-1.5 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 font-bold uppercase">Profile</span>
                                         </h5>
                                         <p v-if="cmd.description" class="text-xs text-gray-500 mt-0.5">{{ cmd.description }}</p>
                                     </div>
@@ -788,6 +821,30 @@ function openAndSelectTab(tab) {
                                         <IconCheckCircle class="w-3.5 h-3.5" />
                                         <span>Command Finished</span>
                                     </h6>
+                                    <!-- Rich outputs envelope (outputs[]): audio/image/table/options/text/url/... -->
+                                    <div v-if="Array.isArray(activeCommandResult?.outputs) && activeCommandResult.outputs.length" class="space-y-2 mb-2">
+                                        <template v-for="(out, oi) in activeCommandResult.outputs" :key="oi">
+                                            <div v-if="out.type === 'text' || out.type === 'markdown'" class="text-xs text-gray-800 dark:text-gray-200">
+                                                <span v-if="out.title" class="font-bold block mb-0.5">{{ out.title }}</span>
+                                                <div class="whitespace-pre-wrap">{{ out.text || out.markdown }}</div>
+                                            </div>
+                                            <audio v-else-if="out.type === 'audio'" class="w-full" controls :src="out.src || out.path"></audio>
+                                            <div v-else-if="out.type === 'image'" class="text-xs">
+                                                <img :src="out.src || out.path" :alt="out.label || 'output'" class="max-w-full rounded-lg" />
+                                            </div>
+                                            <div v-else-if="out.type === 'url' || out.type === 'link'" class="text-xs">
+                                                <a :href="out.url || out.href" target="_blank" rel="noopener" class="text-blue-600 underline break-all">{{ out.label || out.text || out.url || out.href }}</a>
+                                            </div>
+                                            <div v-else-if="out.type === 'options'" class="text-xs">
+                                                <span class="font-bold">{{ out.label || out.name }}:</span>
+                                                <span class="ml-1">{{ (out.options || []).map(o => o.label || o.value || o).join(', ') }}</span>
+                                            </div>
+                                            <div v-else-if="out.type === 'file' || out.type === 'path'" class="text-xs">
+                                                <span class="font-bold">{{ out.label || 'File' }}:</span> <code class="break-all">{{ out.path }}</code>
+                                            </div>
+                                            <div v-else class="text-xs"><JsonRenderer :json="out" /></div>
+                                        </template>
+                                    </div>
                                     <div v-if="typeof activeCommandResult === 'object'">
                                         <JsonRenderer :json="activeCommandResult" />
                                     </div>

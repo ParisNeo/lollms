@@ -109,15 +109,14 @@ export function useDiscussionDataZones(state, stores, getActions) {
     }
 
     function applyDataZonesPayload(discussionId, data) {
-        console.log('[LOLLMS_DEBUG][applyDataZones]', JSON.stringify({ discussionId, incomingRag: data?.rag_datastore_ids, prevRag: discussions.value[discussionId]?.rag_datastore_ids }));
         const preservedRagIds = discussions.value[discussionId]?.rag_datastore_ids;
         const preservedTools = discussions.value[discussionId]?.active_tools;
 
         if (discussions.value[discussionId]) {
-            discussions.value[discussionId] = {
-                ...discussions.value[discussionId],
-                ...data
-            };
+            // Mutate the existing entry in place instead of replacing it: a
+            // fresh object re-triggers every watcher on this discussion (and any
+            // devtools/extension observer) on each zone sync.
+            Object.assign(discussions.value[discussionId], data);
 
             if (data.rag_datastore_ids == null && preservedRagIds !== undefined) {
                 discussions.value[discussionId].rag_datastore_ids = preservedRagIds;
@@ -370,8 +369,6 @@ export function useDiscussionDataZones(state, stores, getActions) {
                 if (prev && !sig && !isLegitimateClear(id)) {
                     const entry = state.discussions.value?.[id];
                     const restored = prev.split(',');
-                    console.warn(`[LOLLMS_DEBUG][rag-wipe] discussion ${id} lost rag_datastore_ids (${prev} -> empty) without a user clear; restoring.`);
-                    console.trace('[LOLLMS_DEBUG][rag-wipe] stack');
                     if (entry) entry.rag_datastore_ids = restored;
                     lastKnownRagSignature.set(id, prev);
                     continue;
@@ -399,7 +396,6 @@ export function useDiscussionDataZones(state, stores, getActions) {
         try {
             const response = await apiClient.put(`/api/discussions/${discussionId}/rag_datastore`, { rag_datastore_ids: ragDatastoreIds });
             const updatedDiscussionInfo = response.data;
-            console.log('[LOLLMS_DEBUG][updateRagStores]', JSON.stringify({ discussionId, sent: ragDatastoreIds, returned: updatedDiscussionInfo?.rag_datastore_ids }));
             if (state.discussions.value[discussionId]) {
                 state.discussions.value[discussionId].rag_datastore_ids = updatedDiscussionInfo.rag_datastore_ids;
             }

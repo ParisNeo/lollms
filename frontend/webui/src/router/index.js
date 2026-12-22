@@ -48,9 +48,45 @@ const routes = [
     meta: { requiresAuth: true }
   },
   {
+    path: '/u/:username',
+    name: 'SocialProfile',
+    component: () => import('../views/SocialProfileView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
     path: '/friends',
     name: 'Friends',
     component: () => import('../views/FriendsView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/explore',
+    name: 'Explore',
+    component: () => import('../views/ExploreView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/notifications',
+    name: 'Notifications',
+    component: () => import('../views/NotificationsView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/bookmarks',
+    name: 'Bookmarks',
+    component: () => import('../views/BookmarksView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/posts/:id',
+    name: 'PostDetail',
+    component: () => import('../views/PostDetailView.vue'),
+    meta: { requiresAuth: true }
+  },
+  {
+    path: '/hashtag/:tag',
+    name: 'Hashtag',
+    component: () => import('../views/HashtagView.vue'),
     meta: { requiresAuth: true }
   },
   {

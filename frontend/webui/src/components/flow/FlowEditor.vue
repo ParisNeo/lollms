@@ -32,15 +32,21 @@ const isAdmin = computed(() => authStore.isAdmin);
 
 // --- Palette Grouping ---
 const collapsedGroups = ref({});
+const paletteSearch = ref('');
 
 const groupedNodeTypes = computed(() => {
+    const query = paletteSearch.value.trim().toLowerCase();
     const groups = {};
     flowStore.nodeDefinitions.forEach(def => {
+        if (query) {
+            const haystack = `${def.label} ${def.name} ${def.description || ''}`.toLowerCase();
+            if (!haystack.includes(query)) return;
+        }
         const cat = def.category || "General";
         if (!groups[cat]) groups[cat] = [];
         groups[cat].push({
             ...def,
-            type: def.name, 
+            type: def.name,
             color: def.color || "bg-gray-100 border-gray-500",
         });
     });
@@ -49,6 +55,31 @@ const groupedNodeTypes = computed(() => {
         acc[key] = groups[key].sort((a, b) => a.label.localeCompare(b.label));
         return acc;
     }, {});
+});
+
+const zoomPercent = computed(() => Math.round(scale.value * 100));
+
+function zoomBy(delta) {
+    scale.value = Math.min(Math.max(0.2, scale.value + delta), 3);
+}
+
+function resetView() {
+    scale.value = 1;
+    pan.value = { x: 0, y: 0 };
+}
+
+/** Candidate targets the `loop` node can re-run (any graph node but itself). */
+function loopTargetCandidates(nodeId) {
+    return nodes.value
+        .filter(n => n.id !== nodeId)
+        .map(n => ({ id: n.id, label: n.label || n.type }));
+}
+
+/** Datastores visible to the user (owned + shared) for `datastore` ports. */
+const datastoreOptions = computed(() => {
+    const owned = (dataStore.ownedDataStores || []).map(ds => ({ id: ds.id, name: ds.name }));
+    const shared = (dataStore.sharedDataStores || []).map(ds => ({ id: ds.id, name: `${ds.name} (shared)` }));
+    return [...owned, ...shared];
 });
 
 watch(() => props.flow, (newFlow) => {
@@ -187,11 +218,22 @@ defineExpose({ openRunner: () => showRunnerModal.value = true });
         <!-- Palette (Grouped) -->
         <div class="w-64 bg-white dark:bg-gray-800 border-r dark:border-gray-700 flex flex-col z-10 shrink-0">
             <div class="p-3 border-b dark:border-gray-700 flex justify-between items-center bg-gray-50/50 dark:bg-gray-900/30">
-                <span class="font-black text-[10px] uppercase text-gray-500 tracking-widest">Logic Nodes</span>
-                <button @click="showTutorial = true" class="text-blue-500 hover:text-blue-600"><IconInfo class="w-4 h-4"/></button>
+                <span class="font-black text-[10px] uppercase text-gray-500 tracking-widest">Node Palette</span>
+                <button @click="showTutorial = true" class="text-blue-500 hover:text-blue-600" title="About nodes"><IconInfo class="w-4 h-4"/></button>
             </div>
-            
+            <div class="px-2 pt-2 pb-1 shrink-0">
+                <input
+                    v-model="paletteSearch"
+                    type="text"
+                    placeholder="Filter nodes..."
+                    class="input-field-sm w-full text-xs"
+                />
+            </div>
+
             <div class="grow overflow-y-auto custom-scrollbar">
+                <div v-if="Object.keys(groupedNodeTypes).length === 0" class="p-4 text-center text-[11px] text-gray-400">
+                    No nodes match "{{ paletteSearch }}".
+                </div>
                 <div v-for="(groupItems, category) in groupedNodeTypes" :key="category" class="border-b dark:border-gray-700 last:border-0">
                     <button @click="collapsedGroups[category] = !collapsedGroups[category]" 
                             class="w-full flex items-center justify-between p-3 hover:bg-gray-100 dark:hover:bg-gray-700/50 transition-colors group">
@@ -225,6 +267,13 @@ defineExpose({ openRunner: () => showRunnerModal.value = true });
 
         <!-- Canvas -->
         <div class="grow relative bg-gray-100 dark:bg-gray-950 flow-canvas overflow-hidden cursor-grab active:cursor-grabbing pattern-grid" @mousedown="onMouseDown" @mousemove="onMouseMove" @mouseup="onMouseUp" @wheel="onWheel">
+            <!-- Zoom controls -->
+            <div class="absolute bottom-4 right-4 z-20 flex items-center gap-1 bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-lg border dark:border-gray-700 shadow px-1 py-0.5">
+                <button class="px-2 py-1 text-xs hover:bg-gray-100 dark:hover:bg-gray-700 rounded" title="Zoom out" @click.stop="zoomBy(-0.1)">−</button>
+                <button class="px-2 py-1 text-[11px] font-mono hover:bg-gray-100 dark:hover:bg-gray-700 rounded min-w-[48px]" title="Reset view" @click.stop="resetView">{{ zoomPercent }}%</button>
+                <button class="px-2 py-1 text-xs hover:bg-gray-100 dark:hover:bg-gray-700 rounded" title="Zoom in" @click.stop="zoomBy(0.1)">+</button>
+            </div>
+
             <div class="transform-origin-0-0 w-full h-full" :style="{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})` }">
                 <svg class="absolute top-0 left-0 overflow-visible pointer-events-none w-full h-full" style="width:1px;height:1px"><g><path v-for="(c,i) in connections" :key="c.id" :d="getPathD(c)" class="stroke-gray-400 dark:stroke-gray-500 stroke-[3px] fill-none pointer-events-auto hover:stroke-blue-500" @click.stop="deleteConnection(i)" /><path v-if="isLinking" :d="activeLinkPath" class="stroke-blue-400 stroke-[3px] fill-none" stroke-dasharray="5,5" /></g></svg>
                 
@@ -235,7 +284,15 @@ defineExpose({ openRunner: () => showRunnerModal.value = true });
                             <div class="w-3.5 h-3.5 rounded-full border-2 border-white dark:border-gray-800 absolute -left-[17px] top-1/2 -translate-y-1/2 cursor-crosshair hover:scale-125 shadow-sm" :class="getTypeColor(getNodeInputType(n.type, i))" @mousedown.stop="startLink($event, n.id, i, 'input')" @mouseup.stop="endLink($event, n.id, i, 'input')"></div>
                             <span class="text-[10px] text-gray-500 ml-1 truncate flex-1 select-none">{{ i }}</span>
                             <template v-if="!isInputConnected(n.id, i)">
-                                <select v-if="getNodeInputType(n.type, i) === 'model_selection'" v-model="n.data[i]" class="ml-auto w-24 h-5 text-[9px] border rounded bg-gray-50 dark:bg-gray-900" @mousedown.stop><optgroup v-for="group in dataStore.availableLLMModelsGrouped" :key="group.label" :label="group.label"><option v-for="item in group.items" :key="item.id" :value="item.id">{{ item.name }}</option></optgroup></select>
+                                <select v-if="n.type === 'loop' && i === 'target_node_id'" v-model="n.data[i]" class="ml-auto w-24 h-5 text-[9px] border rounded bg-gray-50 dark:bg-gray-900" @mousedown.stop>
+                                    <option value="">Pick a node...</option>
+                                    <option v-for="cand in loopTargetCandidates(n.id)" :key="cand.id" :value="cand.id">{{ cand.label }}</option>
+                                </select>
+                                <select v-else-if="getNodeInputType(n.type, i) === 'model_selection'" v-model="n.data[i]" class="ml-auto w-24 h-5 text-[9px] border rounded bg-gray-50 dark:bg-gray-900" @mousedown.stop><optgroup v-for="group in dataStore.availableLLMModelsGrouped" :key="group.label" :label="group.label"><option v-for="item in group.items" :key="item.id" :value="item.id">{{ item.name }}</option></optgroup></select>
+                                <select v-else-if="getNodeInputType(n.type, i) === 'datastore'" v-model="n.data[i]" class="ml-auto w-24 h-5 text-[9px] border rounded bg-gray-50 dark:bg-gray-900" @mousedown.stop>
+                                    <option value="">Pick a store...</option>
+                                    <option v-for="ds in datastoreOptions" :key="ds.id" :value="ds.name">{{ ds.name }}</option>
+                                </select>
                                 <input v-else-if="getNodeInputType(n.type, i) === 'boolean'" type="checkbox" v-model="n.data[i]" class="ml-auto w-4 h-4" @mousedown.stop />
                                 <input v-else-if="getNodeInputType(n.type, i) === 'int' || getNodeInputType(n.type, i) === 'float'" type="number" v-model.number="n.data[i]" class="ml-auto w-16 h-5 text-[9px] border rounded px-1 bg-gray-50 dark:bg-gray-900" @mousedown.stop />
                                 <input v-else v-model="n.data[i]" class="ml-auto w-20 h-5 text-[9px] border rounded px-1 bg-gray-50 dark:bg-gray-900" @mousedown.stop />

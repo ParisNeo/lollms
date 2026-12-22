@@ -279,9 +279,12 @@ export const useAuthStore = defineStore('auth', () => {
                     break;
                 case 'new_post':
                     getSocialStore().then(s => s.handleNewPost(data.data));
-                    if (user.value && data.data.author && data.data.author.id !== user.value.id) {
-                        uiStore.addNotification(`📢 New post by @${data.data.author.username}`, 'info', 4000);
-                    }
+                    break;
+                case 'social_notification':
+                    getSocialStore().then(s => {
+                        s.unreadNotifications = (s.unreadNotifications || 0) + 1;
+                        s.notifications = [data.data, ...(s.notifications || [])];
+                    });
                     break;
                 case 'post_deleted':
                     getSocialStore().then(s => {
@@ -617,7 +620,8 @@ export const useAuthStore = defineStore('auth', () => {
             loadingMessage.value = 'Connecting with friends...';
             await Promise.allSettled([
                 socialStore.fetchFriends(),
-                socialStore.fetchConversations()
+                socialStore.fetchConversations(),
+                socialStore.fetchUnreadNotificationCount(),
             ]);
 
             loadingProgress.value = 95;

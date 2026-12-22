@@ -1,196 +1,223 @@
+
 # backend/routers/help.py
+"""Help & documentation API.
+
+Exposes the markdown documentation as a structured catalog (grouped topics),
+per-topic documents with a table of contents, and ranked full-text search.
+Legacy endpoints (``/index``, ``/topic``, ``/keywords``) are preserved so
+in-app consumers such as the Apps Studio guide drawer keep working.
+
+The Help page is reachable without signing in. Public endpoints therefore use
+an *optional* identity: an anonymous visitor sees the user-facing docs, a
+signed-in administrator additionally sees the administration group.
+"""
+from __future__ import annotations
+
 import os
-import re
-from pathlib import Path
-from typing import List, Dict
+from typing import Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError
 
-from backend.models import UserAuthDetails
-from backend.session import get_current_active_user
+from backend import help_service
 from backend.config import PROJECT_ROOT
+from backend.db import get_db
+from backend.models import UserAuthDetails
+from backend.session import get_current_db_user_from_token
+
+# Help content is public: the scheme must not raise when no bearer token is
+# supplied, otherwise an anonymous visitor gets a 401 before our handler runs.
+_optional_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/token", auto_error=False)
 
 help_router = APIRouter(prefix="/api/help", tags=["Help & Documentation"])
 
 # Robust path resolution
 HELP_DOCS_DIR = (PROJECT_ROOT / "docs" / "markdown" / "help").resolve()
 HELP_INDEX_FILE = HELP_DOCS_DIR / "help_index.md"
-ADMIN_HELP_FILE = HELP_DOCS_DIR / "admin_specific_help.md"
 
-# --- DEFAULT CONTENT FOR BOOTSTRAPPING ---
-DEFAULT_HELP_CONTENT = {
-    "help_index.md": """# LoLLMs Help Center
-Welcome to the Documentation Portal. LoLLMs is a multi-modal AI orchestration platform.
+# Last-resort content written only when the documentation directory is missing
+# entirely (e.g. a stripped deployment). The real docs live in the repository.
+_FALLBACK_QUICK_START = """---
+title: Quick start
+summary: Get from zero to your first conversation in a minute.
+group: getting-started
+order: 1
+audience: beginner
+---
+# Quick start
 
-###  Getting Started
-*   [**Beginner's Guide**](level_0_beginner.md) - The basics of chatting and basic settings.
-*   [**Understanding Personalities**](level_0_beginner.md#personalities) - How to use AI personas.
+Welcome to **LoLLMs** - a self-hosted, multi-modal AI platform.
 
-###  Apps Studio
-*   [**Apps Studio - Complete Guide**](apps_studio_guide.md) - Build apps with AI: templates, backend, AI powers, vision, multiplayer, export and publishing.
+1. Open a new chat from the sidebar (**+**).
+2. Type your message and press **Enter**.
+3. Switch the AI's behaviour by picking a **personality** in the header.
+4. Open **Settings** to choose a model binding, theme and UI level.
 
-###  Core Features
-*   [**Intermediate Guide**](level_2_intermediate.md) - RAG (Data Stores), Image Generation, and Social.
-
-###  Power Usage
-*   [**Expert Guide**](level_4_expert.md) - For developers. Bindings, Models, and APIs.
-
-###  Administration
-*   [**Administrator Guide**](admin_specific_help.md) - Server management and security.
-""",
-    "level_0_beginner.md": """# Beginner's Guide to LoLLMs
-Welcome! This guide covers the basics.
-## 1. The Main Chat
-Type your questions at the bottom. Click the square icon to stop generation.
-## 2. Personalities
-Click the personality name in the top header to change behavior.
-""",
-    "level_2_intermediate.md": """# Intermediate Guide
-## 1. Data Stores (RAG)
-Go to **Data Stores** to upload PDFs. Then 'Mount' the store in your chat.
-## 2. Image Generation
-Ask the AI to "Draw a picture of..." if a TTI engine is configured.
-""",
-    "level_4_expert.md": """# Expert & Developer Guide
-## 1. Managing Bindings
-Increase Context Size in Settings > Bindings to remember longer chats.
-## 2. API Access
-LoLLMs is OpenAI-compatible. Use your API Key at `http://[IP]:9642/v1`.
-""",
-    "apps_studio_guide.md": """# Apps Studio - Complete Guide
-
-Apps Studio turns a plain-language description into a real multi-file web app: live
-preview, SQLite backend, AI powers (text, vision, image, speech, RAG), multiplayer,
-and one-click export. You chat with the Companion and it writes the code.
-
-## 1. Create your first app
-Click + in the left panel, pick a Foundation (template), tick build Features, and confirm.
-The app opens in Companion + UI (chat on the left, live app on the right).
-
-## 2. The workspace
-Top bar: Companion, Open App, Export, Share, Test, Full Page, Publish, Refresh, ? Guide.
-Panes: Editor, Preview, Companion, Companion + UI.
-
-## 3. Backend: app.backend.json + appDB
-Declare tables in app.backend.json, then use window.appDB:
-  appDB.me(), appDB.table('notes').list()/create()/update()/remove(), appDB.query(sql)
-scope: \"user\" (private per viewer) or \"shared\" (one dataset, rows carry created_by).
-auth: \"required\" = the app needs its own accounts (studio uses appDB.me(); exports ship login).
-
-## 4. Platform powers (window.lollmsPowers)
-text, vision (images / webcam frames), image, speech, transcribe, rag, video, music.
-Live vision: getUserMedia -> canvas.toDataURL -> lollmsPowers.vision(prompt, { images: [frame] }).
-visionStream(prompt, options, onDelta) streams tokens where supported.
-
-## 5. Multiplayer
-WebSocket /api/apps-studio/rt/OWNER/SLUG/ws?room=ID - server sets identity in each frame.
-
-## 6. Publishing and sharing
-Publish adds the app to the app menu; Share (owner) grants a friend read-only use with
-per-viewer data; Zoo apps are usable by all but editable by admins only.
-
-## 7. Export
-Targets: FastAPI (default), Node.js, PHP, WordPress plugin. Every export runs without
-LoLLMs and keeps the window.appDB contract. Set LOLLMS_URL/LOLLMS_TOKEN to proxy AI powers.
-\"auth\": \"required\" makes FastAPI/Node/PHP ship a built-in register/login system;
-WordPress uses native WP users.
-
-## 8. Troubleshooting
-Blank preview -> ask the Companion to read the console or click Refresh.
-Power disabled -> enable it in the app's Design/Settings tab.
-Vision rejected -> bind a vision-capable model.
-Export has no model powers -> set LOLLMS_URL and LOLLMS_TOKEN.
-""",
-    "admin_specific_help.md": """# Administrator Guide
-## 1. Dashboard
-Monitor hardware usage and terminate processes directly.
-## 2. Security
-Enable HTTPS in **Settings > Server Settings**.
+The full documentation could not be found on this server. If you run the
+source checkout, the guides live under `docs/markdown/help/`.
 """
-}
 
-def ensure_help_files():
-    """Bootstraps the help directory if files are missing."""
-    if not HELP_DOCS_DIR.exists():
-        HELP_DOCS_DIR.mkdir(parents=True, exist_ok=True)
-    for filename, content in DEFAULT_HELP_CONTENT.items():
-        file_path = HELP_DOCS_DIR / filename
-        if not file_path.exists():
-            file_path.write_text(content, encoding="utf-8")
-            print(f"INFO [Help]: Bootstrapped {filename}")
+
+def ensure_help_files() -> None:
+    """Bootstraps the help directory only when it is completely missing."""
+    if HELP_DOCS_DIR.exists():
+        return
+    HELP_DOCS_DIR.mkdir(parents=True, exist_ok=True)
+    (HELP_DOCS_DIR / "quick-start.md").write_text(_FALLBACK_QUICK_START, encoding="utf-8")
+    print("INFO [Help]: Documentation directory was missing; wrote a minimal quick-start guide.")
+
 
 ensure_help_files()
 
-def _get_markdown_content(file_path: Path) -> str:
-    if not file_path.is_file():
+
+def _get_markdown_content(file_path: os.PathLike | str) -> str:
+    path = os.fspath(file_path)
+    if not os.path.isfile(path):
         return ""
     try:
-        return file_path.read_text(encoding="utf-8")
-    except Exception as e:
-        print(f"ERROR [Help]: Failed to read {file_path}: {e}")
-        return f"Error reading help file: {str(e)}"
+        with open(path, "r", encoding="utf-8-sig") as handle:
+            return handle.read()
+    except OSError as e:
+        print(f"ERROR [Help]: Failed to read {path}: {e}")
+        return ""
+
+
+async def get_optional_user(
+    token: Optional[str] = Depends(_optional_oauth2_scheme),
+) -> Optional[UserAuthDetails]:
+    """Resolve the caller when a valid token is supplied; ``None`` otherwise.
+
+    Help content is public, so an invalid or expired token must degrade to
+    anonymous access rather than turn the page into a 401 error. The database
+    session is only opened when a token is actually present, keeping anonymous
+    documentation requests free of database work (important on the docs page,
+    which is reachable before sign-in and even during maintenance mode).
+    """
+    if not token:
+        return None
+
+    db_generator = None
+    try:
+        from backend.account_types import is_interactive
+        db_generator = get_db()
+        db = next(db_generator)
+        db_user = get_current_db_user_from_token(token=token, db=db)
+        if not db_user or not db_user.is_active or not is_interactive(getattr(db_user, "account_type", "human")):
+            return None
+        return UserAuthDetails.model_validate(db_user)
+    except (HTTPException, JWTError, ValueError):
+        return None
+    except Exception as exc:  # pragma: no cover - defensive, never break public help
+        print(f"WARN [Help]: optional auth resolution failed: {exc}")
+        return None
+    finally:
+        if db_generator is not None:
+            try:
+                db_generator.close()
+            except Exception:
+                pass
+
+
+def _is_admin(user: Optional[UserAuthDetails]) -> bool:
+    return bool(user and getattr(user, "is_admin", False))
+
 
 @help_router.get("/keywords", response_model=List[Dict[str, str]])
 async def get_data_zone_keywords():
+    """Placeholders understood inside a discussion / personality data zone."""
     return [
         {"keyword": "{{date}}", "description": "Current date (YYYY-MM-DD)."},
         {"keyword": "{{time}}", "description": "Current time (HH:MM:SS)."},
         {"keyword": "{{user_name}}", "description": "Your username."},
     ]
 
+
+@help_router.get("/catalog")
+async def get_help_catalog(user: Optional[UserAuthDetails] = Depends(get_optional_user)):
+    """Grouped documentation catalog: groups -> topics (title, summary, audience)."""
+    return help_service.build_catalog(HELP_DOCS_DIR, include_admin=_is_admin(user))
+
+
+@help_router.get("/doc/{slug}")
+async def get_help_document(
+    slug: str,
+    user: Optional[UserAuthDetails] = Depends(get_optional_user),
+):
+    """A single help document with its markdown body, TOC and prev/next links."""
+    include_admin = _is_admin(user)
+    try:
+        document = help_service.build_document(HELP_DOCS_DIR, slug, include_admin=include_admin)
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="This documentation is restricted to administrators.")
+    if document is None:
+        raise HTTPException(status_code=404, detail=f"Documentation topic '{slug}' was not found.")
+    return document
+
+
+@help_router.get("/search")
+async def search_help_documents(
+    q: str = Query(..., min_length=2, max_length=200, description="Search terms"),
+    user: Optional[UserAuthDetails] = Depends(get_optional_user),
+):
+    """Ranked search across the help documentation with anchored snippets."""
+    return help_service.search_help(HELP_DOCS_DIR, q, include_admin=_is_admin(user))
+
+
+# --------------------------------------------------------------------------
+# Legacy endpoints (kept for in-app consumers and old bookmarks)
+# --------------------------------------------------------------------------
+
 @help_router.get("/index", response_class=PlainTextResponse)
 async def get_help_index():
-    if not HELP_INDEX_FILE.is_file():
-        raise HTTPException(status_code=404, detail="Index file missing.")
-    return _get_markdown_content(HELP_INDEX_FILE)
+    """Legacy flat index of every topic, rendered as markdown."""
+    catalog = help_service.build_catalog(HELP_DOCS_DIR, include_admin=True)
+    lines = ["# LoLLMs Help Center", ""]
+    for group in catalog["groups"]:
+        lines.append(f"### {group['title']}")
+        for topic in group["topics"]:
+            description = f" - {topic['summary']}" if topic["summary"] else ""
+            lines.append(f"*   [**{topic['title']}**]({topic['slug']}.md){description}")
+        lines.append("")
+    return PlainTextResponse("\n".join(lines), media_type="text/markdown")
+
 
 @help_router.get("/topic", response_class=PlainTextResponse)
 async def get_help_topic_content(
-    topic_filename: str = Query(..., description="Filename of the help topic"),
-    current_user: UserAuthDetails = Depends(get_current_active_user)
+    topic_filename: str = Query(..., description="Filename or slug of the help topic"),
+    user: Optional[UserAuthDetails] = Depends(get_optional_user),
 ):
-    if not topic_filename.endswith(".md"):
-        topic_filename += ".md"
-    
-    # Secure filename
-    safe_filename = os.path.basename(topic_filename)
-    target_path = (HELP_DOCS_DIR / safe_filename).resolve()
+    """Legacy markdown endpoint used by the Apps Studio guide drawer."""
+    resolved_slug = help_service.resolve_slug(HELP_DOCS_DIR, os.path.basename(topic_filename))
+    if not resolved_slug:
+        print(f"ERROR [Help]: Topic not found: {topic_filename}")
+        raise HTTPException(status_code=404, detail=f"File '{topic_filename}' not found.")
 
-    # Unauthorized access check
-    if not str(target_path).startswith(str(HELP_DOCS_DIR)):
+    include_admin = _is_admin(user)
+    try:
+        document = help_service.build_document(HELP_DOCS_DIR, resolved_slug, include_admin=include_admin)
+    except PermissionError:
         raise HTTPException(status_code=403, detail="Unauthorized.")
+    if document is None:
+        raise HTTPException(status_code=404, detail=f"File '{topic_filename}' not found.")
 
-    if not target_path.is_file():
-        print(f"ERROR [Help]: File not found at {target_path}")
-        raise HTTPException(status_code=404, detail=f"File '{safe_filename}' not found.")
+    return PlainTextResponse(document["markdown"], media_type="text/markdown")
 
-    content = _get_markdown_content(target_path)
-    
-    if current_user.is_admin and safe_filename != "admin_specific_help.md":
-        if ADMIN_HELP_FILE.is_file():
-            content += f"\n\n---\n\n{_get_markdown_content(ADMIN_HELP_FILE)}"
 
-    return PlainTextResponse(content, media_type="text/markdown")
-
-@help_router.get("/search", response_class=PlainTextResponse)
-async def search_help_topics(
+@help_router.get("/legacy/search", response_class=PlainTextResponse)
+async def search_help_topics_markdown(
     query: str = Query(..., min_length=2),
-    current_user: UserAuthDetails = Depends(get_current_active_user)
+    user: Optional[UserAuthDetails] = Depends(get_optional_user),
 ):
-    results = [f"# Search Results: {query}\n"]
-    searchable = ["level_0_beginner.md", "level_2_intermediate.md", "level_4_expert.md", "apps_studio_guide.md"]
-    if current_user.is_admin: searchable.append("admin_specific_help.md")
+    """Markdown search results, kept for older clients."""
+    result = help_service.search_help(HELP_DOCS_DIR, query, include_admin=_is_admin(user))
+    if not result["hits"]:
+        return PlainTextResponse("No results found.", media_type="text/markdown")
 
-    found = False
-    for filename in searchable:
-        path = HELP_DOCS_DIR / filename
-        if not path.is_file(): continue
-        content = _get_markdown_content(path)
-        sections = re.split(r'\n(?=# )', content)
-        for section in sections:
-            if query.lower() in section.lower():
-                results.append(f"## Found in {filename.replace('.md','').title()}\n")
-                results.append(section.strip() + "\n\n---\n")
-                found = True
-    return "\n".join(results) if found else "No results found."
+    lines = [f"# Search Results: {query}", ""]
+    for hit in result["hits"]:
+        lines.append(f"## {hit['title']} - {hit['section']}")
+        lines.append(hit["snippet"])
+        lines.append("")
+    return PlainTextResponse("\n".join(lines), media_type="text/markdown")

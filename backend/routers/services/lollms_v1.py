@@ -138,6 +138,9 @@ class ImageEditRequest(BaseModel):
 class CapabilitiesResponse(BaseModel):
     capabilities: List[str]
     active_bindings: Dict[str, List[str]]
+    models: Dict[str, List["BindingModelInfo"]] = Field(default_factory=dict)
+    generated_at: Optional[int] = None
+    cached: bool = False
 
 # --- Multimodal Audio, Speech, Music & Video Models ---
 
@@ -290,6 +293,9 @@ class BindingModelListResponse(BaseModel):
     binding_type: str
     total: int = 0
     data: List[BindingModelInfo]
+
+# Resolve the forward reference used by CapabilitiesResponse (defined earlier in the file).
+CapabilitiesResponse.model_rebuild()
 
 # Supported binding modality configurations
 BINDING_TYPE_MAP = {
@@ -491,55 +497,138 @@ def _get_models_for_binding_type(
 
 # --- Endpoints ---
 
+# System-cache key holding the serialized capabilities + models payload.
+CAPABILITIES_CACHE_KEY = "cache_lollms_v1_capabilities"
+
+
+def _binding_rows(db: Session, b_type: str) -> List[Any]:
+    """Active binding rows for a modality (used both for the fingerprint and the response)."""
+    model_cls = BINDING_TYPE_MAP[b_type]
+    return (
+        db.query(model_cls)
+        .filter(model_cls.is_active == True)
+        .order_by(model_cls.alias.asc())
+        .all()
+    )
+
+
+def _capabilities_fingerprint(db: Session, rows_by_type: Dict[str, List[Any]]) -> str:
+    """Stable digest of everything that determines the capabilities payload.
+
+    Covers each active binding's identity, name, default model, config and model
+    aliases, plus the per-modality advertisement mode settings. When this digest
+    changes the cached payload is rebuilt on the next call.
+    """
+    parts: List[str] = []
+    for b_type in BINDING_TYPE_MAP:
+        ad_key = f"{b_type}_models_advertisement_mode"
+        parts.append(f"{b_type}:mode={settings.get(ad_key, 'profiles_only')}")
+        for b in rows_by_type.get(b_type, []):
+            try:
+                aliases_json = json.dumps(b.model_aliases or {}, sort_keys=True, default=str)
+                config_json = json.dumps(b.config or {}, sort_keys=True, default=str)
+            except Exception:
+                aliases_json = str(b.model_aliases)
+                config_json = str(b.config)
+            parts.append(
+                f"{b_type}|{b.alias}|{b.name}|{getattr(b, 'default_model_name', '')}|"
+                f"{config_json}|{aliases_json}"
+            )
+    from backend.session import safe_store
+    parts.append(f"safe_store={'1' if safe_store is not None else '0'}")
+    return "||".join(parts)
+
+
+def _build_capabilities_payload(db: Session, rows_by_type: Dict[str, List[Any]]) -> Dict[str, Any]:
+    """Computes the full capabilities payload (capability list, bindings and models)."""
+    caps = ["tokenize", "detokenize", "long_context_processing"]
+
+    if rows_by_type.get("llm"):
+        caps.append("text_generation")
+    from backend.session import safe_store
+    if safe_store is not None:
+        caps.append("rag_query")
+    if rows_by_type.get("tti"):
+        caps.extend(["image_generation", "image_editing"])
+    if rows_by_type.get("tts"):
+        caps.append("text_to_speech")
+    if rows_by_type.get("stt"):
+        caps.append("speech_to_text")
+    if rows_by_type.get("ttv"):
+        caps.extend(["text_to_video", "image_to_video", "video_generation_jobs"])
+    if rows_by_type.get("ttm"):
+        caps.append("text_to_music")
+
+    active_bindings = {
+        b_type: [b.alias for b in rows_by_type.get(b_type, [])]
+        for b_type in BINDING_TYPE_MAP
+    }
+
+    models: Dict[str, List[Dict[str, Any]]] = {}
+    for b_type in BINDING_TYPE_MAP:
+        if not rows_by_type.get(b_type):
+            models[b_type] = []
+            continue
+        ad_mode = str(settings.get(f"{b_type}_models_advertisement_mode", "profiles_only")).lower().strip()
+        try:
+            items = _get_models_for_binding_type(db, b_type, None, ad_mode=ad_mode)
+            models[b_type] = [m.model_dump() for m in items]
+        except Exception as e:
+            trace_exception(e)
+            models[b_type] = []
+
+    return {
+        "capabilities": caps,
+        "active_bindings": active_bindings,
+        "models": models,
+        "generated_at": int(time.time()),
+    }
+
+
 @lollms_v1_router.get("/capabilities", response_model=CapabilitiesResponse)
-async def get_capabilities(user: DBUser = Depends(get_user_for_lollms_service), db: Session = Depends(get_db)):
-    """Returns a list of active platform capabilities and bindings."""
+async def get_capabilities(
+    refresh: bool = Query(False, description="Force regeneration of the cached capabilities payload"),
+    user: DBUser = Depends(get_user_for_lollms_service),
+    db: Session = Depends(get_db)
+):
+    """Returns the server's active capabilities, bindings and available models.
+
+    The payload is cached server-side and regenerated only when the underlying
+    bindings, their models/aliases or the advertisement-mode settings change.
+    Pass ``refresh=true`` to force a rebuild.
+    """
+    from backend.utils import get_system_cache, set_system_cache
+
     loop = asyncio.get_running_loop()
-    
-    def _fetch_capabilities():
-        caps = ["tokenize", "detokenize", "long_context_processing"]
 
-        # Check RAG
-        from backend.session import safe_store
-        if safe_store is not None:
-            caps.append("rag_query")
+    def _fetch_capabilities() -> CapabilitiesResponse:
+        rows_by_type = {b_type: _binding_rows(db, b_type) for b_type in BINDING_TYPE_MAP}
+        fingerprint = _capabilities_fingerprint(db, rows_by_type)
 
-        # Check TTI
-        tti_bindings = db.query(DBTTIBinding).filter(DBTTIBinding.is_active == True).all()
-        if tti_bindings:
-            caps.append("image_generation")
-            caps.append("image_editing")
+        if not refresh:
+            cached = get_system_cache(db, CAPABILITIES_CACHE_KEY)
+            if isinstance(cached, dict) and cached.get("fingerprint") == fingerprint:
+                payload = cached.get("payload")
+                if isinstance(payload, dict):
+                    return CapabilitiesResponse(**payload, cached=True)
 
-        # Check TTS/STT
-        tts_bindings = db.query(DBTTSBinding).filter(DBTTSBinding.is_active == True).all()
-        if tts_bindings:
-            caps.append("text_to_speech")
-        stt_bindings = db.query(DBSTTBinding).filter(DBSTTBinding.is_active == True).all()
-        if stt_bindings:
-            caps.append("speech_to_text")
-
-        # Check TTV / TTM
-        ttv_bindings = db.query(DBTTVBinding).filter(DBTTVBinding.is_active == True).all()
-        if ttv_bindings:
-            caps.append("text_to_video")
-            caps.append("image_to_video")
-            caps.append("video_generation_jobs")
-        ttm_bindings = db.query(DBTTMBinding).filter(DBTTMBinding.is_active == True).all()
-        if ttm_bindings:
-            caps.append("text_to_music")
-
-        active_bindings = {
-            "llm": [b.alias for b in db.query(DBLLMBinding).filter(DBLLMBinding.is_active == True).all()],
-            "tti": [b.alias for b in tti_bindings],
-            "tts": [b.alias for b in tts_bindings],
-            "stt": [b.alias for b in stt_bindings],
-            "ttv": [b.alias for b in ttv_bindings],
-            "ttm": [b.alias for b in ttm_bindings],
-            "rag": [b.alias for b in db.query(DBRAGBinding).filter(DBRAGBinding.is_active == True).all()]
-        }
-        return CapabilitiesResponse(capabilities=caps, active_bindings=active_bindings)
+        payload = _build_capabilities_payload(db, rows_by_type)
+        try:
+            set_system_cache(db, CAPABILITIES_CACHE_KEY, {"fingerprint": fingerprint, "payload": payload})
+        except Exception as e:
+            trace_exception(e)
+        return CapabilitiesResponse(**payload, cached=False)
 
     return await loop.run_in_executor(executor, _fetch_capabilities)
+
+
+def invalidate_capabilities_cache(db: Session) -> None:
+    """Drops the cached capabilities payload so the next call rebuilds it."""
+    from backend.utils import set_system_cache
+    try:
+        set_system_cache(db, CAPABILITIES_CACHE_KEY, {})
+    except Exception as e:
+        trace_exception(e)
 
 @lollms_v1_router.get("/personalities", response_model=PersonalityListResponse)
 async def list_personalities(user: DBUser = Depends(get_user_for_lollms_service), db: Session = Depends(get_db)):

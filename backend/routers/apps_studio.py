@@ -236,7 +236,8 @@ def _safe_rel_path(raw: str) -> str:
         raise HTTPException(status_code=403, detail="Path traversal detected.")
     if not parts:
         raise HTTPException(status_code=400, detail="Invalid file path.")
-    return "/".join(parts)
+    normalised = "/".join(parts)
+    return _normalise_artefact_path(normalised) or normalised
 
 
 def _is_text_path(path: str) -> bool:
@@ -288,6 +289,32 @@ def validate_app_layout(paths: List[str]) -> List[str]:
 # --------------------------------------------------------------------------- #
 # Artefact (file) helpers
 # --------------------------------------------------------------------------- #
+def _normalise_artefact_path(title: str) -> str:
+    """
+    Canonicalise an app-file artefact title.
+
+    The app's files are named by their app-relative path (``index.html``), while
+    the files root on disk is ``<project>/app_files``. The builder model sees
+    that folder name and now and then prefixes its artefact ids with it
+    (``app_files/index.html``), so the same file ends up stored twice under two
+    titles and the Files panel lists a phantom ``app_files/`` subfolder. Strip
+    the storage prefix so every consumer works on one canonical path.
+    """
+    raw = str(title or "").replace("\\", "/").strip()
+    while raw.startswith("./"):
+        raw = raw[2:]
+    while True:
+        previous = raw
+        for prefix in (f"{APP_FILES_DIRNAME}/", f"/{APP_FILES_DIRNAME}/"):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):]
+            elif raw == APP_FILES_DIRNAME:
+                raw = ""
+        if raw == previous:
+            break
+    return raw.strip("/")
+
+
 def _list_file_artefacts(discussion) -> Dict[str, Dict[str, Any]]:
     files: Dict[str, Dict[str, Any]] = {}
     try:
@@ -295,7 +322,12 @@ def _list_file_artefacts(discussion) -> Dict[str, Dict[str, Any]]:
             title = str(art.get("title") or "")
             if not title or title.startswith(TRASH_PREFIX):
                 continue
-            files[title] = art
+            path = _normalise_artefact_path(title)
+            if not path:
+                continue
+            existing = files.get(path)
+            if existing is None or (art.get("version") or 0) > (existing.get("version") or 0):
+                files[path] = art
     except Exception as exc:
         trace_exception(exc)
     return files
@@ -311,6 +343,7 @@ def _write_text_file(
     the app's own chat receives the app it is working on: the builder must see
     ``index.html`` (and the backend declaration) to change them coherently.
     """
+    path = _normalise_artefact_path(path) or path
     existing = None
     try:
         existing = discussion.get_artefact(title=path)
@@ -417,6 +450,13 @@ def _materialize_files(username: str, discussion, project_id: str, force: bool =
 
     keep: Set[Path] = set()
     for path, art in artefacts.items():
+        # Binary files (png/jpg/webp/glb/mp3/...) are stored as workspace assets,
+        # never as text artefacts. A stray text artefact carrying a binary
+        # extension (e.g. a tool-result "### Data File Generated" stub) must not
+        # be written to disk: doing so overwrites the real binary with prose and
+        # breaks the served image. Skip anything that is not a text path.
+        if not _is_text_path(path):
+            continue
         try:
             payload = discussion.get_artefact(title=path)
         except Exception:
@@ -1791,11 +1831,87 @@ def _inject_console_bridge(html: str, owner: str, slug: str) -> str:
     return _inject_head_scripts(html, [f"<script>{console_bridge_script(owner, slug)}</script>"])
 
 
+#: Libraries an app document may pull through `__cdn__/<name>/…`.
+#: Each maps to a package directory inside the WebUI's `node_modules`, so the
+#: version that ships with the platform is the single source of truth.
+APP_CDN_PACKAGES = {
+    "three": "three",
+}
+
+
+def _serve_app_cdn_asset(relative: str):
+    """
+    Resolve `__cdn__/<package>/<path>` to a vendored npm asset.
+
+    Returns ``None`` when the request does not address a known package so the
+    caller can fall through to the normal app-file lookup (and its 404).
+    """
+    segments = [seg for seg in str(relative or "").split("/") if seg]
+    if len(segments) < 2:
+        return None
+    package = APP_CDN_PACKAGES.get(segments[0])
+    if not package:
+        return None
+
+    webui_root = (Path(__file__).resolve().parents[2] / "frontend" / "webui").resolve()
+    package_root = (webui_root / "node_modules" / package).resolve()
+    candidate = (package_root / Path(*segments[1:])).resolve()
+    if not candidate.is_relative_to(package_root) or not candidate.is_file():
+        raise HTTPException(status_code=404, detail="CDN asset not found.")
+
+    media_type = (
+        mimetypes.guess_type(candidate.name)[0]
+        or MIME_OVERRIDES.get(candidate.suffix.lower())
+        or "application/octet-stream"
+    )
+    return FileResponse(
+        str(candidate),
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
+
+
 def _resolve_served_app(owner: str, slug: str) -> str:
     project_id = _find_project_id_by_slug(owner, slug)
     if not project_id:
         raise HTTPException(status_code=404, detail=f"App '{slug}' not found for user '{owner}'.")
     return project_id
+
+
+def _resolve_within_workdir(workdir: Path, requested: str) -> Optional[Path]:
+    """
+    Locate ``requested`` anywhere under ``workdir`` (the app's project workdir).
+
+    A literal match at ``workdir / requested`` is tried first; otherwise the
+    workdir is walked and the first file whose path *ends with* the requested
+    relative path is returned. This serves assets whose on-disk location is one
+    or more folders deep (legacy layout, repointed workspace, nested subdirs)
+    while keeping every candidate confined to ``workdir``.
+    """
+    try:
+        relative = _safe_rel_path(requested)
+    except HTTPException:
+        return None
+    base = workdir.resolve()
+
+    direct = (base / relative).resolve()
+    if direct.is_relative_to(base) and direct.is_file():
+        return direct
+
+    wanted = Path(relative).as_posix().lstrip("/")
+    target_suffix = "/" + wanted
+    for candidate in base.rglob("*"):
+        if not candidate.is_file():
+            continue
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(base):
+            continue
+        if resolved.as_posix().endswith(target_suffix):
+            return resolved
+    return None
 
 
 def _resolve_within_root(root: Path, requested: str) -> Path:
@@ -1850,15 +1966,33 @@ async def serve_app(
     root = _materialize_files(owner_username, discussion, project_id)
 
     requested = file_path or settings["entry"]
+
+    # `__cdn__/*` exposes the platform's own vendored libraries to the app
+    # document (today: three.js for 3D/game blueprints). Apps must never reach
+    # out to a public CDN: this deployment is self-hosted and may be offline.
+    if requested.startswith("__cdn__/"):
+        cdn_response = _serve_app_cdn_asset(requested[len("__cdn__/"):])
+        if cdn_response is not None:
+            _attach_app_cookie(cdn_response, request, owner_username, slug)
+            return cdn_response
+
     candidate = _resolve_within_root(root, requested)
 
     if not candidate.is_file():
-        # Single-page apps: fall back to the entry document for unknown routes.
-        entry_candidate = (root / settings["entry"]).resolve()
-        if entry_candidate.is_file() and not Path(requested).suffix:
-            candidate = entry_candidate
+        # Fall back to the whole project workdir (``app_files``'s parent) so files
+        # that live beside the served root — or were placed in a nested subdir
+        # that does not mirror the reference exactly — are still served. The
+        # search stays confined to the workdir to preserve traversal protection.
+        fallback = _resolve_within_workdir(root.parent, requested)
+        if fallback is not None and fallback.is_file():
+            candidate = fallback
         else:
-            raise HTTPException(status_code=404, detail=f"App file not found: '{requested}'")
+            # Single-page apps: fall back to the entry document for unknown routes.
+            entry_candidate = (root / settings["entry"]).resolve()
+            if entry_candidate.is_file() and not Path(requested).suffix:
+                candidate = entry_candidate
+            else:
+                raise HTTPException(status_code=404, detail=f"App file not found: '{requested}'")
 
     base_href = f"/api/apps-studio/serve/{owner_username}/{slug}/"
     headers = {"Cache-Control": "no-cache, must-revalidate"}

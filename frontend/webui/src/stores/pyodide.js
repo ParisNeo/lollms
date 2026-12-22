@@ -30,11 +30,17 @@ export const usePyodideStore = defineStore('pyodide', () => {
 
         try {
             if (typeof window.loadPyodide !== 'function') {
-                throw new Error("Pyodide script not loaded from CDN.");
+                throw new Error("Pyodide script not loaded from the local CDN.");
             }
-            
+
             window.pyodideAPI = PyodideAPI;
-            const pyodideInstance = await window.loadPyodide();
+            // `indexBaseUrl` pins the wasm/stdlib/data downloads to our own
+            // Node CDN instead of the public jsDelivr endpoint that
+            // `pyodide.js` defaults to.
+            const cdnBase = String(window.__LOLLMS_CDN__ || '').replace(/\/+$/, '');
+            const pyodideInstance = await window.loadPyodide(
+                cdnBase ? { indexURL: `${cdnBase}/pyodide/` } : undefined
+            );
             
             await pyodideInstance.runPythonAsync(`
                 import sys

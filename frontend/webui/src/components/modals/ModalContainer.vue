@@ -177,6 +177,7 @@ const FlowWizardModal = defineAsyncComponent(() => import('../flow/FlowWizardMod
     />
     <CreateArtefactModal v-if="activeModal === 'createArtefact'" />
     <SkillEditorModal v-if="activeModal === 'skillEditor'" />
+    <FlowWizardModal v-if="activeModal === 'flowWizard'" />
     
   </div>
 </template>

@@ -119,10 +119,11 @@ export function useDiscussionGeneration(state, stores, getActions) {
             imagesToSend = [];
         }
 
-        // --- Prepare UI State ---
-        generationInProgress.value = true;
-        generationState.value = { status: 'starting', details: 'Waking up the model...' };
-        
+        // --- Prepare request ---
+        // NOTE: `generationInProgress` is flipped true only once the request is
+        // about to be issued (see "Fetch Loop" below). Setting it before the
+        // preparation ran risked stranding the UI on "Working..." whenever a
+        // preparation step threw.
         if (state.activeUpdatingArtefacts?.value) state.activeUpdatingArtefacts.value.clear();
         if (state.liveArtefactBuffers?.value) state.liveArtefactBuffers.value = {};
         
@@ -203,6 +204,8 @@ export function useDiscussionGeneration(state, stores, getActions) {
         formData.append('reasoning_effort', effectiveReasoningEffort || 'none');
         formData.append('thinking', effectiveThinking || 'false');
 
+        // The temp assistant bubble this stream writes into. Declared here so the
+        // fetch `try/catch/finally` below shares one scope with it.
         const messageToUpdate = messages.value.find(m => m.id === tempAiMessage.id);
 
         // --- Stream Processing Logic ---
@@ -476,6 +479,8 @@ export function useDiscussionGeneration(state, stores, getActions) {
 
         // --- Fetch Loop ---
         try {
+            generationInProgress.value = true;
+            generationState.value = { status: 'starting', details: 'Waking up the model...' };
             const baseUrl = apiClient.defaults.baseURL || '';
             const fetchUrl = `${baseUrl.replace(/\/$/, '')}/api/discussions/${currentDiscussionId.value}/chat`;
 
@@ -528,42 +533,11 @@ export function useDiscussionGeneration(state, stores, getActions) {
             generationState.value = { status: 'idle', details: '' };
             activeGenerationAbortController = null;
 
-            try {
-                const { useMemoriesStore } = await import('../memories');
-                await useMemoriesStore().fetchMemories();
-            } catch (memErr) {
-                console.warn("Failed to auto-refresh memories list:", memErr);
-            }
-
-            // Rehydrate discussion metadata BEFORE refreshing zones so that
-            // fetchDataZones sees the server-truth RAG ids and never clobbers them.
-            try {
-                const discId = currentDiscussionId.value;
-                if (discId) {
-                    const fullRes = await apiClient.get(`/api/discussions/${discId}`);
-                    const fullData = fullRes.data || {};
-                    const meta = fullData.discussion_metadata || {};
-                    const ragIds = fullData.rag_datastore_ids ?? meta.rag_datastore_ids;
-                    const activeTools = fullData.active_tools ?? meta.active_tools;
-                    if (discussions.value?.[discId]) {
-                        // Only adopt the server list when it actually carries data, or when
-                        // we have nothing locally — an empty array from a metadata snapshot
-                        // that lagged behind must never wipe the user's RAG selection.
-                        const localRag = discussions.value[discId].rag_datastore_ids;
-                        console.log('[LOLLMS_DEBUG][gen-finally] rag hydrate', JSON.stringify({ discId, incomingRag: ragIds, localRag }));
-                        if (Array.isArray(ragIds) && (ragIds.length > 0 || !Array.isArray(localRag) || localRag.length === 0)) {
-                            discussions.value[discId].rag_datastore_ids = ragIds;
-                        }
-                        if (Array.isArray(activeTools) && activeTools.length > 0) {
-                            discussions.value[discId].active_tools = activeTools;
-                        }
-                    }
-                }
-            } catch (hydErr) {
-                console.warn("Failed to rehydrate metadata after generation:", hydErr);
-            }
-
-            getActions().refreshDataZones(currentDiscussionId.value);
+            // NOTE: no automatic discussion/message/zones reload here. Every
+            // end-of-turn refetch re-rendered the transcript (and flickered the
+            // Apps companion) even though the streamed message is already the
+            // authoritative one. Callers that truly need fresh server state can
+            // reload explicitly.
         }
     }
 

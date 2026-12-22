@@ -119,16 +119,41 @@ const activeTab = ref('chat');
 // -- Chat --------------------------------------------------------------------
 const prompt = ref('');
 const isSending = ref(false);
-const isPastingImage = ref(false);
 const chatScroll = ref(null);
 const changedPaths = ref([]);
 
-const isGenerating = computed(
-    () => isSending.value || Boolean(generationInProgress?.value)
+/**
+ * A turn is only truly running when something is streaming.
+ *
+ * `generationInProgress` is also hydrated from the server's
+ * `/generation_status` when the discussion is selected — so a stale server
+ * flag (a crashed background task, a run killed by a restart) left the
+ * companion frozen on "Working…" with a Stop button while no request was ever
+ * in flight. Require a streaming message (or our own in-flight send) before
+ * calling it generating, otherwise the composer stays usable.
+ */
+// A message is "streaming" only while its flag is set AND the server actually
+// reports generation in progress. If a turn ends with an empty/errored response
+// the temp bubble can be left with `isStreaming: true` while
+// `generationInProgress` is already false — that combination used to freeze the
+// composer on "Working…" with a Stop button and no visible output.
+const hasStreamingMessage = computed(
+    () => (storeMessages.value || []).some(m => m && m.isStreaming)
 );
 
+const isGenerating = computed(() => {
+    if (isSending.value) return true;
+    if (!generationInProgress?.value) return false;
+    // While our own send is the only thing in flight (`isSending`), the store
+    // may not have flipped `generationInProgress` yet; otherwise we require a
+    // truly streaming message so a stuck flag cannot keep this true forever.
+    return hasStreamingMessage.value || isSending.value;
+});
+
 const canSend = computed(
-    () => Boolean(activeAppId.value) && prompt.value.trim().length > 0 && !isGenerating.value
+    () => Boolean(activeAppId.value)
+        && (prompt.value.trim().length > 0 || stagedImages.value.length > 0)
+        && !isGenerating.value
 );
 
 /**
@@ -139,7 +164,26 @@ const partsCache = new Map();
 
 function partsFor(message) {
     const key = message?.id || '';
-    const content = message?.content || '';
+    // Defensive: a binding / finalize payload can deliver structured `content`
+    // (array of parts or an object) instead of a plain string. The parser
+    // coerces non-strings to '' — which silently rendered an EMPTY bubble while
+    // the composer stayed on "Working…". Normalise here so the value is either
+    // shown as JSON or parsed as text, never dropped.
+    const rawContent = message?.content;
+    let content;
+    if (typeof rawContent === 'string') {
+        content = rawContent;
+    } else if (rawContent == null) {
+        content = '';
+    } else if (Array.isArray(rawContent)) {
+        content = rawContent
+            .map(part => (typeof part === 'string' ? part : (part && typeof part.text === 'string' ? part.text : '')))
+            .join('');
+    } else if (typeof rawContent === 'object') {
+        content = typeof rawContent.text === 'string' ? rawContent.text : JSON.stringify(rawContent);
+    } else {
+        content = String(rawContent);
+    }
     const cached = partsCache.get(key);
     if (cached && cached.content === content) return cached.parts;
     // Only the prose parts are markdown: protocol-tag bodies stay verbatim in
@@ -327,19 +371,61 @@ const editingMessageId = ref(null);
 const editingDraft = ref('');
 const isDeletingMessage = ref(false);
 const regeneratingMessageId = ref(null);
-/** Image pasted into the composer, waiting to be sent with the next turn. */
-const pastedImage = ref(null);
-/** True while a pasted image is being uploaded into the discussion. */
-const isUploadingPastedImage = ref(false);
+/**
+ * Images staged for the NEXT turn (pasted, dropped or picked via the attach
+ * menu). Mirrors the main composer's `stagedImages`: the raw File is kept so
+ * `sendMessage({ image_files })` uploads it to the chat-image endpoint and the
+ * backend feeds the pixels to the vision model. Only the preview URL lives
+ * client-side, so the LLM receives the real file, not a data: URL it cannot read.
+ */
+const stagedImages = ref([]);
 
-function clearPastedImage() {
-    pastedImage.value = null;
+function removeStagedImage(index) {
+    const removed = stagedImages.value.splice(index, 1)[0];
+    if (removed?.previewUrl) URL.revokeObjectURL(removed.previewUrl);
+}
+
+function clearStagedImages() {
+    stagedImages.value.forEach(img => { if (img?.previewUrl) URL.revokeObjectURL(img.previewUrl); });
+    stagedImages.value = [];
+}
+
+/**
+ * Drain the queue WITHOUT revoking the object URLs (send path).
+ *
+ * The store awaits the upload before it builds the optimistic user bubble, so
+ * revoking here would blank the thumbnail the bubble is about to show. The
+ * detached URLs stay alive for that one render and are collected with the page.
+ */
+function detachStagedImages() {
+    const detached = stagedImages.value;
+    stagedImages.value = [];
+    return detached;
+}
+
+/**
+ * Images attached to a turn, in the same precedence the main chat bubble uses:
+ * the local optimistic previews first, then the references the server returns
+ * once the upload has been persisted. Without this the companion showed a
+ * text-only bubble while the model was clearly answering about the picture.
+ */
+function messageImages(msg) {
+    const local = Array.isArray(msg?.localImageUrls) ? msg.localImageUrls : [];
+    if (local.length > 0) return local;
+    return Array.isArray(msg?.image_references) ? msg.image_references : [];
+}
+
+/** Open one of a turn's images in the shared zoom/pan lightbox. */
+function openMessageImage(msg, index) {
+    const list = messageImages(msg).map((src, i) => ({ id: `${msg?.id || 'msg'}-img-${i}`, src }));
+    if (list.length === 0) return;
+    uiStore.openImageViewer({ imageList: list, startIndex: index });
 }
 const composerEl = ref(null);
 
 const canMutateDiscussion = computed(() => Boolean(props.canChat - true));
 
-/** Ceiling for a pasted image; the discussion upload endpoint enforces its own. */
+/** Ceiling per image, matching the main composer's guard. */
 const MAX_PASTED_IMAGE_BYTES = 8_000_000;
 function startEditing(message) {
     if (!canMutateDiscussion.value || !message || message.sender_type !== 'user') return;
@@ -491,53 +577,41 @@ async function reloadMessages() {
     }
 }
 
-// ?-? Pasted images ?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?-?
-
-function _readFileAsDataUrl(file) {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Could not read the pasted image.'));
-        reader.readAsDataURL(file);
-    });
-}
+// -- Staged vision images ----------------------------------------------------
 
 /**
- * Accept an image file (paste, drop or picker) as a pending composer attachment.
+ * Stage one or more image files for the next turn (paste, drop, attach menu).
  *
- * The file is uploaded into the app's discussion through the SAME call the
- * attach menu uses, so the turn references an attachment the discussion owns
- * instead of an inline data: URL the backend would reject.
+ * The pixel bytes are NEVER inlined into the prompt: the raw File is kept on
+ * `stagedImages` and handed to `discussionsStore.sendMessage({ image_files })`,
+ * which uploads it to the chat-image endpoint and travels as
+ * `image_server_paths_json` — the exact channel the main composer uses. Only
+ * the object-URL preview is local to the browser.
  */
-async function acceptImageFile(file) {
-    if (!file || !String(file.type || '').startsWith('image/')) return;
-    if (file.size > MAX_PASTED_IMAGE_BYTES) {
-        uiStore.addNotification('That image is too large.', 'error');
-        return;
+function acceptImageFiles(files) {
+    const list = Array.from(files || []).filter(
+        file => file && String(file.type || '').startsWith('image/')
+    );
+    if (list.length === 0) return;
+    const accepted = [];
+    for (const file of list) {
+        if (file.size > MAX_PASTED_IMAGE_BYTES) {
+            uiStore.addNotification(`"${file.name || 'image'}" is too large (max ~8 MB).`, 'error');
+            continue;
+        }
+        stagedImages.value.push({ file, previewUrl: URL.createObjectURL(file) });
+        accepted.push(file);
     }
-    if (isUploadingPastedImage.value) return;
-    isUploadingPastedImage.value = true;
-    try {
-        const record = await discussionsStore.uploadDiscussionImage(file);
-        // The discussion now owns the image: the turn only references its id, so
-        // the data URL is used for the local thumbnail and NEVER sent to the LLM.
-        pastedImage.value = {
-            name: record?.filename || file.name || 'pasted-image.png',
-            type: file.type,
-            dataUrl: await _readFileAsDataUrl(file),
-            uploaded: record,
-        };
-        uiStore.addNotification('Image attached to the next message.', 'success');
-    } catch (e) {
-        pastedImage.value = null;
+    if (accepted.length > 0) {
         uiStore.addNotification(
-            e?.message ? `Could not attach that image: ${e.message}` : 'Could not attach that image.',
-            'error'
+            accepted.length === 1
+                ? 'Image attached - it will be sent with your next message.'
+                : `${accepted.length} images attached - they will be sent with your next message.`,
+            'success'
         );
-    } finally {
-        isUploadingPastedImage.value = false;
     }
 }
+
 
 /**
  * Copy text, preferring the async Clipboard API.
@@ -708,7 +782,7 @@ async function ensureDiscussion(force = true) {
 watch(activeAppId, async (id, previousId) => {
     if (id === previousId) return;
     prompt.value = '';
-    pastedImage.value = null;
+    clearStagedImages();
     changedPaths.value = [];
     generationSnapshot.value = null;
     if (!id) return;
@@ -743,48 +817,23 @@ function handleAttached() {
     emit('refresh');
 }
 
-async function handleComposerPaste(event) {
+/** The attach menu picked image(s): stage them as vision attachments. */
+function handleAttachImages(files) {
+    acceptImageFiles(files);
+}
+
+/** Clipboard paste: stage every pasted image for the next turn. */
+function handleComposerPaste(event) {
     const items = event?.clipboardData?.items || [];
+    const pastedFiles = [];
     for (const item of items) {
         if (item.kind !== 'file' || !String(item.type || '').startsWith('image/')) continue;
         const file = item.getAsFile();
-        if (!file) continue;
+        if (file) pastedFiles.push(file);
+    }
+    if (pastedFiles.length > 0) {
         event.preventDefault();
-        await _uploadPastedImage(file);
-        return;
-    }
-}
-
-/** Upload a pasted image into the active app discussion. */
-async function _uploadPastedImage(file) {
-    if (file.size > MAX_PASTED_IMAGE_BYTES) {
-        uiStore.addNotification('That image is too large (max ~1.5 MB).', 'error');
-        return;
-    }
-    const appId = activeAppId.value;
-    if (!appId) return;
-    isUploadingPastedImage.value = true;
-    try {
-        // Show the pending thumbnail immediately: the data URL is local, so the
-        // user gets instant feedback while the upload runs in the background.
-        pastedImage.value = {
-            name: file.name || 'pasted-image.png',
-            dataUrl: await _readFileAsDataUrl(file),
-        };
-        // Do NOT force-reload the discussion here: `ensureDiscussion()` calls
-        // `selectDiscussion(..., true)` which rebinds and wipes the rendered
-        // messages. Only bind it when the store has none yet.
-        if (!discussionsStore.currentDiscussionId) await ensureDiscussion();
-        await discussionsStore.uploadDiscussionImage(file);
-        uiStore.addNotification('Image attached - it will be sent with your next message.', 'success');
-    } catch (e) {
-        pastedImage.value = null;
-        uiStore.addNotification(
-            e?.message ? `Could not attach that image: ${e.message}` : 'Could not attach that image.',
-            'error',
-        );
-    } finally {
-        isUploadingPastedImage.value = false;
+        acceptImageFiles(pastedFiles);
     }
 }
 
@@ -802,8 +851,15 @@ async function sendPrompt(forcedText = null, options = {}) {
         await ensureDiscussion();
     }
 
+    // Snapshot the staged images BEFORE draining them: the payload below reads
+    // this list, and draining first silently sent an image-less turn. The
+    // preview URLs are detached (not revoked) so the optimistic user bubble can
+    // still paint them while the upload is in flight.
+    const imageFiles = stagedImages.value.map(item => item.file);
+    const localImageUrls = stagedImages.value.map(item => item.previewUrl);
+
     prompt.value = '';
-    pastedImage.value = null;
+    detachStagedImages();
     isSending.value = true;
     changedPaths.value = [];
     chatFollowBottom.value = true;
@@ -818,9 +874,19 @@ async function sendPrompt(forcedText = null, options = {}) {
         // the turn being resent already exists in the transcript, so only the
         // assistant reply is new. Without it the panel shows the same prompt
         // twice and both copies get persisted server-side.
+        // Images staged in the composer travel on the same payload the main
+        // ChatInput uses: `image_files` (raw Files) is uploaded by the store to
+        // the chat-image endpoint and forwarded as `image_server_paths_json`,
+        // which is what feeds the model's vision encoder. Resends keep the
+        // existing text-only contract (the turn is replayed, not re-attached).
         const payload = options.isResend
             ? { prompt: text, is_resend: true, parent_message_id: options.anchorId || null }
-            : { prompt: text };
+            : {
+                prompt: text,
+                image_server_paths: [],
+                localImageUrls,
+                image_files: imageFiles,
+            };
         await discussionsStore.sendMessage(payload);
         // `sendMessage()` resolves when the request has been accepted, not when
         // the assistant finished writing: generation usually continues as a
@@ -1090,6 +1156,8 @@ async function toggleEffortMaster() {
 async function resetCompanionDefaults() {
     if (!canEdit.value) return;
     try {
+        // Dropping the explicit effort hands control back to the user's global
+        // reasoning settings (backend falls back to them per turn).
         await appsStore.saveCompanionConfig({ effort: null });
     } catch (e) {
         // The store already surfaced the failure.
@@ -1154,8 +1222,43 @@ async function clearAllRagStores() {
 }
 
 
-const capabilities = computed(() => companionConfig.value?.capabilities || {});
-const companionEffort = computed(() => companionConfig.value?.effort - null);
+/**
+ * Capabilities the companion will ACTUALLY use on the next turn.
+ *
+ * The stored `companion_config.capabilities` map is deliberately SPARSE: an
+ * absent key means "inherit the user's own chat flag" (see
+ * `read_companion()` in apps_studio_templates.py). Rendering that sparse map
+ * directly made every untouched switch read as OFF, so the panel disagreed
+ * with the user's Generation Controls even though the backend was honouring
+ * them. Resolve the effective value instead: user flag, overridden by an
+ * explicit companion key when one was stored.
+ */
+const capabilities = computed(() => {
+    const userFlags = authStore.user || {};
+    const explicit = companionConfig.value?.capabilities || {};
+    const resolved = {};
+    for (const item of CAPABILITY_ITEMS) {
+        resolved[item.key] = Object.prototype.hasOwnProperty.call(explicit, item.key)
+            ? Boolean(explicit[item.key])
+            : Boolean(userFlags[item.key]);
+    }
+    return resolved;
+});
+
+/**
+ * Reasoning effort shown in the panel: the companion's explicit level, else
+ * the user's global reasoning settings so the switch mirrors what the backend
+ * falls back to (`COMPANION EFFORT` in backend/generation/llm.py).
+ */
+const companionEffort = computed(() => {
+    const stored = companionConfig.value?.effort ?? null;
+    if (stored) return stored;
+    const user = authStore.user || {};
+    if (user.reasoning_activation) return user.reasoning_effort || 'low';
+    return null;
+});
+
+
 const attachedSkillNames = computed(() => companionConfig.value?.skills || []);
 
 const attachedSkills = computed(() =>
@@ -1206,6 +1309,9 @@ async function loadDesignPanel() {
 }
 
 async function toggleCapability(key) {
+    // Persist the FULL resolved map, not just the toggled key: once the user
+    // touches one switch, every visible switch becomes an explicit companion
+    // override, so the panel and the backend can never drift apart again.
     const next = { ...capabilities.value, [key]: !capabilities.value[key] };
     try {
         await appsStore.saveCompanionConfig({ capabilities: next });
@@ -1265,6 +1371,8 @@ watch(
 // fire this once for nothing and reload the preview/files needlessly.
 watch(generationInProgress, async (generating, wasGenerating) => {
     if (!wasGenerating || generating) return;
+    // End of turn: refresh the APP FILES only (never the transcript) so the
+    // editor and preview show what the assistant just wrote.
     await syncAfterGeneration();
     await scrollChatToBottom();
 });
@@ -1550,7 +1658,24 @@ function openVersionsFor(path) {
                                     >Save</button>
                                 </div>
                             </div>
-                            <p v-else class="whitespace-pre-wrap">{{ msg.content }}</p>
+                            <template v-else>
+                                <div
+                                    v-if="messageImages(msg).length"
+                                    class="mb-1.5 flex flex-wrap gap-1.5"
+                                >
+                                    <button
+                                        v-for="(src, index) in messageImages(msg)"
+                                        :key="`${msg.id}-img-${index}`"
+                                        type="button"
+                                        @click="openMessageImage(msg, index)"
+                                        class="rounded-lg overflow-hidden border border-white/40 cursor-zoom-in"
+                                        :title="`Image ${index + 1} of ${messageImages(msg).length}`"
+                                    >
+                                        <img :src="src" alt="" class="w-16 h-16 object-cover" />
+                                    </button>
+                                </div>
+                                <p class="whitespace-pre-wrap">{{ msg.content }}</p>
+                            </template>
                         </template>
 
                         <!-- Assistant turn: reasoning + protocol tags collapsed, rounds as dividers -->
@@ -1745,7 +1870,7 @@ function openVersionsFor(path) {
                     </div>
                 </div>
 
-                <div v-if="isGenerating" class="flex items-center gap-1.5 text-[10px] text-gray-500 font-bold uppercase tracking-wider">
+                <div v-if="isGenerating && hasStreamingMessage" class="flex items-center gap-1.5 text-[10px] text-gray-500 font-bold uppercase tracking-wider">
                     <span class="flex gap-0.5">
                         <span class="thinking-pip"></span>
                         <span class="thinking-pip" style="animation-delay:120ms"></span>
@@ -1816,19 +1941,23 @@ function openVersionsFor(path) {
             </div>
 
             <div class="shrink-0 p-2 border-t border-border-main">
-                <!-- Pasted image waiting for the next turn. -->
-                <div v-if="pastedImage" class="mb-1.5 flex items-center gap-2 rounded-lg border border-border-main bg-bg-main p-1.5">
-                    <img :src="pastedImage.dataUrl" alt="" class="w-10 h-10 rounded object-cover shrink-0" />
-                    <span class="text-[10px] text-gray-500 truncate grow">{{ pastedImage.name }}</span>
-                    <IconAnimateSpin v-if="isUploadingPastedImage" class="w-3 h-3 shrink-0 animate-spin text-blue-500" />
-                    <button
-                        v-else
-                        @click="clearPastedImage"
-                        class="p-0.5 rounded text-gray-400 hover:text-red-600 dark:hover:text-red-400 shrink-0"
-                        title="Remove this image"
+                <!-- Images staged for the next turn (sent as vision attachments). -->
+                <div v-if="stagedImages.length" class="mb-1.5 flex flex-wrap gap-1.5">
+                    <div
+                        v-for="(img, index) in stagedImages"
+                        :key="`staged-${index}`"
+                        class="relative group rounded-lg overflow-hidden border border-border-main"
                     >
-                        <IconXMark class="w-3 h-3" />
-                    </button>
+                        <img :src="img.previewUrl" alt="" class="w-14 h-14 object-cover" />
+                        <button
+                            type="button"
+                            @click="removeStagedImage(index)"
+                            class="absolute top-0.5 right-0.5 p-0.5 rounded bg-black/55 text-white opacity-0 group-hover:opacity-100 transition-opacity"
+                            :title="`Remove ${img.file?.name || 'image'}`"
+                        >
+                            <IconXMark class="w-3 h-3" />
+                        </button>
+                    </div>
                 </div>
 
                 <div class="flex items-end gap-1.5">
@@ -1847,6 +1976,7 @@ function openVersionsFor(path) {
                         :discussion-id="currentDiscussionId"
                         :disabled="isGenerating"
                         @attached="handleAttached"
+                        @attach-images="handleAttachImages"
                         class="shrink-0"
                     />
 
