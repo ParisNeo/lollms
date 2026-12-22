@@ -42,6 +42,14 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-22 01:01]
+
+- Fix custom scrollbar implementations and related UI component optimizations
+
+## [2026-12-22 00:56]
+
+- `Fix version bump of lollms-client to 1.24.3`
+
 ## [2026-12-22 19:34]
 
 - chore: update application with flow studio, social features, and help documentation
