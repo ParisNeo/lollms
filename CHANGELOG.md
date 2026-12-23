@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-23 08:18]
+
+- build(frontend): rebuild dist assets and update webui dependencies
+
 ## [2026-12-23 05:04]
 
 - feat: add flow engine improvements, workspace artifact sync, and studio UI updates
