@@ -28,7 +28,7 @@ from backend.db.models.saved_artefact import SavedArtefact
 from backend.db.models.db_task import ScheduledTask # Assuming we will add this
 from ascii_colors import ASCIIColors, trace_exception
 
-
+import uuid
 @compiles(DropTable, "sqlite")
 def _drop_table(element, compiler, **kw):
     return "DROP TABLE %s;" % compiler.preparer.format_table(element.element)
