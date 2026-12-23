@@ -40,6 +40,19 @@ export function useChatVoiceInput() {
     let startedAt = 0;
     let silenceAccumMs = 0;
     let lastSampleAt = 0;
+    // One in-flight stop per recording: concurrent stop() callers (manual
+    // click + silence auto-stop) share the same promise instead of overwriting
+    // the recorder's onstop handler and stranding the first promise forever.
+    let stopPromise = null;
+    // Ensures the silence auto-stop callback fires exactly once per recording.
+    let autoStopFired = false;
+    // True once the analyser has seen at least one non-silent frame. Silence
+    // must NOT accumulate before speech has started, otherwise the very first
+    // words of an utterance can be cut by an early auto-stop.
+    let hasSpeech = false;
+    // Upper bound on how long to wait for speech to begin before auto-stopping
+    // an idle recording (a user who tapped the mic and said nothing).
+    const SPEECH_ONSET_TIMEOUT_MS = 6000;
 
     function _tick() {
         const now = performance.now();
@@ -60,11 +73,17 @@ export function useChatVoiceInput() {
         next.push(level);
         levelHistory.value = next;
 
-        // Silence-based end-of-speech detection.
+        // Silence-based end-of-speech detection. Speech onset gates the
+        // accumulator: before any non-silent frame is seen, silence does not
+        // accumulate (so the opening words can never be cut by an early stop).
         const dt = lastSampleAt ? now - lastSampleAt : LEVEL_UPDATE_MS;
         lastSampleAt = now;
-        if (rms < SILENCE_RMS_THRESHOLD) silenceAccumMs += dt;
-        else silenceAccumMs = 0;
+        if (rms >= SILENCE_RMS_THRESHOLD) {
+            hasSpeech = true;
+            silenceAccumMs = 0;
+        } else if (hasSpeech) {
+            silenceAccumMs += dt;
+        }
         return { rms, dt };
     }
 
@@ -101,12 +120,11 @@ export function useChatVoiceInput() {
         mediaStream = await navigator.mediaDevices.getUserMedia({
             audio: { echoCancellation: true, noiseSuppression: true },
         });
-        audioChunks = [];
-        mediaRecorder = new MediaRecorder(mediaStream);
-        mediaRecorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) audioChunks.push(e.data); };
-        mediaRecorder.start();
 
-        // WebAudio analyser for the level animation + silence detection.
+        // Build the WebAudio analyser BEFORE starting the recorder: creating an
+        // AudioContext can momentarily suspend the capture graph on some
+        // platforms, and doing it first guarantees the MediaRecorder captures
+        // the very first syllable.
         try {
             const AC = window.AudioContext || window.webkitAudioContext;
             audioContext = new AC();
@@ -116,30 +134,61 @@ export function useChatVoiceInput() {
             source.connect(analyser);
         } catch (_) { audioContext = null; analyser = null; }
 
+        audioChunks = [];
+        mediaRecorder = new MediaRecorder(mediaStream);
+        mediaRecorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) audioChunks.push(e.data); };
+        // Stream 250 ms chunks: audio is flushed continuously so a stop can
+        // never lose the buffered beginning of the recording.
+        mediaRecorder.start(250);
+
         startedAt = performance.now();
         lastSampleAt = 0;
         silenceAccumMs = 0;
+        stopPromise = null;
+        autoStopFired = false;
+        hasSpeech = false;
         _resetVisuals();
         isRecording.value = true;
 
         levelTimer = setInterval(() => {
             if (!isRecording.value) return;
             _tick();
-            if (silenceMs > 0 && elapsedMs.value >= minMs && silenceAccumMs >= silenceMs) {
-                // Auto end-of-speech reached: stop and let the caller transcribe.
+            if (autoStopFired || silenceMs <= 0) return;
+            // End-of-speech: require actual speech to have occurred and the
+            // sustained-silence window to be met (gated by minMs so a very
+            // short utterance is never truncated).
+            const sustainedSilence = hasSpeech && elapsedMs.value >= minMs && silenceAccumMs >= silenceMs;
+            // Idle timeout: the user tapped mic and never spoke.
+            const idleTimeout = !hasSpeech && elapsedMs.value >= SPEECH_ONSET_TIMEOUT_MS;
+            if (sustainedSilence || idleTimeout) {
+                // Notify the caller exactly once. The caller owns the single
+                // stop() call (it awaits the blob and transcribes it); we must
+                // NOT call stop() here as well, or the two concurrent stops
+                // would race on recorder.onstop.
+                autoStopFired = true;
                 if (typeof onAutoStop === 'function') onAutoStop();
-                stop();
             }
         }, LEVEL_UPDATE_MS);
     }
 
-    /** Stop the active recording and resolve with the captured Blob (or null). */
+    /** Stop the active recording and resolve with the captured Blob (or null).
+     *
+     * Idempotent: concurrent callers (manual stop + auto-stop) share the same
+     * in-flight promise. Without this, a second stop() overwrote
+     * `recorder.onstop`, so the first promise never resolved and the
+     * transcription flow silently died.
+     */
     function stop() {
-        return new Promise((resolve) => {
+        if (stopPromise) return stopPromise;
+        stopPromise = new Promise((resolve) => {
+            const settle = (blob) => {
+                stopPromise = null;
+                resolve(blob);
+            };
             if (!isRecording.value || !mediaRecorder) {
                 isRecording.value = false;
                 _cleanupMedia();
-                resolve(null);
+                settle(null);
                 return;
             }
             const recorder = mediaRecorder;
@@ -150,22 +199,35 @@ export function useChatVoiceInput() {
                 _cleanupMedia();
                 mediaRecorder = null;
                 audioChunks = [];
-                resolve(blob);
+                settle(blob);
             };
             recorder.onstop = finalize;
             // Guard against a recorder already in an inactive state.
-            if (recorder.state === 'inactive') finalize();
-            else recorder.stop();
+            if (recorder.state === 'inactive') {
+                finalize();
+            } else {
+                // Flush any buffered audio before stopping so no trailing (or
+                // leading, timeslice-pending) chunk is lost.
+                try { recorder.requestData(); } catch (_) { /* noop */ }
+                recorder.stop();
+            }
         });
+        return stopPromise;
     }
 
     /** Abort recording without producing a Blob (cancel button / cancel token). */
     function cancel() {
         if (levelTimer) { clearInterval(levelTimer); levelTimer = null; }
         isRecording.value = false;
-        try { mediaRecorder?.stop(); } catch (_) { /* noop */ }
+        // Detach the stop handler so the aborted recorder cannot resolve a
+        // pending stopPromise with a stale blob.
+        if (mediaRecorder) {
+            mediaRecorder.onstop = null;
+            try { mediaRecorder.stop(); } catch (_) { /* noop */ }
+        }
         mediaRecorder = null;
         audioChunks = [];
+        stopPromise = null;
         _cleanupMedia();
         _resetVisuals();
     }

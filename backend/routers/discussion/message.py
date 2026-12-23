@@ -517,11 +517,16 @@ def build_message_router(router: APIRouter):
     async def generate_message_audio_task(
         discussion_id: str,
         message_id: str,
+        language: Optional[str] = Form(default=None),
         current_user: UserAuthDetails = Depends(get_current_active_user),
         db: Session = Depends(get_db)
     ):
         """
         Triggers a background task to generate a WAV file for a specific message.
+
+        An optional ``language`` form override forces the synthesis language;
+        when omitted the task resolves it from the user's response-language
+        preference and auto-detects from the message text.
         """
         # Permissions check
         await get_discussion_and_owner_for_request(discussion_id, current_user, db, 'view')
@@ -530,7 +535,7 @@ def build_message_router(router: APIRouter):
         db_task = task_manager.submit_task(
             name=f"Generating Audio for Message",
             target=_generate_message_audio_task,
-            args=(current_user.username, discussion_id, message_id),
+            args=(current_user.username, discussion_id, message_id, language),
             description=f"AI is synthesizing speech for the selected response.",
             owner_username=current_user.username
         )

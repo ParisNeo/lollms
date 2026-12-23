@@ -413,8 +413,17 @@ def me(request: Request) -> Dict[str, Any]:
     }}
 
 
+def _cookie_secure(request: Optional[Request]) -> bool:
+    """True when the request arrived over HTTPS (direct or via a proxy)."""
+    if request is None:
+        return False
+    scheme = getattr(getattr(request, "url", None), "scheme", "")
+    forwarded = str(request.headers.get("x-forwarded-proto", "")).lower()
+    return scheme == "https" or forwarded == "https"
+
+
 @app.post("/api/auth/register", status_code=201)
-def auth_register(payload: Dict[str, Any] = Body(...), response: Response = None) -> Dict[str, Any]:
+def auth_register(payload: Dict[str, Any] = Body(...), request: Request = None, response: Response = None) -> Dict[str, Any]:
     """Create an account and start a session (only when auth is enabled)."""
     if not AUTH_REQUIRED:
         raise HTTPException(status_code=404, detail="This app does not use accounts.")
@@ -439,12 +448,12 @@ def auth_register(payload: Dict[str, Any] = Body(...), response: Response = None
     finally:
         connection.close()
     if response is not None:
-        response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", path="/")
+        response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", path="/", secure=_cookie_secure(request))
     return {{"username": username, "is_admin": bool(is_admin), "authenticated": True}}
 
 
 @app.post("/api/auth/login")
-def auth_login(payload: Dict[str, Any] = Body(...), response: Response = None) -> Dict[str, Any]:
+def auth_login(payload: Dict[str, Any] = Body(...), request: Request = None, response: Response = None) -> Dict[str, Any]:
     if not AUTH_REQUIRED:
         raise HTTPException(status_code=404, detail="This app does not use accounts.")
     username = str(payload.get("username") or "").strip()
@@ -460,7 +469,7 @@ def auth_login(payload: Dict[str, Any] = Body(...), response: Response = None) -
     finally:
         connection.close()
     if response is not None:
-        response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", path="/")
+        response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", path="/", secure=_cookie_secure(request))
     return {{"username": username, "is_admin": bool(row["is_admin"]), "authenticated": True}}
 
 

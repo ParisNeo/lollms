@@ -9,6 +9,7 @@ import { useDataStore } from '../../stores/data';
 import { useTasksStore } from '../../stores/tasks';
 import { storeToRefs } from 'pinia';
 import AuthenticatedImage from '../ui/AuthenticatedImage.vue';
+import AuthenticatedAudio from '../ui/AuthenticatedAudio.vue';
 import MessageContentRenderer from '../ui/MessageContentRenderer/MessageContentRenderer.vue';
 import StepDetail from './StepDetail.vue';
 import WaitingIndicator from './WaitingIndicator.vue';
@@ -577,6 +578,11 @@ function handleSpeak() {
     if (props.message.metadata?.audio_url || props.message.isGeneratingAudio) return;
     
     discussionsStore.generateTTSForMessage(props.message.id);
+}
+
+function regenerateAudioInLanguage(language) {
+    if (props.message.isGeneratingAudio) return;
+    discussionsStore.generateTTSForMessage(props.message.id, language || null);
 }
 
 function isUrl(str) {
@@ -1868,16 +1874,39 @@ function getSimilarityColor(score) { if (score === undefined || score === null) 
                         <div class="flex items-center gap-2 mb-1">
                             <IconSpeakerWave class="w-3 h-3 text-blue-500" />
                             <span class="text-[9px] font-black uppercase tracking-widest text-gray-400">Audio Response</span>
+                            <!-- Re-synthesize in a specific language (auto-detected by default) -->
+                            <select
+                                class="ml-auto text-[10px] font-semibold rounded-md border px-1.5 py-0.5 cursor-pointer"
+                                style="background-color: var(--brand-bg-elevated); border-color: var(--brand-border-muted); color: var(--brand-text-dim);"
+                                title="Re-synthesize this message in another language"
+                                @change="regenerateAudioInLanguage($event.target.value); $event.target.value = ''"
+                            >
+                                <option value="">🌐 Language…</option>
+                                <option value="auto">Auto-detect</option>
+                                <option value="en">English</option>
+                                <option value="fr">Français</option>
+                                <option value="es">Español</option>
+                                <option value="de">Deutsch</option>
+                                <option value="it">Italiano</option>
+                                <option value="pt">Português</option>
+                                <option value="nl">Nederlands</option>
+                                <option value="ar">العربية</option>
+                                <option value="ru">Русский</option>
+                                <option value="zh">中文</option>
+                                <option value="ja">日本語</option>
+                                <option value="ko">한국어</option>
+                            </select>
                         </div>
-                        <audio
-                            ref="audioPlayerRef"
-                            :src="message.metadata.audio_url"
-                            controls
+                        <!-- The audio endpoint is authenticated (Bearer), which a
+                             plain <audio src> cannot send; AuthenticatedAudio
+                             fetches it through the API client into a blob URL. -->
+                        <AuthenticatedAudio
                             class="w-full h-10 rounded-xl"
+                            :src="message.metadata.audio_url"
                             @play="discussionsStore.playAudio(message.id, $event.target)"
                             @pause="discussionsStore.onAudioPausedOrEnded(message.id)"
                             @ended="discussionsStore.onAudioPausedOrEnded(message.id)"
-                        ></audio>
+                        />
                     </div>
                 </div>
 
@@ -1970,11 +1999,6 @@ function getSimilarityColor(score) { if (score === undefined || score === null) 
                             <IconToken class="w-3 h-3" />
                             <span>{{ message.token_count }} Tokens</span>
                         </div>
-                        
-                        <!-- Discreet TTS Trigger -->
-                        <button v-if="isAi && isTtsActive" @click="handleSpeak" class="modal-close-btn" :class="{'animate-pulse text-blue-500': messageTtsState.isLoading}">
-                            <IconSpeakerWave class="w-3.5 h-3.5" />
-                        </button>
                     </div>
                     <div v-if="!isEditing" class="shrink-0 flex items-center gap-1">
                         <!-- User turns keep their action bar permanently visible: editing and

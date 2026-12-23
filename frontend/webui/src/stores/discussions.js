@@ -357,10 +357,16 @@ export const useDiscussionsStore = defineStore('discussions', () => {
         return new Blob([response.data], { type: 'audio/wav' });
     }
 
-    async function generateTTSForMessage(messageId) {
+    async function generateTTSForMessage(messageId, language = null) {
         if (!currentDiscussionId.value) return;
         try {
-            const response = await apiClient.post(`/api/discussions/${currentDiscussionId.value}/messages/${messageId}/generate_audio`);
+            const formData = new FormData();
+            if (language) formData.append('language', language);
+            const response = await apiClient.post(
+                `/api/discussions/${currentDiscussionId.value}/messages/${messageId}/generate_audio`,
+                formData,
+                { headers: { 'Content-Type': 'multipart/form-data' } }
+            );
             const task = response.data;
             tasksStore.addTask(task);
 
@@ -368,6 +374,12 @@ export const useDiscussionsStore = defineStore('discussions', () => {
             if (msg) {
                 msg.isGeneratingAudio = true;
                 msg.audioTaskId = task.id;
+                // A language override re-synthesizes: drop the previous URL so
+                // the player shows the "Synthesizing..." state again and picks
+                // up the new audio when the task completes.
+                if (language && msg.metadata?.audio_url) {
+                    delete msg.metadata.audio_url;
+                }
             }
             uiStore.addNotification('Voice synthesis started in background...', 'info');
         } catch (error) {
@@ -377,15 +389,29 @@ export const useDiscussionsStore = defineStore('discussions', () => {
 
     async function transcribeAudio(audioBlob, language = null) {
         const formData = new FormData();
-        formData.append('file', audioBlob, 'recording.wav');
+        // The recorder produces a webm (or ogg/m4a) blob: preserve the real
+        // extension so the server-side normaliser can transcode it instead of
+        // mis-labelling a webm stream as a WAV file.
+        const mime = String(audioBlob?.type || '');
+        const ext = mime.includes('webm') ? 'webm'
+            : mime.includes('ogg') ? 'ogg'
+            : mime.includes('mp4') ? 'm4a'
+            : mime.includes('mpeg') ? 'mp3'
+            : 'wav';
+        formData.append('file', audioBlob, `recording.${ext}`);
         if (language) formData.append('language', language);
         try {
             const response = await apiClient.post('/api/discussions/stt', formData, {
                 headers: { 'Content-Type': 'multipart/form-data' },
             });
-            return response.data.text;
+            return (response.data?.text || '').trim();
         } catch (error) {
-            uiStore.addNotification('Speech-to-text transcription failed.', 'error');
+            // Surface the real backend reason (e.g. STT binding missing) instead
+            // of a generic message so the user knows what to fix.
+            const detail = error?.response?.data?.detail
+                || error?.message
+                || 'Speech-to-text transcription failed.';
+            uiStore.addNotification(`Speech-to-text transcription failed: ${detail}`, 'error');
             console.error('STT Error:', error);
             return null;
         }

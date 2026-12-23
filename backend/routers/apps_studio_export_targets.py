@@ -481,7 +481,12 @@ app.post("/api/auth/register", (req, res) => {
     .run(username, hashPassword(password, salt), isAdmin);
   const token = crypto.randomBytes(32).toString("base64url");
   db.prepare("INSERT INTO sessions (token, username) VALUES (?, ?)").run(token, username);
-  res.cookie(SESSION_COOKIE, token, { httpOnly: true, sameSite: "lax", path: "/" });
+  res.cookie(SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    secure: Boolean(req.secure) || String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https",
+  });
   res.status(201).json({ username, is_admin: Boolean(isAdmin), authenticated: true });
 });
 
@@ -497,7 +502,12 @@ app.post("/api/auth/login", (req, res) => {
   }
   const token = crypto.randomBytes(32).toString("base64url");
   db.prepare("INSERT INTO sessions (token, username) VALUES (?, ?)").run(token, username);
-  res.cookie(SESSION_COOKIE, token, { httpOnly: true, sameSite: "lax", path: "/" });
+  res.cookie(SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    secure: Boolean(req.secure) || String(req.headers["x-forwarded-proto"] || "").toLowerCase() === "https",
+  });
   res.json({ username, is_admin: Boolean(row.is_admin), authenticated: true });
 });
 
@@ -1074,7 +1084,7 @@ if (strpos($path, '/api/') === 0) {
             ->execute([$username, password_hash($password, PASSWORD_DEFAULT), $isAdmin]);
         $token = bin2hex(random_bytes(32));
         $adb->prepare('INSERT INTO sessions (token, username) VALUES (?, ?)')->execute([$token, $username]);
-        setcookie(SESSION_COOKIE, $token, ['httponly' => true, 'samesite' => 'Lax', 'path' => '/']);
+        setcookie(SESSION_COOKIE, $token, ['httponly' => true, 'samesite' => 'Lax', 'path' => '/', 'secure' => (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')]);
         json_out(['username' => $username, 'is_admin' => (bool)$isAdmin, 'authenticated' => true], 201);
         return true;
     }
@@ -1092,7 +1102,7 @@ if (strpos($path, '/api/') === 0) {
         }
         $token = bin2hex(random_bytes(32));
         $adb->prepare('INSERT INTO sessions (token, username) VALUES (?, ?)')->execute([$token, $username]);
-        setcookie(SESSION_COOKIE, $token, ['httponly' => true, 'samesite' => 'Lax', 'path' => '/']);
+        setcookie(SESSION_COOKIE, $token, ['httponly' => true, 'samesite' => 'Lax', 'path' => '/', 'secure' => (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')]);
         json_out(['username' => $username, 'is_admin' => (bool)$row['is_admin'], 'authenticated' => true]);
         return true;
     }

@@ -262,6 +262,11 @@
                                     :title="`Context visibility: ${visibilityLabel(row.entry.visibility)}`"
                                 >{{ visibilityShort(row.entry.visibility) }}</span>
                                 <span
+                                    v-if="row.entry.binary && row.entry.available === false"
+                                    class="text-[8px] font-black uppercase tracking-wider px-1 rounded shrink-0 bg-red-100 text-red-600 dark:bg-red-900/40 dark:text-red-300"
+                                    title="This asset is registered but its file is missing on disk — regenerate or re-upload it."
+                                >MISSING</span>
+                                <span
                                     v-if="isDirty(row.entry.path)"
                                     class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"
                                     title="Unsaved changes"
@@ -392,7 +397,9 @@
                                         <IconPhoto class="w-10 h-10 opacity-40" />
                                         <p class="text-xs font-bold">Image not available</p>
                                         <p class="text-[10px] max-w-xs text-gray-500">
-                                            The file is listed but the server returned no image bytes.
+                                            {{ selectedEntryMissing
+                                                ? 'This asset is registered but its file is missing on disk.'
+                                                : 'The file is listed but the server returned no image bytes.' }}
                                             Ask the companion to regenerate it, or upload it again.
                                         </p>
                                     </div>
@@ -1389,6 +1396,12 @@ const isBinarySelected = computed(() => {
     return !!entry?.binary;
 });
 
+const selectedEntryMissing = computed(() => {
+    if (!selectedPath.value) return false;
+    const entry = fileList.value.find(f => f.path === selectedPath.value);
+    return !!entry && entry.binary && entry.available === false;
+});
+
 const isImageSelected = computed(() => {
     const ext = (selectedPath.value || '').split('.').pop()?.toLowerCase();
     return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'bmp'].includes(ext);
@@ -1560,6 +1573,13 @@ async function setFileVisibility(path, visibility) {
 
 function selectFile(path) {
     selectedPath.value = path;
+    // Selecting a file should surface it immediately: if the user is on the
+    // Companion / Preview pane, switch to the Editor pane so the code or the
+    // image preview for the chosen file is actually visible.
+    if (path && paneTab.value !== 'editor') {
+        paneTouched.value = true;
+        paneTab.value = 'editor';
+    }
 }
 
 function onEditorInput(value) {

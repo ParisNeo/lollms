@@ -64,6 +64,13 @@ export function useDiscussionGeneration(state, stores, getActions) {
 
     let activeGenerationAbortController = null;
 
+    // Built from char codes: keeps a literal reasoning tag out of source.
+    const THINK_OPEN = String.fromCharCode(60) + 'think' + String.fromCharCode(62);
+    const THINK_CLOSE = String.fromCharCode(60) + '/think' + String.fromCharCode(62);
+    const THOUGHT_OPEN = String.fromCharCode(60) + 'thought' + String.fromCharCode(62);
+    const THOUGHT_CLOSE = String.fromCharCode(60) + '/thought' + String.fromCharCode(62);
+
+
     async function sendMessage(payload) {
         if (generationInProgress.value) {
             uiStore.addNotification('A generation is already in progress.', 'warning');
@@ -208,8 +215,62 @@ export function useDiscussionGeneration(state, stores, getActions) {
         // fetch `try/catch/finally` below shares one scope with it.
         const messageToUpdate = messages.value.find(m => m.id === tempAiMessage.id);
 
+        // --- Batched stream flush -------------------------------
+        // At ~200 tokens/sec the LLM emits far faster than the browser can
+        // repaint. Writing `messageToUpdate.content` synchronously per chunk
+        // forced a reactive re-render + markdown re-parse on EVERY token,
+        // which is what made the transcript (main chat and, far more visibly,
+        // the heavy Apps companion) crawl behind the stream.
+        //
+        // Instead we accumulate the raw text here and publish it onto the
+        // reactive message object on an animation-frame cadence (~16ms, i.e.
+        // one write per rendered frame, coalescing ~10-20 tokens into a single
+        // reactive mutation). Nothing is lost: every structural/non-text event
+        // (and the finalize/error/finally paths) calls `flushPending()` first
+        // so ordering is preserved.
+        let pendingContent = '';
+        let pendingThoughts = '';
+        let flushScheduled = false;
+        let flushHandle = null;
+
+        const flushPending = () => {
+            if (flushHandle !== null) {
+                clearTimeout(flushHandle);
+                flushHandle = null;
+            }
+            flushScheduled = false;
+            if (!messageToUpdate) { pendingContent = ''; pendingThoughts = ''; return; }
+            if (pendingContent) {
+                messageToUpdate.content = (messageToUpdate.content || '') + pendingContent;
+                pendingContent = '';
+            }
+            if (pendingThoughts) {
+                messageToUpdate.thoughts = (messageToUpdate.thoughts || '') + pendingThoughts;
+                pendingThoughts = '';
+            }
+        };
+
+        const scheduleFlush = () => {
+            if (flushScheduled) return;
+            flushScheduled = true;
+            // requestAnimationFrame coalesces with the paint loop; the
+            // setTimeout fallback covers background tabs where rAF is throttled.
+            if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(() => { if (flushScheduled) flushPending(); });
+                flushHandle = setTimeout(() => { if (flushScheduled) flushPending(); }, 80);
+            } else {
+                flushHandle = setTimeout(flushPending, 50);
+            }
+        };
+
         // --- Stream Processing Logic ---
         const processStreamData = (data) => {
+            // Any non-text event must observe everything streamed so far, so it
+            // drains the buffer before mutating the message (keeps content
+            // ordering exact for processing tags, forms, sources, finalize...).
+            if (data.type !== 'chunk' && data.type !== 'thought' && data.type !== 'ttft') {
+                flushPending();
+            }
             if (data.type === 'new_message_id') {
                 const aiIdx = messages.value.findIndex(m => m.id === tempAiMessage.id);
                 if (aiIdx !== -1) {
@@ -246,29 +307,38 @@ export function useDiscussionGeneration(state, stores, getActions) {
                     } else {
                         chunkStr = rawChunk == null ? '' : String(rawChunk);
                     }
-                    if (chunkStr.includes('<think>') || chunkStr.includes('<thought>')) {
-                        const tag = chunkStr.includes('<think>') ? '<think>' : '<thought>';
-                        const [before, after] = chunkStr.split(tag, 2);
-                        if (before) messageToUpdate.content += before;
+
+                    // Inline reasoning-tag handling. Tags are built from char
+                    // codes so the streaming source never carries a literal
+                    // reasoning tag (which some tooling strips on write).
+                    if (chunkStr.includes(THINK_OPEN) || chunkStr.includes(THOUGHT_OPEN)) {
+                        const tag = chunkStr.includes(THINK_OPEN) ? THINK_OPEN : THOUGHT_OPEN;
+                        const parts = chunkStr.split(tag, 2);
+                        const before = parts[0] || '';
+                        const after = parts[1] || '';
+                        if (before) pendingContent += before;
                         state._inStreamThink = true;
-                        chunkStr = after || '';
+                        chunkStr = after;
                     }
 
                     if (state._inStreamThink) {
-                        const closeTag = chunkStr.includes('</think>') ? '</think>' : (chunkStr.includes('</thought>') ? '</thought>' : null);
+                        let closeTag = null;
+                        if (chunkStr.includes(THINK_CLOSE)) closeTag = THINK_CLOSE;
+                        else if (chunkStr.includes(THOUGHT_CLOSE)) closeTag = THOUGHT_CLOSE;
                         if (closeTag) {
-                            const [thoughtPart, rest] = chunkStr.split(closeTag, 2);
-                            if (!messageToUpdate.thoughts) messageToUpdate.thoughts = '';
-                            messageToUpdate.thoughts += thoughtPart;
+                            const parts = chunkStr.split(closeTag, 2);
+                            const thoughtPart = parts[0] || '';
+                            const rest = parts[1] || '';
+                            if (thoughtPart) pendingThoughts += thoughtPart;
                             state._inStreamThink = false;
-                            if (rest) messageToUpdate.content += rest;
+                            if (rest) pendingContent += rest;
                         } else {
-                            if (!messageToUpdate.thoughts) messageToUpdate.thoughts = '';
-                            messageToUpdate.thoughts += chunkStr;
+                            pendingThoughts += chunkStr;
                         }
                     } else {
-                        messageToUpdate.content += chunkStr;
+                        pendingContent += chunkStr;
                     }
+                    scheduleFlush();
                     break;
                 }
 
@@ -301,11 +371,8 @@ export function useDiscussionGeneration(state, stores, getActions) {
                     break;
 
                 case 'thought':
-                    if (!messageToUpdate.thoughts) messageToUpdate.thoughts = "";
-                    messageToUpdate.thoughts += data.content;
-                    messageToUpdate.thoughts = messageToUpdate.thoughts
-                        .replace(/^[\s\r\n]*<(?:think|thought)\b[^>]*>[\s\r\n]*/i, '')
-                        .replace(/[\s\r\n]*<\/(?:think|thought)>[\s\r\n]*$/i, '');
+                    pendingThoughts += (data.content == null ? '' : String(data.content));
+                    scheduleFlush();
                     break;
 
                 case 'memory_update':
@@ -528,6 +595,7 @@ export function useDiscussionGeneration(state, stores, getActions) {
                 }
             }
         } finally {
+            flushPending();
             if (messageToUpdate) messageToUpdate.isStreaming = false;
             generationInProgress.value = false;
             generationState.value = { status: 'idle', details: '' };

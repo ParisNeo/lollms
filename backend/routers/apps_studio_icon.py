@@ -156,6 +156,7 @@ def _persist_icon(
     from backend.routers.apps_studio import (
         _bump_files_rev,
         _ensure_project_workspace,
+        _forget_materialized,
         _read_settings,
         _write_settings,
     )
@@ -176,6 +177,9 @@ def _persist_icon(
     settings["icon"] = bytes_to_data_uri(data, Path(filename).suffix)
     _write_settings(discussion, _bump_files_rev(settings))
     discussion.commit()
+    # The icon file just changed: drop the materialisation memo so the next
+    # serve cannot be answered from the short trust window with the old icon.
+    _forget_materialized(project_id)
 
     return {
         "path": filename,

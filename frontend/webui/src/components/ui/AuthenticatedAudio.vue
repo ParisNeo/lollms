@@ -9,6 +9,9 @@
         controls 
         :src="audioUrl" 
         class="w-full h-8"
+        @play="emit('play', $event)"
+        @pause="emit('pause', $event)"
+        @ended="emit('ended', $event)"
         @error="handleAudioError"
     ></audio>
     <div v-else class="grow h-8 bg-red-50 dark:bg-red-900/20 rounded-lg flex items-center px-4 border border-red-200 dark:border-red-800">
@@ -26,6 +29,7 @@ import apiClient from '../../services/api';
 const props = defineProps({
   src: { type: String, required: true }
 });
+const emit = defineEmits(['play', 'pause', 'ended']);
 
 const audioUrl = ref(null);
 const isLoading = ref(true);

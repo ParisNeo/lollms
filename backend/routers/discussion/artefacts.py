@@ -1642,6 +1642,11 @@ def build_artefacts_router(router: APIRouter):
         if not token:
             return
         try:
+            is_https = (
+                request.url.scheme == "https"
+                or str(request.headers.get("x-forwarded-proto", "")).lower() == "https"
+                or bool(SERVER_CONFIG.get("secure_cookies"))
+            )
             response.set_cookie(
                 key="access_token",
                 value=token,
@@ -1649,6 +1654,7 @@ def build_artefacts_router(router: APIRouter):
                 path="/api/discussions/",
                 httponly=True,
                 samesite="lax",
+                secure=is_https,
             )
         except Exception:
             pass

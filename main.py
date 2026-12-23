@@ -59,6 +59,7 @@ import uvicorn
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, Depends, HTTPException, APIRouter, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, inspect as sa_inspect
@@ -835,6 +836,56 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["*"]
 )
+
+# --------------------------------------------------------------------------- #
+# Security headers + trusted hosts
+# --------------------------------------------------------------------------- #
+_SECURE_TRANSPORT = bool(
+    SERVER_CONFIG.get("https_enabled") or SERVER_CONFIG.get("secure_cookies")
+)
+
+
+def _allowed_hosts() -> list:
+    """Host header allow-list. Defaults to localhost + the configured bind host.
+
+    Extend via SERVER_CONFIG['allowed_hosts'] (list) or ALLOWED_HOSTS
+    (comma-separated). A wildcard ("*") is intentionally NOT the default: a
+    forged Host header is used by password-reset links, SSO redirect URIs and
+    cache poisoning. Behind a reverse proxy list the public hostname.
+    """
+    hosts = ["localhost", "127.0.0.1", "[::1]", "::1"]
+    configured = SERVER_CONFIG.get("host")
+    if configured and configured not in ("0.0.0.0", "::"):
+        hosts.append(str(configured))
+    hosts += [str(h).strip() for h in (SERVER_CONFIG.get("allowed_hosts") or []) if str(h).strip()]
+    env = os.getenv("ALLOWED_HOSTS", "")
+    hosts += [h.strip() for h in env.split(",") if h.strip()]
+    return list(dict.fromkeys(hosts))
+
+
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=_allowed_hosts(),
+)
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    """Baseline browser hardening headers on every response."""
+    response = await call_next(request)
+    # Prevents MIME-type sniffing and stops a JSON/HTML mixup becoming XSS.
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    # Blocks framing of the app by third-party sites (clickjacking).
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    # Limits referrer leakage to the origin only.
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    # Prevents flash/plugin cross-domain policy abuse.
+    response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
+    if _SECURE_TRANSPORT:
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
+    return response
 
 
 @app.exception_handler(Exception)

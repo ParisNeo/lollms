@@ -706,17 +706,29 @@ def _materialize_files(username: str, discussion, project_id: str, force: bool =
     root = _ensure_project_workspace(username, discussion, project_id)
     marker = root / ".files_rev"
 
-    # Drop any chat-tool binary stub BEFORE fingerprinting: a stub artefact
-    # would otherwise be re-materialised over the real PNG/GLB/MP3.
-    if _purge_binary_artefacts(discussion):
-        try:
-            discussion.commit()
-        except Exception:
-            pass
+    # Fast path: a burst of concurrent sub-resource requests (the preview iframe
+    # fires the entry + every asset + the icon at once) all land here within a
+    # few milliseconds. If this project was materialised moments ago and the
+    # root still exists, trust it verbatim instead of re-listing the artefacts
+    # for each request.
+    if not force and root.is_dir() and _materialized_recently(project_id):
+        return root
 
+    # Hot path (every asset request: icon, textures, scripts): build the file
+    # fingerprint from ONE artefact listing and, when it matches the last
+    # materialisation we performed for this project, return immediately. The
+    # previous code also ran `_purge_binary_artefacts` (a second `list_artefacts`
+    # plus a per-binary `get_artefact`), re-stat\'d every asset and re-read the
+    # marker on *every* request, which is exactly what made a local icon load
+    # crawl. Binary-stub artefacts are skipped by `_list_file_artefacts`, so they
+    # never alter the fingerprint; purge only needs to run on the cold path.
     artefacts = _list_file_artefacts(discussion)
     fingerprint = _files_fingerprint(settings, artefacts)
+
     if not force:
+        memo = _materialized_signature(project_id)
+        if memo == fingerprint and root.is_dir():
+            return root
         try:
             if marker.read_text(encoding="utf-8").strip() == fingerprint:
                 # A matching fingerprint only proves the *set* is unchanged; it
@@ -728,8 +740,17 @@ def _materialize_files(username: str, discussion, project_id: str, force: bool =
                     if not (root / a).resolve().is_file()
                 ]
                 if not missing:
+                    _remember_materialized(project_id, fingerprint)
                     return root
         except OSError:
+            pass
+
+    # Cold path: drop any chat-tool binary stub BEFORE writing files, otherwise a
+    # stub artefact would be re-materialised over the real PNG/GLB/MP3.
+    if _purge_binary_artefacts(discussion):
+        try:
+            discussion.commit()
+        except Exception:
             pass
 
     # Empty folders the author created: make them on disk and keep them in the
@@ -781,10 +802,15 @@ def _materialize_files(username: str, discussion, project_id: str, force: bool =
         if not asset_path.is_relative_to(root.resolve()):
             continue
         if not asset_path.is_file():
-            # A missing asset still belongs to the inventory (it is regenerated
-            # by the author); keep the entry untouched.
-            surviving_assets.append(asset)
-            continue
+            # A registered asset whose bytes are gone would 404 forever (and the
+            # game silently renders a broken sprite). Heal it first: a real image
+            # may have been parked in the quarantine folder by an earlier prune,
+            # or may still live elsewhere in the project workdir.
+            healed = _heal_missing_asset(root, asset_path, asset)
+            if healed is None:
+                surviving_assets.append(asset)
+                continue
+            asset_path = healed
         try:
             head = asset_path.read_bytes()[:128]
         except OSError:
@@ -815,6 +841,7 @@ def _materialize_files(username: str, discussion, project_id: str, force: bool =
         marker.write_text(fingerprint, encoding="utf-8")
     except OSError:
         pass
+    _remember_materialized(project_id, fingerprint)
     return root
 
 
@@ -846,6 +873,108 @@ def _quarantine_stub_file(root: Path, asset_path: Path, relative: str) -> Option
     except Exception as exc:
         trace_exception(exc)
         return None
+
+
+def _resolve_quarantined_asset(root: Path, requested: str) -> Optional[Path]:
+    """
+    Recover a binary that was parked in the project's quarantine folder.
+
+    ``_prune_stale_files`` and the stub check move a binary out of the served
+    tree when they cannot prove it is still registered. A real image that was
+    quarantined a moment before its registration landed then 404s forever even
+    though its bytes are still on disk. Before an honest 404, look for the
+    requested file in ``<project>/.stub_quarantine`` -- first at the same
+    relative path, then by basename -- and serve it back if it is a real image
+    (a genuine PNG/JPEG/WebP/GIF, never a prose stub).
+    """
+    try:
+        quarantine = _stub_quarantine_dir(root)
+        if not quarantine.is_dir():
+            return None
+        wanted = Path(_safe_rel_path(requested))
+
+        direct = (quarantine / wanted).resolve()
+        if direct.is_relative_to(quarantine) and direct.is_file():
+            return direct if not _looks_like_binary_stub(direct.read_bytes()[:96]) else None
+
+        name = wanted.name
+        for candidate in quarantine.rglob(name):
+            if not candidate.is_file():
+                continue
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(quarantine):
+                continue
+            try:
+                head = resolved.read_bytes()[:96]
+            except OSError:
+                continue
+            if not _looks_like_binary_stub(head):
+                return resolved
+    except HTTPException:
+        return None
+    except Exception as exc:
+        trace_exception(exc)
+    return None
+
+
+def _heal_missing_asset(root: Path, asset_path: Path, relative: str) -> Optional[Path]:
+    """
+    Restore a registered asset whose bytes are no longer at its canonical path.
+
+    Two recoverable sources are tried, in order:
+
+    1. a genuinely-binary copy parked in the project's quarantine folder
+       (``.stub_quarantine``) -- same relative path first, then same basename;
+    2. a binary with the same basename anywhere else in the project workdir
+       (e.g. the project root), copied into the canonical served path.
+
+    Returns the healed path (now on disk at ``asset_path``) or ``None`` when no
+    recoverable copy exists. A prose stub is never restored -- it is not an image.
+    """
+    try:
+        quarantine = _stub_quarantine_dir(root)
+        wanted = Path(_safe_rel_path(relative))
+        sources: List[Path] = []
+        if quarantine.is_dir():
+            direct = (quarantine / wanted).resolve()
+            if direct.is_relative_to(quarantine) and direct.is_file():
+                sources.append(direct)
+            sources.extend(
+                c.resolve() for c in quarantine.rglob(wanted.name) if c.is_file()
+            )
+        # Fall back to the rest of the project workdir (root.parent): a generated
+        # image may still sit beside the served root under the same basename.
+        for candidate in root.parent.rglob(wanted.name):
+            if candidate.is_file():
+                sources.append(candidate.resolve())
+        for source in sources:
+            if not source.is_file():
+                continue
+            try:
+                head = source.read_bytes()[:96]
+            except OSError:
+                continue
+            if _looks_like_binary_stub(head):
+                continue
+            asset_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copyfile(str(source), str(asset_path))
+            except OSError as exc:
+                trace_exception(exc)
+                continue
+            # A healed asset is real again; drop the stale quarantined copy so a
+            # later prune cannot resurrect/duplicate it.
+            if quarantine.is_dir() and source.resolve().is_relative_to(quarantine):
+                try:
+                    source.unlink()
+                except OSError:
+                    pass
+            return asset_path
+    except HTTPException:
+        return None
+    except Exception as exc:
+        trace_exception(exc)
+    return None
 
 
 def _prune_stale_files(root: Path, keep: Set[Path], keep_folders: Optional[Set[Path]] = None) -> None:
@@ -961,6 +1090,49 @@ _PROJECT_CACHE_TTL_SECONDS = 20.0
 _PROJECT_CACHE: Dict[str, "tuple[float, List[Dict[str, Any]]]"] = {}
 _PROJECT_CACHE_GUARD = _threading.Lock()
 
+# Per-project memo of the last fingerprint actually materialised to disk.
+# `_materialize_files` is hit for *every* sub-resource served (icon, textures,
+# scripts), so re-deriving whether the disk tree is current used to cost two
+# `list_artefacts()` passes, a per-binary `get_artefact()` and a stat of every
+# asset on each request. The fingerprint is still recomputed cheaply from the
+# single artefact listing the caller already needs; this memo only lets a
+# matching fingerprint skip the marker read and the asset existence sweep.
+_MATERIALIZE_MEMO: Dict[str, "tuple[str, float]"] = {}
+_MATERIALIZE_MEMO_GUARD = _threading.Lock()
+# A freshly materialised tree is trusted verbatim for a very short window so a
+# burst of concurrent sub-resource requests (entry + N assets + icon, all fired
+# at once when the preview iframe loads) does not each re-list the artefacts.
+# Bounded to well under a second so a companion edit is still picked up on the
+# next request after the window.
+_MATERIALIZE_TRUST_SECONDS = 0.75
+
+
+def _materialized_signature(project_id: str) -> Optional[str]:
+    """Return the last fingerprint materialised for ``project_id`` (or None)."""
+    with _MATERIALIZE_MEMO_GUARD:
+        entry = _MATERIALIZE_MEMO.get(str(project_id))
+        return entry[0] if entry else None
+
+
+def _materialized_recently(project_id: str) -> bool:
+    """True when ``project_id`` was materialised within the trust window."""
+    now = _time.monotonic()
+    with _MATERIALIZE_MEMO_GUARD:
+        entry = _MATERIALIZE_MEMO.get(str(project_id))
+        return bool(entry) and (now - entry[1]) < _MATERIALIZE_TRUST_SECONDS
+
+
+def _remember_materialized(project_id: str, fingerprint: str) -> None:
+    """Record that ``fingerprint`` is current for ``project_id``."""
+    with _MATERIALIZE_MEMO_GUARD:
+        _MATERIALIZE_MEMO[str(project_id)] = (fingerprint, _time.monotonic())
+
+
+def _forget_materialized(project_id: str) -> None:
+    """Invalidate the materialisation memo for ``project_id`` (best effort)."""
+    with _MATERIALIZE_MEMO_GUARD:
+        _MATERIALIZE_MEMO.pop(str(project_id), None)
+
 
 def _invalidate_project_cache(username: Optional[str] = None) -> None:
     """Forget cached project lists (all users when ``username`` is None)."""
@@ -1066,6 +1238,28 @@ def _backend_summary(discussion) -> Dict[str, Any]:
     }
 
 
+def _asset_bytes_available(owner: str, discussion, asset: str) -> bool:
+    """
+    True when a registered binary asset can actually be served right now.
+
+    Checks the canonical served path and both recovery sources the serve path
+    understands (the quarantine folder, then the project workdir), so the flag
+    agrees with what a request for the asset would really return.
+    """
+    try:
+        root = _files_root(owner, str(discussion.id))
+        relative = _safe_rel_path(asset)
+        direct = (root / relative).resolve()
+        if direct.is_relative_to(root.resolve()) and direct.is_file():
+            return True
+        return _resolve_quarantined_asset(root, relative) is not None
+    except HTTPException:
+        return False
+    except Exception as exc:
+        trace_exception(exc)
+        return False
+
+
 def _bundle(discussion, owner: str) -> Dict[str, Any]:
     settings = _read_settings(discussion)
     artefacts = _list_file_artefacts(discussion)
@@ -1089,6 +1283,10 @@ def _bundle(discussion, owner: str) -> Dict[str, Any]:
             "artefact_type": "asset",
             "binary": True,
             "visibility": "FULL",
+            # Honest inventory: a registered asset whose bytes are gone (never
+            # written, or lost) must be visible as MISSING rather than listed
+            # like a working image the studio then fails to preview.
+            "available": _asset_bytes_available(owner, discussion, asset),
         }
         for asset in (settings.get("assets") or [])
     )
@@ -1180,16 +1378,42 @@ def _full_bundle(discussion, owner: str, current_user: UserAuthDetails) -> Dict[
     _assert_can_view_source(bundle["source"], is_admin, is_owner)
     bundle["can_edit"] = _can_edit(bundle["source"], is_admin, is_owner)
 
+    # Build the contents map from ONE artefact listing. `list_artefacts()`
+    # returns the full store (each entry carries `content`); the previous
+    # per-file `get_artefact()` loop fired one lookup per file, which is what
+    # made saving the app settings (which returns a full bundle) stall on a
+    # large app. Entries whose content is absent (e.g. a lazy stub) fall back
+    # to a targeted `get_artefact()` so the editor still gets the text.
     contents: Dict[str, str] = {}
+    indexed: Dict[str, Dict[str, Any]] = {}
+    try:
+        for art in discussion.list_artefacts() or []:
+            title = str(art.get("title") or "")
+            if not title or title.startswith(TRASH_PREFIX):
+                continue
+            path = _normalise_artefact_path(title)
+            if not path:
+                continue
+            existing = indexed.get(path)
+            if existing is None or (art.get("version") or 0) > (existing.get("version") or 0):
+                indexed[path] = art
+    except Exception as exc:
+        trace_exception(exc)
+
     for entry in bundle["files"]:
         if entry["binary"]:
             continue
-        try:
-            artefact = discussion.get_artefact(title=entry["path"])
-        except Exception:
-            artefact = None
-        if artefact and artefact.get("content") is not None:
-            contents[entry["path"]] = artefact["content"]
+        path = entry["path"]
+        artefact = indexed.get(path)
+        content = artefact.get("content") if artefact else None
+        if content is None:
+            try:
+                fetched = discussion.get_artefact(title=path)
+            except Exception:
+                fetched = None
+            content = (fetched or {}).get("content")
+        if content is not None:
+            contents[path] = content
     bundle["contents"] = contents
     return bundle
 
@@ -1552,6 +1776,9 @@ async def update_app_settings(
 
     _write_settings(discussion, settings)
     discussion.commit()
+    # Settings drive the served bundle (entry document, title, slug routing):
+    # drop the memo so the next serve re-materialises with the new state.
+    _forget_materialized(project_id)
     return _full_bundle(discussion, _owner_of(discussion), current_user)
 
 
@@ -1695,6 +1922,7 @@ def purge_project_data(owner: str, project_id: str) -> None:
     for candidate in (assets_root / project_id, assets_root / f"{project_id}_artefacts"):
         if candidate.exists():
             shutil.rmtree(candidate, ignore_errors=True)
+    _forget_materialized(project_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -1785,6 +2013,9 @@ async def write_app_file(
     settings = _bump_files_rev(_read_settings(discussion))
     _write_settings(discussion, settings)
     discussion.commit()
+    # A file just changed: drop the materialisation memo so the next serve
+    # cannot be answered from the short trust window with the old bytes.
+    _forget_materialized(project_id)
     return _full_bundle(discussion, _owner_of(discussion), current_user)
 
 
@@ -2445,10 +2676,17 @@ async def serve_app(
                 registered = _normalize_asset_path(requested) in {
                     _normalize_asset_path(a) for a in (settings.get("assets") or [])
                 }
-                if registered:
+                # Rescue path: a real binary may have been parked in the project's
+                # quarantine folder (e.g. a prune that ran just before its asset
+                # registration landed). Serve its bytes back rather than 404ing a
+                # registered image the user can clearly see in the file tree.
+                quarantined = _resolve_quarantined_asset(root, requested)
+                if quarantined is not None:
+                    candidate = quarantined
+                elif registered:
                     # The asset is registered (manifest/settings) but its bytes are
-                    # not under the served root — an honest 404 that says so beats a
-                    # generic "not found" and makes the loss diagnosable.
+                    # nowhere under the served root — an honest 404 that says so beats
+                    # a generic "not found" and makes the loss diagnosable.
                     raise HTTPException(
                         status_code=404,
                         detail=(
@@ -2456,7 +2694,8 @@ async def serve_app(
                             "file is missing on disk — regenerate or re-upload it."
                         ),
                     )
-                raise HTTPException(status_code=404, detail=f"App file not found: '{requested}'")
+                else:
+                    raise HTTPException(status_code=404, detail=f"App file not found: '{requested}'")
 
     base_href = f"/api/apps-studio/serve/{owner_username}/{slug}/"
     headers = {"Cache-Control": "no-cache, must-revalidate"}

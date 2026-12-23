@@ -252,7 +252,126 @@ def _clean_discussion_data_zone_task(task: Task, username: str, discussion_id: s
     task.log("Data zone cleaned and re-formatted.")
     return {"discussion_id": discussion_id, "new_content": final_content, "zone": "discussion"}
 
-def _generate_message_audio_task(task: Task, username: str, discussion_id: str, message_id: str):
+# ── TTS language / voice resolution ──────────────────────────────────────
+# Speech synthesis must speak the language of the TEXT, not default to English.
+# The message-audio task previously called `generate_audio(clean_text)` with no
+# language, so French text was read with an English voice. Resolution order:
+#   1. explicit per-request language override
+#   2. the user's configured `ai_response_language` (when it is not "auto")
+#   3. auto-detection from the text's dominant script
+#   4. English fallback
+
+_LANG_MARKERS = {
+    # Distinctive characters/frequency words for the most common languages.
+    "fr": (("é", "è", "ê", "à", "ç", "ù", "œ"), (" les ", " des ", " est ", " une ", " vous ", " nous ", " avec ", " dans ", " pour ", " sur ", " qui ", " que ")),
+    "es": (("ñ", "¿", "¡", "á", "é", "í", "ó", "ú"), (" el ", " los ", " las ", " que ", " una ", " para ", " con ", " por ", " como ", " más ")),
+    "de": (("ä", "ö", "ü", "ß"), (" der ", " die ", " das ", " und ", " ist ", " nicht ", " mit ", " ein ", " eine ", " für ")),
+    "it": (("à", "è", "é", "ì", "ò", "ù"), (" il ", " lo ", " gli ", " che ", " una ", " per ", " con ", " sono ", " della ", " questo ")),
+    "pt": (("ã", "õ", "ç", "á", "â", "ê", "é"), (" não ", " uma ", " para ", " com ", " que ", " como ", " mais ", " dos ", " das ", " você ")),
+    "nl": (("ij",), (" het ", " een ", " dat ", " niet ", " van ", " zijn ", " voor ", " met ", " maar ")),
+    "en": ((), (" the ", " and ", " of ", " to ", " is ", " that ", " for ", " with ", " you ", " are ")),
+}
+
+_NON_LATIN_SCRIPT_LANG = [
+    (re.compile(r"[\u0600-\u06FF]"), "ar"),
+    (re.compile(r"[\u0590-\u05FF]"), "he"),
+    (re.compile(r"[\u0400-\u04FF]"), "ru"),
+    (re.compile(r"[\u3040-\u30FF]"), "ja"),
+    (re.compile(r"[\uAC00-\uD7AF]"), "ko"),
+    (re.compile(r"[\u4E00-\u9FFF]"), "zh"),
+    (re.compile(r"[\u0900-\u097F]"), "hi"),
+    (re.compile(r"[\u0370-\u03FF]"), "el"),
+]
+
+
+def _detect_text_language(text: str) -> str:
+    """Best-effort language detection from the text's dominant script/words.
+
+    Deliberately dependency-free: covers non-Latin scripts by codepoint range
+    and the main Latin languages by accented characters + common stop words.
+    """
+    sample = (text or "").lower()
+    if not sample.strip():
+        return "en"
+    for pattern, lang in _NON_LATIN_SCRIPT_LANG:
+        if pattern.search(sample):
+            return lang
+
+    padded = f" {sample} "
+    scores = {}
+    for lang, (chars, words) in _LANG_MARKERS.items():
+        score = sum(2 for c in chars if c in sample)
+        score += sum(1 for w in words if w in padded)
+        scores[lang] = score
+    best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
+    return best_lang if best_score > 0 else "en"
+
+
+def _resolve_tts_language(username: str, text: str, explicit_language: Optional[str] = None) -> str:
+    """Resolve the language code to synthesize with (see module comment)."""
+    if explicit_language and str(explicit_language).strip().lower() not in ("", "auto"):
+        return str(explicit_language).strip().lower()
+    try:
+        with task_db_session_scope(username) as db:
+            db_user = db.query(DBUser).filter(DBUser.username == username).first()
+            user_lang = (db_user.ai_response_language or "auto").strip().lower() if db_user else "auto"
+    except Exception:
+        user_lang = "auto"
+    if user_lang and user_lang != "auto":
+        return user_lang
+    return _detect_text_language(text)
+
+
+def _resolve_tts_voice_and_model(username: str):
+    """Return (voice_path_or_None, model_name_or_None) for the user's active TTS."""
+    from pathlib import Path
+    from werkzeug.utils import secure_filename
+    from backend.session import get_user_data_root
+    from backend.db.models.voice import UserVoice as DBUserVoice
+
+    voice_path = None
+    model_name = None
+    try:
+        with task_db_session_scope(username) as db:
+            db_user = db.query(DBUser).filter(DBUser.username == username).first()
+            if not db_user:
+                return None, None
+            if db_user.active_voice_id:
+                active_voice = db.query(DBUserVoice).filter(DBUserVoice.id == db_user.active_voice_id).first()
+                if active_voice:
+                    candidate = get_user_data_root(username) / "voices" / Path(secure_filename(active_voice.file_path))
+                    if candidate.exists():
+                        voice_path = str(candidate.resolve())
+            tts_model = getattr(db_user, "tts_binding_model_name", None)
+            if tts_model and "/" in tts_model:
+                model_name = tts_model.split("/", 1)[1]
+    except Exception:
+        pass
+    return voice_path, model_name
+
+
+class task_db_session_scope:
+    """Tiny context manager yielding a DB session for read-only resolution."""
+
+    def __init__(self, username: str):
+        self._db = None
+        self._username = username
+
+    def __enter__(self):
+        from backend.db import SessionLocal
+        self._db = SessionLocal()
+        return self._db
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._db is not None:
+            try:
+                self._db.close()
+            except Exception:
+                pass
+        return False
+
+
+def _generate_message_audio_task(task: Task, username: str, discussion_id: str, message_id: str, language: Optional[str] = None):
     task.log(f"Starting background audio generation for message: {message_id}")
     task.set_progress(10)
 
@@ -287,7 +406,30 @@ def _generate_message_audio_task(task: Task, username: str, discussion_id: str, 
         task.set_progress(30)
         task.log("Communicating with TTS Engine...")
 
-        audio_bytes = lc.tts.generate_audio(clean_text)
+        # Resolve the language (explicit → user preference → auto-detect) and
+        # the active custom voice/model so the text is spoken in the right
+        # language instead of always defaulting to English.
+        language_to_use = _resolve_tts_language(username, clean_text, language)
+        voice_path, model_name = _resolve_tts_voice_and_model(username)
+        task.log(f"Synthesizing in language '{language_to_use}'" + (f" with custom voice." if voice_path else "."))
+
+        def _call_tts():
+            kwargs = {"language": language_to_use}
+            if voice_path:
+                kwargs["voice"] = voice_path
+            if model_name:
+                kwargs["model"] = model_name
+            try:
+                return lc.tts.generate_audio(text=clean_text, **kwargs)
+            except TypeError:
+                # Engine does not accept one or more kwargs: retry with the
+                # most essential subset so a strict binding still works.
+                try:
+                    return lc.tts.generate_audio(text=clean_text, language=language_to_use)
+                except TypeError:
+                    return lc.tts.generate_audio(clean_text)
+
+        audio_bytes = _call_tts()
 
         task.set_progress(80)
         task.log("Generation complete. Saving file...")

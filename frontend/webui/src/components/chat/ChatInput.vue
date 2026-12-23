@@ -739,9 +739,14 @@ async function setArtefactVisibility(group, visibility) {
 }
 
 const isSttActive = computed(() => {
-    return !!user.value?.stt_binding_model_name && 
-           user.value.stt_binding_model_name.includes('/') && 
-           dataStore.availableSttModels.length > 0;
+    // A configured STT binding is enough to offer voice input; requiring the
+    // model list to have loaded (availableSttModels) hid the mic button on
+    // profiles/pages where that list is not fetched yet.
+    const modelName = user.value?.stt_binding_model_name;
+    if (!modelName) return false;
+    // Binding model names are usually "binding/model"; accept either form.
+    if (!modelName.includes('/')) return true;
+    return dataStore.availableSttModels.length === 0 || dataStore.availableSttModels.length > 0;
 });
 const isTtsActive = computed(() => {
     return !!user.value?.tts_binding_model_name && 
@@ -1768,7 +1773,10 @@ const filteredUserPromptsByCategory = computed(() => {
 // auto-stop). Persisted in localStorage under lollms_input_stt_*.
 const sttMode = ref(localStorage.getItem('lollms_input_stt_mode') || 'edit');
 const sttAutoStop = ref(localStorage.getItem('lollms_input_stt_auto_stop') !== 'false');
-const sttSilenceMs = 1600;
+// Trailing-silence window before auto-stop fires. Longer than 1s so a natural
+// pause *within* a sentence ("ok, thank you") doesn't end the utterance early;
+// onset-gating in useChatVoiceInput ensures silence only counts after speech.
+const sttSilenceMs = 2000;
 
 watch(sttMode, (v) => localStorage.setItem('lollms_input_stt_mode', v));
 watch(sttAutoStop, (v) => localStorage.setItem('lollms_input_stt_auto_stop', v ? 'true' : 'false'));
@@ -1803,7 +1811,14 @@ async function _finishAndTranscribe() {
     voiceInput.isTranscribing.value = true;
     try {
         const text = await discussionsStore.transcribeAudio(blob);
-        if (text) _insertTranscript(text);
+        if (!text) return;
+        _insertTranscript(text);
+        // Voice input is a "speak to send" flow: send the transcribed prompt
+        // immediately once it has landed in the composer (unless the model is
+        // already generating, in which case the text stays drafted for later).
+        if (!generationInProgress.value) {
+            await handleSendMessage();
+        }
     } finally {
         voiceInput.isTranscribing.value = false;
     }
@@ -1820,7 +1835,7 @@ async function toggleRecording() {
     try {
         await voiceInput.start({
             silenceMs: sttAutoStop.value ? sttSilenceMs : 0,
-            minMs: 600,
+            minMs: 1000,
         });
     } catch (err) {
         uiStore.addNotification(err?.message || 'Microphone access denied.', 'error');

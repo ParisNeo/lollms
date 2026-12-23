@@ -159,6 +159,12 @@ SERVER_CONFIG = {
     "ssl_certfile": get_env_var("SSL_CERTFILE", ""),
     "ssl_keyfile": get_env_var("SSL_KEYFILE", ""),
     "com_hub_port": get_env_var("COM_HUB_PORT", 8042, int),
+    # Force the Secure attribute on auth cookies. Defaults to HTTPS_ENABLED so a
+    # TLS deployment is hardened automatically; set SECURE_COOKIES=true explicitly
+    # when TLS is terminated by a reverse proxy.
+    "secure_cookies": get_env_var(
+        "SECURE_COOKIES", get_env_var("HTTPS_ENABLED", False, bool), bool
+    ),
 }
 
 # App settings
@@ -209,6 +215,83 @@ SAFE_STORE_DEFAULTS = {
     "global_default_vectorizer": get_env_var("SAFESTORE_GLOBAL_DEFAULT_VECTORIZER", "st:all-MiniLM-L6-v2"),
     "encryption_key": get_env_var("SAFESTORE_ENCRYPTION_KEY", "my_super_secret_safe_store_key_CHANGE_ME")
 }
+
+
+# --- Production hardening audit (warn loudly, never break a dev boot) ---
+_PLACEHOLDER_SECRETS = {
+    "",
+    "admin",
+    "changeme",
+    "change_me",
+    "my_super_secret_safe_store_key_CHANGE_ME",
+    "my_super_secret_safe_store_key",
+    "a_very_secret_key_for_flask_sessions_or_jwt",
+}
+
+
+def _warn_insecure_production_defaults() -> None:
+    """Surface insecure-by-default settings that must be changed for production.
+
+    Emits a single consolidated panel of actionable warnings. Intentionally
+    non-fatal: a developer running locally on 127.0.0.1 should still boot, but
+    an operator binding 0.0.0.0 / exposing the service will see exactly what to
+    harden. Suppress per-item with LOLLMS_SUPPRESS_CONFIG_WARNINGS=1.
+    """
+    if get_env_var("LOLLMS_SUPPRESS_CONFIG_WARNINGS", False, bool):
+        return
+
+    issues: list[str] = []
+    exposed = str(SERVER_CONFIG.get("host", "127.0.0.1")) not in ("127.0.0.1", "localhost", "::1")
+
+    admin_pw = str(INITIAL_ADMIN_USER_CONFIG.get("password") or "")
+    if admin_pw.lower() in _PLACEHOLDER_SECRETS:
+        issues.append(
+            "INITIAL_ADMIN_PASSWORD is the default/placeholder 'admin'. "
+            "Set a strong INITIAL_ADMIN_PASSWORD before first boot (an existing "
+            "admin's stored password is NOT changed by this setting)."
+        )
+
+    enc_key = str(SAFE_STORE_DEFAULTS.get("encryption_key") or "")
+    if enc_key in _PLACEHOLDER_SECRETS:
+        issues.append(
+            "SAFESTORE_ENCRYPTION_KEY is a public placeholder. Generate one with "
+            "`python -c \"import secrets;print(secrets.token_urlsafe(32))\"` and set "
+            "SAFESTORE_ENCRYPTION_KEY (existing encrypted datastores will need re-ingesting)."
+        )
+
+    if exposed and not SERVER_CONFIG.get("https_enabled") and not SERVER_CONFIG.get("secure_cookies"):
+        issues.append(
+            f"Server binds to '{SERVER_CONFIG.get('host')}' with HTTPS disabled. "
+            "Terminate TLS at a reverse proxy and set HTTPS_ENABLED=true or "
+            "SECURE_COOKIES=true, otherwise session cookies and API keys cross the "
+            "network in clear text."
+        )
+
+    if APP_SETTINGS.get("allow_new_registrations"):
+        issues.append(
+            "ALLOW_NEW_REGISTRATIONS=true. On a public deployment set it to false "
+            "(or keep REGISTRATION_MODE='admin_approval') unless open signup is intended."
+        )
+
+    if exposed and not SERVER_CONFIG.get("allowed_hosts"):
+        issues.append(
+            "No ALLOWED_HOSTS configured while binding a non-loopback address. "
+            "Add your public hostname(s) (comma-separated) so TrustedHostMiddleware "
+            "stops forged Host headers in password-reset/SSO links."
+        )
+
+    if issues:
+        lines = "\n".join(f"  - {i}" for i in issues)
+        ASCIIColors.panel(
+            "[bold red]PRODUCTION SECURITY WARNINGS[/bold red]\n"
+            f"{lines}\n\n"
+            "  (set LOLLMS_SUPPRESS_CONFIG_WARNINGS=1 to hide this panel)",
+            title="Security",
+        )
+
+
+_warn_insecure_production_defaults()
+
 
 # --- Constants for directory names ---
 TEMP_UPLOADS_DIR_NAME = "temp_uploads"

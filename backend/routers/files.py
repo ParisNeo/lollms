@@ -62,7 +62,7 @@ except ImportError:
     create_ppt = None
 
 from backend.session import (
-    get_current_active_user, get_user_temp_uploads_path
+    get_current_active_user, get_user_temp_uploads_path, get_user_data_root
 )
 from backend.models import UserAuthDetails
 from backend.models.files import ContentExportRequest, ExtractionAndEmbeddingResponse
@@ -298,6 +298,77 @@ async def get_public_fun_fact_image(filename: str):
         headers["Content-Disposition"] = f'attachment; filename="{file_path.name}"'
 
     return FileResponse(file_path, headers=headers)
+
+# ── Per-user generated media (TTS audio, generated images) ────────────────
+# Tasks write under ``<user_data_root>/generated_audio`` and
+# ``<user_data_root>/generated_images`` and hand the UI a URL of the shape
+# ``/api/files/generated_audio/<name>`` / ``/api/files/generated/<name>``.
+# These routes were referenced but never registered, so the browser got a 404
+# and the player showed 0:00 / non-playable. Both are authenticated and
+# strictly scoped to the caller's own data root.
+
+_GENERATED_MEDIA_DIRS = {
+    "generated_audio": "generated_audio",
+    "generated": "generated_images",
+}
+
+_GENERATED_MEDIA_TYPES = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".webm": "audio/webm",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
+def _serve_generated_media(subdir_key: str, filename: str, username: str) -> FileResponse:
+    """Serve a generated media file from the caller's own data root."""
+    subdir_name = _GENERATED_MEDIA_DIRS[subdir_key]
+    base_dir = (get_user_data_root(username) / subdir_name).resolve()
+    # Refuse path separators / traversal outright before touching the FS.
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid file name.")
+    file_path = (base_dir / filename).resolve()
+    if not file_path.is_relative_to(base_dir) or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Generated media not found.")
+
+    media_type = _GENERATED_MEDIA_TYPES.get(file_path.suffix.lower(), "application/octet-stream")
+    return FileResponse(
+        file_path,
+        media_type=media_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
+
+
+@files_router.get("/generated_audio/{filename}")
+async def get_generated_audio(
+    filename: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Serve TTS audio generated for the current user's messages."""
+    return _serve_generated_media("generated_audio", filename, current_user.username)
+
+
+@files_router.get("/generated/{filename}")
+async def get_generated_image(
+    filename: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Serve TTS images generated for the current user (service API parity)."""
+    return _serve_generated_media("generated", filename, current_user.username)
+
 
 def _process_msg_attachment(att_bytes: bytes, att_name: str, images: List[str], extract_images: bool = True) -> Optional[str]:
     """Helper to process a single attachment from an MSG file."""
