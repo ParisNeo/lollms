@@ -425,9 +425,17 @@ function isInsideRanges(position, ranges) {
     return ranges.some(range => position >= range.start && position < range.end);
 }
 
+/**
+ * Self-closing machine tags emitted around artefact writes. They carry no
+ * human-readable value (the FILES panel already lists the files), so they are
+ * stripped from prose instead of being rendered as raw XML.
+ */
+const ARTEFACT_TAG_RE = /<lollms_art[ei]facts?\b[^>]*>(?:<\/lollms_art[ei]facts?>)?/gi;
+
 function pushTextPart(parts, raw) {
     const text = String(raw || '')
         .replace(ANY_COMMENT_RE, '')
+        .replace(ARTEFACT_TAG_RE, '')
         .replace(/^\n+/, '')
         .replace(/\s+$/, '');
     if (!text.trim()) return;

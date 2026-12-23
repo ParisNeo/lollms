@@ -437,7 +437,27 @@ def sync_artefacts_to_workspace(discussion_obj, touched_artefacts=None):
         titles = None
         if touched_artefacts:
             titles = [a.get("title") for a in touched_artefacts if isinstance(a, dict) and a.get("title")]
-        return sync_artefacts_preserving_visibility(discussion_obj, titles)
+
+        # App projects store binaries as workspace assets; any binary-extension
+        # artefact the chat tool-result scanner created is a prose stub that
+        # would overwrite the real PNG/GLB/MP3 on the next sync. Purge them and
+        # skip them for the sync pass itself.
+        is_app_project = (getattr(discussion_obj, "metadata", None) or {}).get("app_project_kind") == "app"
+        if is_app_project:
+            try:
+                from backend.routers.apps_studio import _purge_binary_artefacts
+                _purge_binary_artefacts(discussion_obj)
+            except Exception as purge_err:
+                print(f"[sync_artefacts_to_workspace] Binary stub purge failed: {purge_err}")
+
+        synced = sync_artefacts_preserving_visibility(discussion_obj, titles)
+
+        if is_app_project:
+            try:
+                discussion_obj.commit()
+            except Exception:
+                pass
+        return synced
     except Exception as e:
         print(f"[sync_artefacts_to_workspace] Error: {e}")
         return []
@@ -1974,7 +1994,10 @@ def build_llm_generation_router(router: APIRouter):
 
                 app_discussion = _load_app_discussion()
                 owner = _owner_of(app_discussion)
-                root = _materialize_files(owner, app_discussion, discussion_id)
+                # The app's own project id — NEVER the chat id: a tool that writes
+                # binaries must target the project folder that the serve path and
+                # the prune pass use (they key on `app_discussion.id`).
+                root = _materialize_files(owner, app_discussion, str(app_discussion.id))
                 return app_discussion, owner, root, _read_settings(app_discussion)
 
             def tool_list_app_assets(path: str = ""):
@@ -2008,7 +2031,7 @@ def build_llm_generation_router(router: APIRouter):
                         lambda: _generate_texture(
                             app_discussion,
                             owner,
-                            discussion_id,
+                            str(app_discussion.id),
                             current_user,
                             prompt=prompt,
                             target_path=path,
@@ -2111,7 +2134,7 @@ def build_llm_generation_router(router: APIRouter):
                         lambda: _generate_icon(
                             app_discussion,
                             owner,
-                            discussion_id,
+                            str(app_discussion.id),
                             current_user,
                             prompt=prompt,
                             overwrite=bool(overwrite),
@@ -2124,7 +2147,7 @@ def build_llm_generation_router(router: APIRouter):
                 """Write a hand-authored SVG as the app icon."""
                 try:
                     app_discussion, owner, _root, _settings = _app_asset_context()
-                    written = _set_icon_svg(app_discussion, owner, discussion_id, svg)
+                    written = _set_icon_svg(app_discussion, owner, str(app_discussion.id), svg)
                     return {
                         "success": True,
                         "path": written["path"],
@@ -2185,20 +2208,102 @@ def build_llm_generation_router(router: APIRouter):
         # helpers, which stay available so a game can always ship art).
         if (discussion_obj.metadata or {}).get('app_project_kind') == 'app' and _app_companion_caps.get("images"):
             if owner_db_user.image_generation_enabled:
-                def tool_generate_image(prompt: str):
-                    """Generate an image with the platform's text-to-image binding."""
-                    return _generate_companion_image(prompt, current_user)
+                def _save_bytes_as_app_asset(relative: str, data: bytes) -> dict:
+                    """Write raw image bytes into the app's served assets (one code path)."""
+                    try:
+                        from backend.routers.apps_studio import _read_settings
+                        from backend.routers.apps_studio_3d_assets import _safe_texture_path, write_texture
+
+                        app_discussion, owner, _root, _settings = _app_asset_context()
+                        rel = _safe_texture_path(relative)
+                        written = write_texture(
+                            app_discussion, owner, str(app_discussion.id), rel, data, overwrite=True
+                        )
+                        return {"success": True, "path": written.get("path", rel), "bytes": len(data)}
+                    except Exception as ex:
+                        return {"success": False, "error": f"Could not save the image as an app asset: {ex}"}
+
+                def tool_generate_image(prompt: str, path: str = ""):
+                    """Generate an image and optionally save it straight into the app's assets."""
+                    result = _generate_companion_image(prompt, current_user)
+                    if path and result.get("success") and result.get("images"):
+                        try:
+                            import base64 as _b64
+
+                            data = _b64.b64decode(result["images"][0])
+                            saved = _save_bytes_as_app_asset(path, data)
+                            if not saved.get("success"):
+                                return {
+                                    "success": False,
+                                    "images": result.get("images", []),
+                                    "report": result.get("report", "") + " " + saved.get("error", ""),
+                                }
+                            result["saved_asset"] = saved.get("path")
+                            result["report"] = (
+                                result.get("report", "")
+                                + f" Saved into the app assets as `{saved.get('path')}` — reference it as "
+                                + f"`{saved.get('path')}` in index.html."
+                            )
+                        except Exception as ex:
+                            result["report"] = result.get("report", "") + f" (Could not save it: {ex})"
+                    return result
+
+                def _latest_chat_image_b64() -> str:
+                    """Newest image attached in this discussion (user upload or generated)."""
+                    candidates = []
+                    try:
+                        for img in (discussion_obj.get_discussion_images() or []):
+                            data = img.get("data") if isinstance(img, dict) else None
+                            if data:
+                                candidates.append((str(data), bool(img.get("active", True))))
+                    except Exception:
+                        pass
+                    try:
+                        for msg in (discussion_obj.messages or [])[-6:][::-1]:
+                            try:
+                                for data in (msg.get_active_images() or []):
+                                    if data:
+                                        candidates.append((str(data), True))
+                                        break
+                            except Exception:
+                                continue
+                            if candidates:
+                                break
+                    except Exception:
+                        pass
+                    for data, _active in candidates:
+                        if data:
+                            return data
+                    return ""
+
+                def tool_save_image_to_app(image_b64: str = "", path: str = ""):
+                    """Save a chat image (attached by the user or generated) into the app's assets."""
+                    try:
+                        import base64 as _b64
+
+                        raw = str(image_b64 or "").strip() or _latest_chat_image_b64()
+                        if raw.startswith("data:"):
+                            raw = raw.split(",", 1)[-1]
+                        if not raw:
+                            return {"success": False, "error": "No image is attached to this conversation to save."}
+                        if not str(path or "").strip():
+                            return {"success": False, "error": "A destination path is required (e.g. images/photo.png)."}
+                        return _save_bytes_as_app_asset(path, _b64.b64decode(raw))
+                    except Exception as ex:
+                        return {"success": False, "error": f"Could not decode the image: {ex}"}
 
                 agentic_tools["generate_image"] = {
                     "name": "generate_image",
                     "description": (
-                        "Generate an image with the platform's text-to-image binding and "
-                        "return it so it can be attached to the conversation or saved as an "
-                        "app asset. Use it for illustrations, photos, icons, textures or any "
-                        "visual asset the app needs."
+                        "Generate an image with the platform's text-to-image binding. "
+                        "Pass `path` (e.g. images/hero.png) to also save it straight into "
+                        "the app's served assets so index.html can reference it; omit "
+                        "`path` to just return it for inspiration. Use it for illustrations, "
+                        "photos, icons, textures or any visual asset the app needs."
                     ),
                     "parameters": [
                         {"name": "prompt", "type": "str", "description": "Detailed description of the image to generate."},
+                        {"name": "path", "type": "str", "description": "Optional app-relative .png/.jpg/.webp path to save the image into the app's assets."},
                     ],
                     "output": [
                         {"name": "success", "type": "bool"},
@@ -2206,6 +2311,25 @@ def build_llm_generation_router(router: APIRouter):
                         {"name": "report", "type": "str"},
                     ],
                     "callable": tool_generate_image,
+                }
+
+                agentic_tools["save_image_to_app"] = {
+                    "name": "save_image_to_app",
+                    "description": (
+                        "Save an image attached to this conversation by the user (or generated), "
+                        "or any base64 image, into the app's served assets so index.html can "
+                        "reference it by path. Call it with just `path` to save the newest image "
+                        "attached in the chat."
+                    ),
+                    "parameters": [
+                        {"name": "path", "type": "str", "description": "App-relative .png/.jpg/.webp destination, e.g. images/photo.png."},
+                        {"name": "image_b64", "type": "str", "description": "Optional base64 image data; omit to use the newest image in the conversation."},
+                    ],
+                    "output": [
+                        {"name": "success", "type": "bool"},
+                        {"name": "path", "type": "str"},
+                    ],
+                    "callable": tool_save_image_to_app,
                 }
 
                 def _generate_companion_image(prompt: str, user):

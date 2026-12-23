@@ -242,9 +242,17 @@ def _build_storyboard() -> Dict[str, Any]:
         "One image per scene",
         {"target_node_id": img, "item_input": "prompt"},
         inputs=["target_node_id", "items", "item_input", "count", "start_value"],
-        outputs=["results", "count"],
-    )
+        outputs=["results", "count"],)
     g.link(split, "items", fanout, "items")
+    # Visual "spawn" link: shows which node the fan-out re-runs per item.
+    g.edges.append({
+        "id": f"spawn_{fanout}_{img}",
+        "source": fanout,
+        "sourceHandle": "spawn",
+        "target": img,
+        "targetHandle": "spawn",
+        "kind": "spawn",
+    })
 
     out = g.node("image_viewer", "Storyboard images", inputs=["image"], outputs=["image"])
     g.link(fanout, "results", out, "image")

@@ -455,8 +455,13 @@ class FlowEngine:
         while pending:
             progressed = False
             for node in list(pending):
-                node_id = node["id"]
-                incoming_edges = [e for e in edges if e.get("target") == node_id]
+                node_id = node["id"]# Spawn edges are *visual* links between a fan-out/loop node and
+                # its target sub-node; they must not create a dependency (the
+                # sub-node is executed by the fan-out, not after it).
+                incoming_edges = [
+                    e for e in edges
+                    if e.get("target") == node_id and e.get("kind") != "spawn"
+                ]
                 ready = True
                 node_inputs: Dict[str, Any] = {}
 

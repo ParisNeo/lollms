@@ -681,9 +681,13 @@ def write_texture(
     from backend.routers.apps_studio import (
         _bump_files_rev,
         _ensure_project_workspace,
+        _purge_binary_artefacts,
         _read_settings,
         _write_settings,
     )
+
+    from backend.routers.apps_studio import _normalize_asset_path
+    relative = _normalize_asset_path(relative) or relative
 
     root = _ensure_project_workspace(owner, discussion, project_id)
     target = (root / relative).resolve()
@@ -700,6 +704,10 @@ def write_texture(
 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
+
+    # Any chat-tool stub artefact for this path (or its `app_files/` twin) must
+    # go: syncing it later would overwrite the PNG we just wrote.
+    _purge_binary_artefacts(discussion)
 
     settings = _read_settings(discussion)
     assets = list(settings.get("assets") or [])
@@ -749,6 +757,21 @@ async def generate_texture_for_app(
     written = write_texture(
         discussion, owner, project_id, relative, data, overwrite=overwrite
     )
+    # Verify the bytes actually landed at the canonical served root: a write
+    # that "succeeds" into another project id would be a silent 404 later.
+    try:
+        from backend.routers.apps_studio import _ensure_project_workspace
+        _canonical = _ensure_project_workspace(owner, discussion, str(discussion.id)) / relative
+        if not _canonical.resolve().is_file():
+            return {
+                "success": False,
+                "error": (
+                    f"The texture '{relative}' could not be verified on disk at the "
+                    f"app's served root ({_canonical}); it would 404. Nothing was saved."
+                ),
+            }
+    except Exception as exc:
+        return {"success": False, "error": f"Texture write verification failed: {exc}"}
     if written.get("created") is False and not written.get("overwritten"):
         return {
             "success": False,

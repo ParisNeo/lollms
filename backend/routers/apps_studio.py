@@ -26,6 +26,7 @@ Two kinds of projects coexist:
 """
 import json
 import mimetypes
+import os
 import re
 import shutil
 import uuid
@@ -113,6 +114,33 @@ TEXT_EXTENSIONS = {
     ".py", ".sh", ".sql", ".map", ".webmanifest", ".gitignore", ".env",
 }
 
+# Extensions that are ALWAYS binary workspace assets, never text artefacts.
+# The chat tool-result scanner turns every new file on disk into an artefact,
+# including a binary one, whose payload is a human-readable "### Data File
+# Generated" stub. Those stubs must never be treated as app files: listing,
+# materialising or syncing them overwrites the real PNG/GLB/MP3 on disk with
+# prose and breaks the served image.
+BINARY_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico", ".svgz",
+    ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus",
+    ".mp4", ".webm", ".mov", ".mkv",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".glb", ".gltf", ".bin", ".wasm",
+    ".zip", ".gz", ".tar", ".7z", ".rar", ".pdf",
+    ".docx", ".pptx", ".xlsx", ".odt", ".ods", ".odp",
+    ".xlsm", ".sqlite", ".db",
+}
+
+# Leading prose markers the chat tool-result scanner writes as a binary stub.
+_BINARY_STUB_MARKERS = (
+    b"### Data File Generated:",
+    b"### Data File Modified:",
+    b"### Binary File Detected:",
+    b"### Binary File Modified:",
+    b"### File Error:",
+    b"### Rich Document:",
+)
+
 # --------------------------------------------------------------------------- #
 # App layout contract
 #
@@ -159,6 +187,21 @@ def _slugify(value: str) -> str:
     return slug[:60] or "app"
 
 
+def _normalize_folders(raw: Any) -> List[str]:
+    """Normalise a folder list to sorted, unique, safe relative directories."""
+    if not isinstance(raw, list):
+        return []
+    cleaned: List[str] = []
+    for entry in raw:
+        try:
+            rel = _safe_rel_path(entry).strip("/")
+        except HTTPException:
+            continue
+        if rel and rel not in cleaned:
+            cleaned.append(rel)
+    return sorted(cleaned)
+
+
 def _normalize_settings(raw: Any) -> Dict[str, Any]:
     settings = raw if isinstance(raw, dict) else {}
     assets = settings.get("assets")
@@ -173,6 +216,10 @@ def _normalize_settings(raw: Any) -> Dict[str, Any]:
         "version": settings.get("version"),
         "files_rev": settings.get("files_rev") or "",
         "assets": [str(a) for a in assets if str(a).strip()] if isinstance(assets, list) else [],
+        # Empty folders the author created in the FILES tree. Folders that hold
+        # at least one file are derived from the file paths; this list keeps the
+        # *empty* ones alive across materialize/prune.
+        "folders": _normalize_folders(settings.get("folders")),
         # Optional data-URI icon carried over from a zoo install / manual upload.
         # Kept as-is (already base64) so the studio card can render it directly.
         "icon": settings.get("icon") or None,
@@ -184,11 +231,119 @@ def _read_settings(discussion) -> Dict[str, Any]:
     settings = _normalize_settings(metadata.get(PROJECT_SETTINGS_KEY))
     if not settings["title"]:
         settings["title"] = metadata.get("title") or f"App {str(discussion.id)[:8]}"
+    # Binary assets also live in an on-disk manifest. The discussion metadata
+    # blob is a JSON snapshot flushed by whichever discussion object commits
+    # last: the companion's own discussion object can write a STALE
+    # `app_project_settings` (assets: []) right after a tool registered a new
+    # texture, silently un-registering it and letting the prune delete the PNG.
+    # Unioning with the disk manifest makes asset registration durable.
+    for asset in _read_asset_manifest(discussion):
+        if asset not in settings["assets"]:
+            settings["assets"].append(asset)
+    for folder in _read_folder_manifest(discussion):
+        if folder not in settings["folders"]:
+            settings["folders"].append(folder)
     return settings
+
+
+def _asset_manifest_path(discussion) -> Optional[Path]:
+    """Absolute path of the app's on-disk asset manifest (outside the served root)."""
+    try:
+        owner = _owner_of(discussion)
+        project_dir = get_user_discussion_assets_path(owner) / str(discussion.id)
+        return (project_dir / ".app_assets.json").resolve()
+    except Exception:
+        return None
+
+
+def _read_manifest_doc(discussion) -> Dict[str, Any]:
+    """Read the durable manifest document (assets + empty folders). Never raises."""
+    path = _asset_manifest_path(discussion)
+    if path is None:
+        return {"assets": [], "folders": []}
+    try:
+        if not path.is_file():
+            return {"assets": [], "folders": []}
+        raw = json.loads(path.read_text(encoding="utf-8") or "[]")
+    except Exception:
+        return {"assets": [], "folders": []}
+    if isinstance(raw, list):
+        # Legacy manifest: a bare asset list.
+        return {"assets": raw, "folders": []}
+    if not isinstance(raw, dict):
+        return {"assets": [], "folders": []}
+    return {"assets": raw.get("assets") or [], "folders": raw.get("folders") or []}
+
+
+def _read_asset_manifest(discussion) -> List[str]:
+    """Read the durable binary-asset list (best effort, never raises)."""
+    cleaned = []
+    for entry in _read_manifest_doc(discussion)["assets"]:
+        rel = _normalize_asset_path(entry)
+        if rel and rel not in cleaned:
+            cleaned.append(rel)
+    return cleaned
+
+
+def _read_folder_manifest(discussion) -> List[str]:
+    """Read the durable empty-folder list (best effort, never raises)."""
+    return _normalize_folders(_read_manifest_doc(discussion)["folders"])
+
+
+def _write_manifest_doc(discussion, assets: List[str], folders: List[str]) -> None:
+    """Persist the durable manifest document (atomic, best effort)."""
+    path = _asset_manifest_path(discussion)
+    if path is None:
+        return
+    cleaned_assets: List[str] = []
+    for entry in assets or []:
+        rel = _normalize_asset_path(entry)
+        if rel and rel not in cleaned_assets:
+            cleaned_assets.append(rel)
+    doc = {"assets": cleaned_assets, "folders": _normalize_folders(folders)}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        trace_exception(exc)
+
+
+def _write_asset_manifest(discussion, assets: List[str]) -> None:
+    """Persist the durable binary-asset list, keeping the folder list intact."""
+    _write_manifest_doc(discussion, assets, _read_folder_manifest(discussion))
+
+
+def _sync_asset_manifest(discussion, settings: Dict[str, Any]) -> None:
+    """
+    Fold settings["assets"] into the durable manifest (union, never shrink).
+
+    A stale discussion snapshot can legitimately flush an older, shorter asset
+    list; treating it as authoritative would re-open the lost-update hole. Only
+    an explicit removal (``_remove_asset``) may drop an entry from the manifest.
+    """
+    merged = list(_read_asset_manifest(discussion))
+    for asset in settings.get("assets") or []:
+        rel = _normalize_asset_path(asset)
+        if rel and rel not in merged:
+            merged.append(rel)
+    _write_asset_manifest(discussion, merged)
+
+
+def _remove_asset(discussion, relative: str) -> None:
+    """Explicitly drop an asset from the durable manifest (real deletion)."""
+    rel = _normalize_asset_path(relative)
+    if not rel:
+        return
+    current = _read_asset_manifest(discussion)
+    remaining = [a for a in current if a != rel]
+    _write_asset_manifest(discussion, remaining)
 
 
 def _write_settings(discussion, settings: Dict[str, Any]) -> None:
     discussion.set_metadata_item(PROJECT_SETTINGS_KEY, settings)
+    _sync_asset_manifest(discussion, settings)
     # Title/slug/entry live here, so the slug->project cache must not outlive a
     # settings change. Owned by the caller's user; a miss is harmless.
     try:
@@ -245,6 +400,112 @@ def _is_text_path(path: str) -> bool:
     if not suffix:
         return True
     return suffix in TEXT_EXTENSIONS
+
+
+def _is_binary_extension(path: str) -> bool:
+    """True when ``path`` names a binary asset (never a text artefact)."""
+    return Path(path or "").suffix.lower() in BINARY_EXTENSIONS
+
+
+def _looks_like_binary_stub(data: bytes) -> bool:
+    """True when ``data`` is the prose placeholder written for a binary file.
+
+    The chat scanner records a text stub such as ``### Data File Generated:
+    `textures/a.png``` for every binary it discovers. That text must never be
+    served in place of the real bytes.
+    """
+    if not data:
+        return False
+    head = data[:96].lstrip()
+    return any(head.startswith(marker) for marker in _BINARY_STUB_MARKERS)
+
+
+def _purge_binary_artefacts(discussion) -> int:
+    """
+    Drop binary-extension artefacts (chat-tool stubs) from the app's store.
+
+    App binaries are workspace assets tracked in ``settings["assets"]``; an
+    artefact bearing a binary extension is always a scanner-produced stub whose
+    only effect is to overwrite the real file on the next workspace sync. They
+    are removed so they can never be materialised, listed or synced again.
+
+    Returns the number of removed artefacts.
+    """
+    removed = 0
+    try:
+        artefacts = discussion.list_artefacts() or []
+    except Exception as exc:
+        trace_exception(exc)
+        return 0
+    seen_titles = set()
+    text_candidates = []
+    for art in artefacts:
+        title = str(art.get("title") or "")
+        if not title or title.startswith(TRASH_PREFIX) or title in seen_titles:
+            continue
+        path = _normalise_artefact_path(title)
+        if not path or not _is_binary_extension(path):
+            continue
+        seen_titles.add(title)
+        # The stub is only junk: a text artefact with a binary extension. A
+        # legitimately stored text file (e.g. an entry whose extension is not
+        # binary at all) is never touched.
+        text_candidates.append((title, path))
+    for title, path in text_candidates:
+        try:
+            # Get the artefact by its stored title (may carry an `app_files/`
+            # prefix) and drop it from the live tree.
+            live = None
+            try:
+                live = discussion.get_artefact(title=title)
+            except Exception:
+                live = None
+            if live is None:
+                # Try the normalised path too (older records).
+                try:
+                    live = discussion.get_artefact(title=path)
+                except Exception:
+                    live = None
+            if live is not None and not _artefact_is_binary_stub(live):
+                # A binary artefact that carries a real image payload (e.g. a
+                # generation the LLM should see) is kept; only prose stubs go.
+                continue
+            discussion.artefacts.remove(title)
+            if path != title:
+                try:
+                    discussion.artefacts.remove(path)
+                except Exception:
+                    pass
+            removed += 1
+        except Exception as exc:
+            trace_exception(exc)
+    return removed
+
+
+def _artefact_is_binary_stub(art: Dict[str, Any]) -> bool:
+    """True when a binary-extension artefact only holds a scanner prose stub."""
+    content = art.get("content")
+    if isinstance(content, str) and content.strip().startswith(tuple(
+        m.decode("utf-8", "ignore") for m in _BINARY_STUB_MARKERS
+    )):
+        return True
+    # No textual stub → inspect any attached base64 image payloads. A real
+    # image starts with its magic bytes; a stub image is base64 of the prose.
+    images = art.get("images") or []
+    if images:
+        try:
+            import base64
+            raw = base64.b64decode(str(images[0])[:256] + "=" * (-len(str(images[0])[:256]) % 4), validate=False)
+        except Exception:
+            raw = b""
+        if not raw or _looks_like_binary_stub(raw):
+            return True
+        # Real image magic: PNG / JPEG / GIF / WEBP / BMP.
+        if raw.startswith(b"\x89PNG") or raw.startswith(b"\xff\xd8\xff") or raw.startswith(b"GIF8") or raw[:4] == b"RIFF" or raw.startswith(b"BM"):
+            return False
+        return True
+    # No content and no payload — harmless either way, purge so the listing is clean.
+    return True
 
 
 def _artefact_type_for(path: str) -> str:
@@ -324,6 +585,10 @@ def _list_file_artefacts(discussion) -> Dict[str, Dict[str, Any]]:
                 continue
             path = _normalise_artefact_path(title)
             if not path:
+                continue
+            # Binaries are workspace assets (settings["assets"]), never files.
+            # A binary-extension artefact is a chat-tool stub: ignore it.
+            if not _is_text_path(path):
                 continue
             existing = files.get(path)
             if existing is None or (art.get("version") or 0) > (existing.get("version") or 0):
@@ -424,6 +689,8 @@ def _files_fingerprint(settings: Dict[str, Any], artefacts: Dict[str, Dict[str, 
         parts.append(f"{path}@{art.get('version')}")
     for asset in sorted(settings.get("assets") or []):
         parts.append(f"asset:{asset}")
+    for folder in sorted(settings.get("folders") or []):
+        parts.append(f"folder:{folder}")
     return "\n".join(parts)
 
 
@@ -439,14 +706,44 @@ def _materialize_files(username: str, discussion, project_id: str, force: bool =
     root = _ensure_project_workspace(username, discussion, project_id)
     marker = root / ".files_rev"
 
+    # Drop any chat-tool binary stub BEFORE fingerprinting: a stub artefact
+    # would otherwise be re-materialised over the real PNG/GLB/MP3.
+    if _purge_binary_artefacts(discussion):
+        try:
+            discussion.commit()
+        except Exception:
+            pass
+
     artefacts = _list_file_artefacts(discussion)
     fingerprint = _files_fingerprint(settings, artefacts)
     if not force:
         try:
             if marker.read_text(encoding="utf-8").strip() == fingerprint:
-                return root
+                # A matching fingerprint only proves the *set* is unchanged; it
+                # says nothing about the registered binaries still being on disk.
+                # Re-materialise when any registered asset is missing so a lost
+                # PNG is healed (and reported) instead of served as a 404.
+                missing = [
+                    a for a in (settings.get("assets") or [])
+                    if not (root / a).resolve().is_file()
+                ]
+                if not missing:
+                    return root
         except OSError:
             pass
+
+    # Empty folders the author created: make them on disk and keep them in the
+    # prune set so the tree survives a re-materialise.
+    keep_folders: Set[Path] = set()
+    for folder in settings.get("folders") or []:
+        folder_path = (root / folder).resolve()
+        if not folder_path.is_relative_to(root.resolve()):
+            continue
+        try:
+            folder_path.mkdir(parents=True, exist_ok=True)
+            keep_folders.add(folder_path)
+        except OSError as exc:
+            trace_exception(exc)
 
     keep: Set[Path] = set()
     for path, art in artefacts.items():
@@ -476,12 +773,43 @@ def _materialize_files(username: str, discussion, project_id: str, force: bool =
 
     # Uploaded binary assets are not artefacts: they are tracked by settings and
     # must survive pruning, so add every existing asset path to the keep set.
-    for asset in settings["assets"]:
+    assets = list(settings.get("assets") or [])
+    assets_changed = False
+    surviving_assets = []
+    for asset in assets:
         asset_path = (root / asset).resolve()
-        if asset_path.is_relative_to(root.resolve()) and asset_path.is_file():
-            keep.add(asset_path)
+        if not asset_path.is_relative_to(root.resolve()):
+            continue
+        if not asset_path.is_file():
+            # A missing asset still belongs to the inventory (it is regenerated
+            # by the author); keep the entry untouched.
+            surviving_assets.append(asset)
+            continue
+        try:
+            head = asset_path.read_bytes()[:128]
+        except OSError:
+            head = b""
+        if _looks_like_binary_stub(head):
+            # The real bytes were overwritten by a chat-tool stub (prose, not an
+            # image). Never DELETE a user-visible file here: move it to the
+            # quarantine folder inside the project so it is out of the served
+            # tree but still recoverable, and keep the asset entry so the author
+            # knows the file still needs regenerating.
+            _quarantine_stub_file(root, asset_path, asset)
+            assets_changed = True
+            continue
+        keep.add(asset_path)
+        surviving_assets.append(asset)
 
-    _prune_stale_files(root, keep)
+    if assets_changed:
+        settings["assets"] = surviving_assets
+        _write_settings(discussion, settings)
+        try:
+            discussion.commit()
+        except Exception:
+            pass
+
+    _prune_stale_files(root, keep, keep_folders)
 
     try:
         marker.write_text(fingerprint, encoding="utf-8")
@@ -490,7 +818,37 @@ def _materialize_files(username: str, discussion, project_id: str, force: bool =
     return root
 
 
-def _prune_stale_files(root: Path, keep: Set[Path]) -> None:
+def _stub_quarantine_dir(root: Path) -> Path:
+    """Where corrupt (stub-overwritten) binaries are parked instead of deleted."""
+    return (root.parent / ".stub_quarantine").resolve()
+
+
+def _quarantine_stub_file(root: Path, asset_path: Path, relative: str) -> Optional[Path]:
+    """
+    Move a stub-overwritten binary out of the served tree, never deleting it.
+
+    A file whose bytes are a prose stub is unusable as an image, but removing it
+    outright is destructive. It is relocated under ``<project>/.stub_quarantine``
+    (outside the served root) so the serve path 404s honestly while the bytes
+    remain on disk for inspection/recovery.
+    """
+    try:
+        quarantine = _stub_quarantine_dir(root)
+        target = (quarantine / relative).resolve()
+        if not target.is_relative_to(quarantine):
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            # Unique suffix so repeated quarantines never clobber each other.
+            target = target.with_name(f"{target.stem}.{uuid.uuid4().hex[:8]}{target.suffix}")
+        shutil.move(str(asset_path), str(target))
+        return target
+    except Exception as exc:
+        trace_exception(exc)
+        return None
+
+
+def _prune_stale_files(root: Path, keep: Set[Path], keep_folders: Optional[Set[Path]] = None) -> None:
     """
     Remove on-disk files that no longer belong to the project.
 
@@ -506,17 +864,34 @@ def _prune_stale_files(root: Path, keep: Set[Path]) -> None:
         resolved = candidate.resolve()
         if resolved == marker or resolved in keep:
             continue
+        if _is_binary_extension(candidate.name):
+            # Never silently delete a binary (PNG/GLB/MP3/...): a binary may be
+            # a user asset whose registration lagged behind the prune. Park it
+            # in the quarantine folder so it is out of the served tree (so a
+            # stale copy is not served) yet still recoverable on disk.
+            try:
+                _quarantine_stub_file(root, candidate, candidate.relative_to(root).as_posix())
+            except Exception as exc:
+                trace_exception(exc)
+            continue
         try:
             candidate.unlink()
         except OSError as exc:
             trace_exception(exc)
 
-    # Drop directories that became empty, deepest first, but never the root.
+    # Drop directories that became empty, deepest first, but never the root or
+    # an author-created folder (which is legitimately allowed to be empty).
+    kept_dirs = {d.resolve() for d in (keep_folders or set())}
     for directory in sorted(
         (p for p in root.rglob("*") if p.is_dir()),
         key=lambda p: len(p.parts),
         reverse=True,
     ):
+        resolved_dir = directory.resolve()
+        if resolved_dir in kept_dirs:
+            continue
+        if any(resolved_dir == kd or resolved_dir in kd.parents for kd in kept_dirs):
+            continue
         try:
             if directory != root and not any(directory.iterdir()):
                 directory.rmdir()
@@ -731,6 +1106,7 @@ def _bundle(discussion, owner: str) -> Dict[str, Any]:
         "zoo_repository": settings.get("zoo_repository"),
         "zoo_folder": settings.get("zoo_folder"),
         "files": files,
+        "folders": settings.get("folders") or [],
         "url": app_serve_url(owner, slug),
         "data_url": f"/api/apps-studio/data/{owner}/{slug}",
         "backend": _backend_summary(discussion),
@@ -1324,6 +1700,66 @@ def purge_project_data(owner: str, project_id: str) -> None:
 # --------------------------------------------------------------------------- #
 # File management (artefact-backed)
 # --------------------------------------------------------------------------- #
+class FolderPayload(BaseModel):
+    path: str
+
+
+def _touch_folders(discussion, folders: List[str]) -> Dict[str, Any]:
+    """Persist a folder list (settings + manifest) and bump the files revision."""
+    settings = _bump_files_rev(_read_settings(discussion))
+    settings["folders"] = _normalize_folders(folders)
+    _write_settings(discussion, settings)
+    _write_manifest_doc(
+        discussion, list(settings.get("assets") or []), settings["folders"]
+    )
+    discussion.commit()
+    return settings
+
+
+@apps_studio_router.put("/apps/{project_id}/folders", response_model=Dict[str, Any])
+async def create_app_folder(
+    project_id: str,
+    payload: FolderPayload,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Create a (possibly empty) folder inside the app's file tree."""
+    discussion = _load_project_editable(project_id, current_user)
+    try:
+        folder = _safe_rel_path(payload.path).strip("/")
+    except HTTPException as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+    if not folder:
+        raise HTTPException(status_code=400, detail="A folder path is required.")
+    existing = list(_read_settings(discussion).get("folders") or [])
+    if folder not in existing:
+        existing.append(folder)
+    settings = _touch_folders(discussion, existing)
+    _materialize_files(_owner_of(discussion), discussion, project_id)
+    return _full_bundle(discussion, _owner_of(discussion), current_user)
+
+
+@apps_studio_router.delete("/apps/{project_id}/folders/{folder_path:path}", response_model=Dict[str, Any])
+async def delete_app_folder(
+    project_id: str,
+    folder_path: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Remove a folder entry from the tree (it must not contain files)."""
+    discussion = _load_project_editable(project_id, current_user)
+    folder = _safe_rel_path(folder_path).strip("/")
+    settings = _read_settings(discussion)
+    artefacts = _list_file_artefacts(discussion)
+    prefix = folder + "/"
+    if any(p.startswith(prefix) for p in artefacts) or any(
+        a.startswith(prefix) for a in (settings.get("assets") or [])
+    ):
+        raise HTTPException(status_code=400, detail="Folder is not empty.")
+    remaining = [f for f in (settings.get("folders") or []) if f != folder and not f.startswith(prefix)]
+    _touch_folders(discussion, remaining)
+    _materialize_files(_owner_of(discussion), discussion, project_id, force=True)
+    return _full_bundle(discussion, _owner_of(discussion), current_user)
+
+
 @apps_studio_router.put("/apps/{project_id}/files", response_model=Dict[str, Any])
 async def write_app_file(
     project_id: str,
@@ -1379,6 +1815,9 @@ async def delete_app_file(
         settings["assets"] = [a for a in settings["assets"] if a != path]
         _bump_files_rev(settings)
         _write_settings(discussion, settings)
+        # `_write_settings` merges (never shrinks) the manifest, so the explicit
+        # removal must be recorded here.
+        _remove_asset(discussion, path)
         discussion.commit()
         _materialize_files(owner, discussion, project_id, force=True)
         _refresh_assets_doc(owner, project_id)
@@ -1537,6 +1976,10 @@ async def upload_app_asset(
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
+
+    # A chat-tool stub may already exist for this path; drop it so it cannot
+    # be synced back over the bytes we just wrote.
+    _purge_binary_artefacts(discussion)
 
     settings = _read_settings(discussion)
     if relative not in settings["assets"]:
@@ -1765,10 +2208,17 @@ def _inject_head_scripts(html: str, scripts: List[str]) -> str:
 
 
 def _normalize_asset_path(value) -> str:
-    """Normalise one registered asset entry to a posix relative path."""
+    """
+    Normalise one registered asset entry to a posix app-relative path.
+
+    Assets share the app-root namespace with the text files, so a leading
+    ``app_files/`` storage prefix (the builder model often adds it) must be
+    stripped exactly like an artefact title — otherwise the write lands in a
+    nested ``app_files/app_files/…`` folder and the served path 404s.
+    """
     if isinstance(value, dict):
         value = value.get("path") or ""
-    return str(value or "").replace("\\", "/").strip().lstrip("/")
+    return _normalise_artefact_path(str(value or ""))
 
 
 def _asset_url(relative: str) -> str:
@@ -1992,6 +2442,20 @@ async def serve_app(
             if entry_candidate.is_file() and not Path(requested).suffix:
                 candidate = entry_candidate
             else:
+                registered = _normalize_asset_path(requested) in {
+                    _normalize_asset_path(a) for a in (settings.get("assets") or [])
+                }
+                if registered:
+                    # The asset is registered (manifest/settings) but its bytes are
+                    # not under the served root — an honest 404 that says so beats a
+                    # generic "not found" and makes the loss diagnosable.
+                    raise HTTPException(
+                        status_code=404,
+                        detail=(
+                            f"Asset '{requested}' is registered for this app but its "
+                            "file is missing on disk — regenerate or re-upload it."
+                        ),
+                    )
                 raise HTTPException(status_code=404, detail=f"App file not found: '{requested}'")
 
     base_href = f"/api/apps-studio/serve/{owner_username}/{slug}/"

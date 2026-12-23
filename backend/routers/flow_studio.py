@@ -6,8 +6,7 @@ import re
 import traceback
 import zipfile
 from typing import Any, Dict, List, Optional
-
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -336,6 +335,69 @@ def download_outputs_zip(
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+# --- Text extraction for file uploads ---
+
+_MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
+_TEXT_EXTENSIONS = {".txt", ".md", ".markdown", ".csv", ".json", ".log", ".rst"}
+
+
+def _extract_pdf_text(raw: bytes) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        try:
+            from PyPDF2 import PdfReader
+        except ImportError:
+            raise HTTPException(status_code=415, detail="PDF support unavailable (pypdf not installed).")
+    reader = PdfReader(io.BytesIO(raw))
+    return "\n".join((page.extract_text() or "") for page in reader.pages).strip()
+
+
+def _extract_docx_text(raw: bytes) -> str:
+    try:
+        import docx  # python-docx
+    except ImportError:
+        raise HTTPException(status_code=415, detail="DOCX support unavailable (python-docx not installed).")
+    document = docx.Document(io.BytesIO(raw))
+    parts = [p.text for p in document.paragraphs if p.text.strip()]
+    for table in document.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells if c.text.strip()]
+            if cells:
+                parts.append(" | ".join(cells))
+    return "\n".join(parts).strip()
+
+
+@router.post("/extract_text")
+async def extract_text_from_upload(
+    file: UploadFile = File(...),
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Extract plain text from an uploaded document (txt/md/csv/json/pdf/docx)."""
+    filename = (file.filename or "upload").lower()
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty file.")
+    if len(raw) > _MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File too large (max 5 MB).")
+
+    suffix = "." + filename.rsplit(".", 1)[-1] if "." in filename else ""
+    try:
+        if suffix == ".pdf":
+            text = _extract_pdf_text(raw)
+        elif suffix == ".docx":
+            text = _extract_docx_text(raw)
+        elif suffix in _TEXT_EXTENSIONS or not suffix:
+            text = raw.decode("utf-8", errors="replace")
+        else:
+            raise HTTPException(status_code=415, detail=f"Unsupported file type: {suffix}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not extract text: {exc}")
+
+    return {"filename": file.filename, "text": text[:200000], "length": len(text)}
 
 
 # --- Templates ---

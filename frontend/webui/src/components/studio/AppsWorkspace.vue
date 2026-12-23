@@ -225,35 +225,53 @@
                         </button>
                     </div>
                     <div class="grow overflow-y-auto custom-scrollbar p-1.5 space-y-0.5">
+                        <template v-for="row in fileRows" :key="row.type === 'folder' ? `dir:${row.dir}` : row.entry.path">
                         <div
-                            v-for="entry in fileList"
-                            :key="entry.path"
-                            @click="selectFile(entry.path)"
-                            class="group relative flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg cursor-pointer transition-colors"
-                            :class="selectedPath === entry.path
-                                ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300'
-                                : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300'"
+                            v-if="row.type === 'folder'"
+                            @click="toggleFolder(row.dir)"
+                            class="flex items-center gap-1.5 px-2 py-1.5 rounded-lg cursor-pointer select-none text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800"
+                        >
+                            <svg
+                                viewBox="0 0 24 24" width="11" height="11" fill="currentColor" aria-hidden="true"
+                                class="shrink-0 transition-transform"
+                                :class="row.collapsed ? '' : 'rotate-90'"
+                            >
+                                <path d="M8 5l8 7-8 7z" />
+                            </svg>
+                            <IconFolder class="w-3.5 h-3.5 shrink-0 opacity-70 text-amber-500" />
+                            <span class="truncate text-[11px] font-semibold">{{ row.name }}</span>
+                        </div>
+                        <div
+                            v-else
+                            @click="selectFile(row.entry.path)"
+                            class="group relative flex items-center justify-between gap-1 py-1.5 pr-2 rounded-lg cursor-pointer transition-colors"
+                            :class="[
+                                row.entry.path.includes('/') ? 'pl-6' : 'pl-2',
+                                selectedPath === row.entry.path
+                                    ? 'bg-blue-50 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300'
+                                    : 'hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-700 dark:text-gray-300',
+                            ]"
                         >
                             <div class="flex items-center gap-1.5 min-w-0">
                                 <IconFileText class="w-3.5 h-3.5 shrink-0 opacity-60" />
-                                <span class="truncate text-[11px] font-medium">{{ entry.path }}</span>
+                                <span class="truncate text-[11px] font-medium">{{ row.name }}</span>
                                 <span
-                                    v-if="entry.visibility && entry.visibility !== 'FULL'"
+                                    v-if="row.entry.visibility && row.entry.visibility !== 'FULL'"
                                     class="text-[8px] font-black uppercase tracking-wider px-1 rounded shrink-0"
-                                    :class="visibilityBadgeClass(entry.visibility)"
-                                    :title="`Context visibility: ${visibilityLabel(entry.visibility)}`"
-                                >{{ visibilityShort(entry.visibility) }}</span>
+                                    :class="visibilityBadgeClass(row.entry.visibility)"
+                                    :title="`Context visibility: ${visibilityLabel(row.entry.visibility)}`"
+                                >{{ visibilityShort(row.entry.visibility) }}</span>
                                 <span
-                                    v-if="isDirty(entry.path)"
+                                    v-if="isDirty(row.entry.path)"
                                     class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"
                                     title="Unsaved changes"
                                 ></span>
                             </div>
                             <button
                                 v-if="canEdit"
-                                @click.stop="toggleFileMenu(entry.path, $event)"
+                                @click.stop="toggleFileMenu(row.entry.path, $event)"
                                 class="p-0.5 text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-opacity shrink-0"
-                                :class="fileMenuPath === entry.path ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'"
+                                :class="fileMenuPath === row.entry.path ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'"
                                 title="File actions"
                                 aria-label="File actions"
                             >
@@ -264,13 +282,13 @@
                                 </svg>
                             </button>
                             <div
-                                v-if="canEdit && fileMenuPath === entry.path"
+                                v-if="canEdit && fileMenuPath === row.entry.path"
                                 class="file-menu absolute right-1 top-full mt-1 z-40 w-44 rounded-xl border border-border-main bg-bg-card shadow-xl p-1 text-left"
                                 @click.stop
                             >
                                 <button
                                     class="w-full text-left px-2 py-1.5 rounded-lg text-[11px] hover:bg-gray-100 dark:hover:bg-gray-800"
-                                    @click="promptRenameFile(entry)"
+                                    @click="promptRenameFile(row.entry)"
                                 >Rename…</button>
                                 <div class="px-2 pt-1.5 pb-1 text-[8px] font-black uppercase tracking-widest text-gray-400">
                                     Context visibility
@@ -279,20 +297,21 @@
                                     v-for="level in VISIBILITY_LEVELS"
                                     :key="level.id"
                                     class="w-full text-left px-2 py-1.5 rounded-lg text-[11px] hover:bg-gray-100 dark:hover:bg-gray-800 flex items-center justify-between gap-2"
-                                    :class="(entry.visibility || 'FULL') === level.id ? 'font-bold text-blue-600 dark:text-blue-400' : ''"
+                                    :class="(row.entry.visibility || 'FULL') === level.id ? 'font-bold text-blue-600 dark:text-blue-400' : ''"
                                     :title="level.hint"
-                                    @click="setFileVisibility(entry.path, level.id)"
+                                    @click="setFileVisibility(row.entry.path, level.id)"
                                 >
                                     <span>{{ level.label }}</span>
-                                    <span v-if="(entry.visibility || 'FULL') === level.id" aria-hidden="true">✓</span>
+                                    <span v-if="(row.entry.visibility || 'FULL') === level.id" aria-hidden="true">✓</span>
                                 </button>
                                 <div class="my-1 border-t border-border-main"></div>
                                 <button
                                     class="w-full text-left px-2 py-1.5 rounded-lg text-[11px] text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20"
-                                    @click="removeFile(entry.path)"
+                                    @click="removeFile(row.entry.path)"
                                 >Delete</button>
                             </div>
                         </div>
+                        </template>
                         <div v-if="fileList.length === 0" class="p-3 text-center text-[10px] text-gray-400 italic">
                             No files yet.
                         </div>
@@ -359,13 +378,36 @@
                             class="flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden"
                         >
                             <div v-if="isBinarySelected" class="h-full flex flex-col items-center justify-center text-gray-400 gap-2 p-6 text-center">
-                                <IconPhoto class="w-10 h-10 opacity-30" />
-                                <p class="text-xs font-bold">Binary asset</p>
-                                <p class="text-[10px] max-w-xs">
-                                    This file is served as-is. It cannot be edited as text — delete and
-                                    re-upload it to replace it.
-                                </p>
-                                <img v-if="isImageSelected" :src="assetUrl(selectedPath)" class="max-w-xs max-h-56 rounded-lg border border-border-main mt-2" />
+                                <template v-if="isImageSelected">
+                                    <img
+                                        v-if="!assetPreviewError"
+                                        :src="assetPreviewUrl"
+                                        @error="assetPreviewError = true"
+                                        @load="onAssetPreviewLoad"
+                                        :alt="selectedPath"
+                                        class="max-w-full max-h-[70%] rounded-lg border border-border-main object-contain shadow-sm"
+                                        style="image-rendering: auto;"
+                                    />
+                                    <div v-else class="flex flex-col items-center gap-1.5 text-red-500 dark:text-red-400">
+                                        <IconPhoto class="w-10 h-10 opacity-40" />
+                                        <p class="text-xs font-bold">Image not available</p>
+                                        <p class="text-[10px] max-w-xs text-gray-500">
+                                            The file is listed but the server returned no image bytes.
+                                            Ask the companion to regenerate it, or upload it again.
+                                        </p>
+                                    </div>
+                                    <p v-if="!assetPreviewError" class="text-[10px] font-mono text-gray-500 mt-1">
+                                        {{ selectedPath }}<span v-if="assetPreviewMeta"> · {{ assetPreviewMeta }}</span>
+                                    </p>
+                                </template>
+                                <template v-else>
+                                    <IconPhoto class="w-10 h-10 opacity-30" />
+                                    <p class="text-xs font-bold">Binary asset</p>
+                                    <p class="text-[10px] max-w-xs">
+                                        This file is served as-is. It cannot be edited as text — delete and
+                                        re-upload it to replace it.
+                                    </p>
+                                </template>
                             </div>
                             <CodeMirrorComponent
                                 v-else-if="selectedPath"
@@ -970,6 +1012,7 @@ import IconBookOpen from '../../assets/icons/IconBookOpen.vue';
 import IconSparkles from '../../assets/icons/IconSparkles.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconFileText from '../../assets/icons/IconFileText.vue';
+import IconFolder from '../../assets/icons/IconFolder.vue';
 import IconCode from '../../assets/icons/IconCode.vue';
 import IconPhoto from '../../assets/icons/IconPhoto.vue';
 import IconCheckCircle from '../../assets/icons/IconCheckCircle.vue';
@@ -1356,6 +1399,30 @@ function assetUrl(path) {
     return authenticatedUrl(appStore.serveUrl(activeApp.value, path));
 }
 
+/** Cache-busted URL for the in-editor image preview (± the app version). */
+const assetPreviewError = ref(false);
+const assetPreviewMeta = ref('');
+const assetPreviewUrl = computed(() => {
+    const path = selectedPath.value;
+    if (!path) return '';
+    const url = assetUrl(path);
+    if (!url) return '';
+    return `${url}${url.includes('?') ? '&' : '?'}v=${previewKey.value}`;
+});
+
+function onAssetPreviewLoad(event) {
+    const img = event?.target;
+    assetPreviewMeta.value = img && img.naturalWidth
+        ? `${img.naturalWidth}×${img.naturalHeight}`
+        : '';
+}
+
+/** Reset the preview error/meta whenever another file is selected. */
+watch(selectedPath, () => {
+    assetPreviewError.value = false;
+    assetPreviewMeta.value = '';
+});
+
 const editorLanguage = computed(() => {
     const ext = (selectedPath.value || '').split('.').pop()?.toLowerCase();
     const map = {
@@ -1407,6 +1474,47 @@ function visibilityBadgeClass(id) {
 
 /** Path of the file whose action menu is open (null = closed). */
 const fileMenuPath = ref(null);
+
+/** Folders the user collapsed in the file explorer (folder path strings). */
+const collapsedFolders = ref(new Set());
+
+/**
+ * Flattened explorer rows for the FILES panel: each folder becomes a header row
+ * (its children can be collapsed) and each file a leaf row named by its own
+ * basename, so `textures/chick_teal.png` reads like a real file explorer.
+ */
+const fileRows = computed(() => {
+    const folders = new Map();
+    const rootFiles = [];
+    for (const entry of fileList.value || []) {
+        const path = entry.path || '';
+        const slash = path.lastIndexOf('/');
+        if (slash < 0) {
+            rootFiles.push({ type: 'file', name: path, entry });
+            continue;
+        }
+        const dir = path.slice(0, slash);
+        if (!folders.has(dir)) folders.set(dir, []);
+        folders.get(dir).push({ type: 'file', name: path.slice(slash + 1), entry });
+    }
+    const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+    const rows = [];
+    for (const dir of [...folders.keys()].sort(collator.compare)) {
+        const collapsed = collapsedFolders.value.has(dir);
+        rows.push({ type: 'folder', name: dir, dir, collapsed });
+        if (!collapsed) {
+            rows.push(...folders.get(dir).sort((a, b) => collator.compare(a.name, b.name)));
+        }
+    }
+    rows.push(...rootFiles.sort((a, b) => collator.compare(a.name, b.name)));
+    return rows;
+});
+
+function toggleFolder(dir) {
+    const next = new Set(collapsedFolders.value);
+    if (next.has(dir)) next.delete(dir); else next.add(dir);
+    collapsedFolders.value = next;
+}
 
 function toggleFileMenu(path, event) {
     event?.stopPropagation?.();

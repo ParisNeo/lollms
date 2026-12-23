@@ -1,6 +1,6 @@
 <template>
     <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-        <div class="bg-white dark:bg-gray-900 rounded-xl shadow-2xl w-full max-w-5xl h-[85vh] flex flex-col border dark:border-gray-700 overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+        <div class="bg-white dark:bg-gray-900 rounded-xl shadow-2xl w-full max-w-7xl h-[90vh] flex flex-col border dark:border-gray-700 overflow-hidden animate-in fade-in zoom-in-95 duration-200">
             
             <!-- Header -->
             <div class="p-4 border-b dark:border-gray-700 flex justify-between items-center bg-gray-50 dark:bg-gray-800/80">
@@ -31,7 +31,7 @@
                 
                 <!-- STEP 1: INPUTS -->
                 <div v-if="step === 'inputs'" class="grow overflow-y-auto p-6 space-y-6">
-                    <div class="max-w-3xl mx-auto">
+                    <div class="max-w-5xl mx-auto">
                         <div class="flex items-center gap-3 mb-6">
                             <div class="w-10 h-10 rounded-full bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center text-blue-600">
                                 <IconSettings class="w-6 h-6" />
@@ -47,24 +47,37 @@
                             <p class="text-gray-500">This workflow is self-contained and requires no manual inputs.</p>
                         </div>
                         
-                        <div v-else class="grid grid-cols-1 gap-4">
-                            <div v-for="inp in requiredInputs" :key="inp.key" class="bg-white dark:bg-gray-800 p-5 rounded-2xl border dark:border-gray-700 shadow-sm transition-all focus-within:ring-2 focus-within:ring-blue-500/20">
-                                <div class="flex justify-between items-center mb-3">
-                                    <label class="block text-[10px] font-black uppercase text-gray-400 tracking-widest">
+                        <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <div v-for="inp in requiredInputs" :key="inp.key" class="bg-white dark:bg-gray-800 rounded-2xl border dark:border-gray-700 shadow-sm transition-all focus-within:ring-2 focus-within:ring-blue-500/20 overflow-hidden" :class="isTextLikeInput(inp) ? 'md:col-span-2' : ''">
+                                <div class="flex items-center justify-between gap-3 px-5 py-3 border-b dark:border-gray-700/70">
+                                    <label class="text-[10px] font-black uppercase text-gray-400 tracking-widest truncate">
                                         {{ inp.nodeLabel }} <span class="text-gray-300 dark:text-gray-600 mx-1">/</span> {{ inp.inputName }}
                                     </label>
-                                    <span class="text-[9px] font-bold px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-500 uppercase">{{ inp.type }}</span>
+                                    <div class="flex items-center gap-2 shrink-0">
+                                        <button
+                                            v-if="isTextLikeInput(inp)"
+                                            @click="pickFileForInput(inp)"
+                                            class="btn btn-secondary btn-xs gap-1"
+                                            :disabled="uploadingInput === inp.key"
+                                            title="Upload a .txt / .md / .pdf / .docx file and extract its text"
+                                        >
+                                            <IconArrowUpTray class="w-3.5 h-3.5" />
+                                            {{ uploadingInput === inp.key ? 'Reading...' : 'Upload' }}
+                                        </button>
+                                        <span class="text-[9px] font-bold px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-500 uppercase">{{ inp.type }}</span>
+                                    </div>
                                 </div>
-                                
-                                <textarea v-if="inp.type === 'string' && (inputValues[inp.nodeId][inp.inputName].length > 50 || inp.inputName.toLowerCase().includes('prompt'))" 
-                                    v-model="inputValues[inp.nodeId][inp.inputName]" 
-                                    class="input-field w-full h-32 resize-none" 
-                                    placeholder="Enter long text or prompt..."></textarea>
-                                
-                                <input v-else-if="inp.type === 'int' || inp.type === 'float'" 
-                                    type="number" v-model.number="inputValues[inp.nodeId][inp.inputName]" 
-                                    class="input-field w-full font-mono" :step="inp.type === 'float' ? 'any' : '1'">
-                                
+
+                                <div class="p-5">
+                                    <textarea v-if="isTextLikeInput(inp) && (inp.isLongText || inputLength(inp) > 50 || inp.inputName.toLowerCase().includes('prompt'))"
+                                        v-model="inputValues[inp.nodeId][inp.inputName]"
+                                        class="input-field w-full h-48 resize-y text-sm leading-relaxed"
+                                        placeholder="Type your text, or upload a file..."></textarea>
+
+                                    <input v-else-if="inp.type === 'int' || inp.type === 'float'"
+                                        type="number" v-model.number="inputValues[inp.nodeId][inp.inputName]"
+                                        class="input-field w-full font-mono" :step="inp.type === 'float' ? 'any' : '1'">
+
                                 <div v-else-if="inp.type === 'boolean'" class="flex items-center gap-3 py-2">
                                     <button @click="inputValues[inp.nodeId][inp.inputName] = !inputValues[inp.nodeId][inp.inputName]" 
                                         class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200" 
@@ -110,9 +123,11 @@
                                     <option v-for="ds in datastoreOptions" :key="ds.id" :value="ds.name">{{ ds.name }}</option>
                                 </select>
 
-                                <input v-else v-model="inputValues[inp.nodeId][inp.inputName]" class="input-field w-full" placeholder="Enter value...">
+                                    <input v-else v-model="inputValues[inp.nodeId][inp.inputName]" class="input-field w-full" placeholder="Enter value...">
+                                </div>
                             </div>
                         </div>
+                        <p v-if="uploadError" class="text-xs text-red-500 text-center">{{ uploadError }}</p>
                     </div>
                 </div>
 
@@ -332,6 +347,7 @@ import IconArrowLeft from '../../assets/icons/IconArrowLeft.vue';
 import IconSettings from '../../assets/icons/IconSettings.vue';
 import IconMaximize from '../../assets/icons/IconMaximize.vue';
 import IconArrowDownTray from '../../assets/icons/IconArrowDownTray.vue';
+import IconArrowUpTray from '../../assets/icons/IconArrowUpTray.vue';
 import IconRefresh from '../../assets/icons/IconRefresh.vue';
 import IconInfo from '../../assets/icons/IconInfo.vue';
 
@@ -357,6 +373,8 @@ const isRunning = ref(false);
 const taskId = ref(null);
 const executionResult = ref(null);
 const executionError = ref(null);
+const uploadingInput = ref(null);
+const uploadError = ref('');
 const inputValues = ref({});
 const overallProgress = ref(0);
 const runLogs = ref([]);
@@ -387,6 +405,31 @@ const datastoreOptions = computed(() => {
     const shared = (dataStore.sharedDataStores || []).map(ds => ({ id: ds.id, name: `${ds.name} (shared)` }));
     return [...owned, ...shared];
 });
+/** Nodes re-executed per item by a fan-out/loop node (their inputs are injected). */
+const fanoutTargetIds = computed(() => {
+    const ids = new Set();
+    (props.flowData.nodes || []).forEach(node => {
+        if (node.type !== 'fanout' && node.type !== 'loop') return;
+        const target = node.data?.target_node_id;
+        if (target) ids.add(target);
+    });
+    return ids;
+});
+
+/**
+ * Inputs that are driven internally by the graph and must never be asked from
+ * the user: values injected by a fan-out, the list-split separator, and the
+ * fan-out's own control ports when a list is already wired in.
+ */
+function isInternalInput(node, inputName, edges) {
+    if (fanoutTargetIds.value.has(node.id)) return true;
+    if (node.type === 'split_list' && inputName === 'separator') return true;
+    if ((node.type === 'fanout' || node.type === 'loop') && ['item_input', 'count', 'start_value', 'target_node_id'].includes(inputName)) {
+        const hasItems = edges.some(e => e.target === node.id && e.targetHandle === 'items' && e.kind !== 'spawn');
+        if (node.type === 'loop' || hasItems) return true;
+    }
+    return false;
+}
 
 const requiredInputs = computed(() => {
     const nodes = props.flowData.nodes || [];
@@ -396,8 +439,9 @@ const requiredInputs = computed(() => {
         const nodeInputs = node.inputs || [];
         if (!inputValues.value[node.id]) inputValues.value[node.id] = {};
         nodeInputs.forEach(inputName => {
-            const isConnected = edges.some(e => e.target === node.id && e.targetHandle === inputName);
+            const isConnected = edges.some(e => e.target === node.id && e.targetHandle === inputName && e.kind !== 'spawn');
             if (isConnected) return;
+            if (isInternalInput(node, inputName, edges)) return;
 
             const def = flowStore.nodeDefinitions.find(d => d.name === node.type);
             const inputDef = def?.inputs.find(i => i.name === inputName);
@@ -412,7 +456,8 @@ const requiredInputs = computed(() => {
 
             const existingVal = node.data?.[inputName];
             const isSetInBuilder = existingVal !== undefined && existingVal !== '';
-            const isTextInputNode = node.type?.toLowerCase().includes('text_input');
+            const nodeType = node.type?.toLowerCase() || '';
+            const isTextInputNode = nodeType === 'input_text' || nodeType.includes('input_text') || nodeType.includes('text_input');
 
             // Hide inputs already configured in the builder, unless it's a text
             // input node or the port demands a selector (always user-choosable).
@@ -425,6 +470,8 @@ const requiredInputs = computed(() => {
                 inputName: inputName,
                 type: type,
                 isSelector: isSelector,
+                isTextInput: isTextInputNode,
+                isLongText: isTextInputNode || (type === 'string' && inputName.toLowerCase().includes('prompt')),
             });
         });
     });
@@ -433,13 +480,54 @@ const requiredInputs = computed(() => {
 
 const displayNodes = computed(() => {
     const nodes = props.flowData.nodes || [];
-    const edges = props.flowData.edges || [];
+    const edges = (props.flowData.edges || []).filter(e => e.kind !== 'spawn');
     return nodes.filter(node => {
         const nodeOutputs = node.outputs || [];
         if (nodeOutputs.length === 0) return true;
         return !nodeOutputs.some(outName => edges.some(e => e.source === node.id && e.sourceHandle === outName));
     });
 });
+
+/** True for inputs that hold free-form text (eligible for textarea + upload). */
+function isTextLikeInput(inp) {
+    return inp?.type === 'string' || inp?.type === 'markdown' || inp?.isTextInput;
+}
+
+/** Safe current length of an input's value (never throws on undefined). */
+function inputLength(inp) {
+    const value = inputValues.value?.[inp.nodeId]?.[inp.inputName];
+    return typeof value === 'string' ? value.length : 0;
+}
+
+/**
+ * Ask the user for a document (.txt/.md/.csv/.json/.pdf/.docx), send it to the
+ * backend text extractor and put the result into the input field.
+ */
+function pickFileForInput(inp) {
+    if (uploadingInput.value) return;
+    uploadError.value = '';
+    const picker = document.createElement('input');
+    picker.type = 'file';
+    picker.accept = '.txt,.md,.markdown,.csv,.json,.log,.rst,.pdf,.docx';
+    picker.onchange = async () => {
+        const file = picker.files?.[0];
+        if (!file) return;
+        uploadingInput.value = inp.key;
+        try {
+            const form = new FormData();
+            form.append('file', file);
+            const { data } = await apiClient.post('/api/flows/extract_text', form, {
+                headers: { 'Content-Type': 'multipart/form-data' },
+            });
+            inputValues.value[inp.nodeId][inp.inputName] = data?.text || '';
+        } catch (error) {
+            uploadError.value = error?.response?.data?.detail || 'Could not read that file.';
+        } finally {
+            uploadingInput.value = null;
+        }
+    };
+    picker.click();
+}
 
 function isDataImage(val) {
     return typeof val === 'string' && val.startsWith('data:image/');
