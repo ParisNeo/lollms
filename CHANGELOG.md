@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-23 23:56]
+
+- chore(db): add uuid import to migration module
+
 ## [2026-12-23 23:48]
 
 - feat(studio): add export/import improvements and voice input support
