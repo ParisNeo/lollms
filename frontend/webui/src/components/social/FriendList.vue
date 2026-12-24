@@ -1,3 +1,4 @@
+
 <script setup>
 import { computed } from 'vue';
 import { useRouter } from 'vue-router';
@@ -7,12 +8,17 @@ import UserAvatar from '../ui/Cards/UserAvatar.vue';
 import IconMessage from '../../assets/icons/IconMessage.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
 
+const emit = defineEmits(['message']);
+
 const socialStore = useSocialStore();
 const uiStore = useUiStore();
 const router = useRouter();
 
 const friends = computed(() => socialStore.friends);
 const isLoading = computed(() => socialStore.isLoadingFriends);
+
+/** True when rendered inside the Feed Studio (route `/` + feed view). */
+const inFeedStudio = computed(() => router.currentRoute.value.path === '/' && uiStore.mainView === 'feed');
 
 async function handleRemoveFriend(friend) {
     const confirmed = await uiStore.showConfirmation({
@@ -25,16 +31,26 @@ async function handleRemoveFriend(friend) {
     }
 }
 
-async function handleMessageFriend(friend) {
-    socialStore.openConversation({
-        id: friend.id,
-        username: friend.username,
-        icon: friend.icon
-    });
-    // If the sidebar is handling chat now, we might not want to navigate.
-    // But user request history implied navigation, so keeping it optionally or removing if sidebar is preferred.
-    // Since ChatSidebar is global, opening conversation triggers it.
-    // We can stay on the current page.
+/**
+ * Starts a chat with a friend.
+ * Inside the Feed Studio we stay in place (emit → panel switch);
+ * elsewhere the global chat sidebar pops as before.
+ */
+function handleMessageFriend(friend) {
+    const target = { id: friend.id, username: friend.username, icon: friend.icon };
+    if (inFeedStudio.value) {
+        emit('message', friend);
+        uiStore.openSocialPanel('messages', { target });
+        return;
+    }
+    socialStore.openConversation(target);
+}
+
+/** Opens a friend's profile inside the studio when applicable. */
+function handleOpenProfile(friend, event) {
+    if (!inFeedStudio.value) return;
+    event?.preventDefault?.();
+    uiStore.openSocialPanel('profile', { username: friend.username });
 }
 
 function getStatusColor(status) {
@@ -61,19 +77,19 @@ function getStatusText(status) {
     </div>
     <ul v-else class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
       <li v-for="friend in friends" :key="friend.id" class="bg-white dark:bg-gray-800 p-4 rounded-lg shadow-sm flex flex-col items-center text-center">
-        <router-link :to="`/profile/${friend.username}`" class="relative">
+        <router-link :to="`/profile/${friend.username}`" class="relative" @click="handleOpenProfile(friend, $event)">
             <UserAvatar :icon="friend.icon" :username="friend.username" size-class="h-20 w-20" />
-            <div 
+            <div
                 class="absolute bottom-1 right-1 w-5 h-5 border-4 border-white dark:border-gray-800 rounded-full"
                 :class="getStatusColor(friend.status)"
                 :title="getStatusText(friend.status)"
             ></div>
         </router-link>
-        <router-link :to="`/profile/${friend.username}`" class="mt-3 font-bold text-gray-900 dark:text-gray-100 hover:underline truncate w-full">
+        <router-link :to="`/profile/${friend.username}`" @click="handleOpenProfile(friend, $event)" class="mt-3 font-bold text-gray-900 dark:text-gray-100 hover:underline truncate w-full">
             {{ friend.username }}
         </router-link>
         <p class="text-xs text-gray-500 mb-3">{{ getStatusText(friend.status) }}</p>
-        
+
         <div class="mt-auto flex items-center space-x-2 w-full">
             <button @click="handleMessageFriend(friend)" class="btn btn-secondary btn-sm flex-1 flex items-center justify-center space-x-1.5">
                 <IconMessage class="w-4 h-4" />

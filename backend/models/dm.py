@@ -49,6 +49,11 @@ class ConversationPublic(BaseModel):
     partner_username: Optional[str] = None
     partner_icon: Optional[str] = None
     members: List[ConversationMemberPublic] = []
+    # Meeting metadata (group conversations only)
+    is_meeting: bool = False
+    meeting_title: Optional[str] = None
+    meeting_status: Optional[str] = None
+    meeting_scheduled_at: Optional[str] = None
 
 class DirectMessagePublic(DirectMessageBase):
     model_config = ConfigDict(from_attributes=True)

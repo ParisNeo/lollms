@@ -2,7 +2,6 @@
 <script setup>
 import { onMounted, computed, ref, watch, onBeforeUnmount, nextTick } from 'vue';
 import { storeToRefs } from 'pinia';
-import { useRouter } from 'vue-router';
 import { useSocialStore } from '../../stores/social';
 import { useAuthStore } from '../../stores/auth';
 import { useUiStore } from '../../stores/ui';
@@ -14,7 +13,6 @@ import IconMagnifyingGlass from '../../assets/icons/IconMagnifyingGlass.vue';
 
 const socialStore = useSocialStore();
 const authStore = useAuthStore();
-const router = useRouter();
 
 const showCreateForm = ref(false);
 const searchInput = ref('');
@@ -71,7 +69,20 @@ function refreshFeed() {
 
 function submitSearch() {
   const q = searchInput.value.trim();
-  if (q) router.push({ name: 'Explore', query: { q } });
+  if (!q) return;
+  // Stay inside the studio: Explore is an in-studio panel.
+  uiStore.openSocialPanel('explore', { q });
+}
+
+/** Opens a hashtag / theme in the in-studio Explore panel. */
+function openTrend(item) {
+  if (item.kind === 'tag') uiStore.openSocialPanel('hashtag', { tag: item.value });
+  else uiStore.openSocialPanel('explore', { theme: item.value });
+}
+
+/** Opens a suggested profile in the in-studio Profile panel. */
+function openProfile(username) {
+  uiStore.openSocialPanel('profile', { username });
 }
 
 function onCreated() {
@@ -175,18 +186,18 @@ function onCreated() {
             <h2 class="font-black text-base">Trending</h2>
           </div>
           <div v-if="trending.length === 0" class="px-4 py-6 text-sm text-[var(--brand-text-dim)]">No trends yet.</div>
-          <router-link
+          <button
             v-for="(item, idx) in trending.slice(0, 8)"
             :key="`${item.kind}-${item.value}`"
-            :to="item.kind === 'tag' ? `/hashtag/${item.value}` : `/explore?theme=${encodeURIComponent(item.value)}`"
-            class="block px-4 py-3 hover:bg-[var(--brand-bg-hover)] transition-colors no-underline"
+            @click="openTrend(item)"
+            class="w-full text-left block px-4 py-3 hover:bg-[var(--brand-bg-hover)] transition-colors"
           >
             <div class="text-[11px] text-[var(--brand-text-dim)]">
               {{ item.kind === 'tag' ? `Trending #${idx + 1}` : 'Theme' }}
             </div>
             <div class="font-bold text-sm text-[var(--brand-text-main)]">{{ item.kind === 'tag' ? '#' + item.value : item.value }}</div>
             <div class="text-[11px] text-[var(--brand-text-dim)]">{{ item.post_count }} post{{ item.post_count !== 1 ? 's' : '' }}</div>
-          </router-link>
+          </button>
         </div>
 
         <!-- Who to follow -->
@@ -195,11 +206,11 @@ function onCreated() {
             <h2 class="font-black text-base">Who to follow</h2>
           </div>
           <div v-for="s in suggestions" :key="s.user.id" class="flex items-center gap-2 px-4 py-3 hover:bg-[var(--brand-bg-hover)] transition-colors">
-            <router-link :to="`/u/${s.user.username}`" class="shrink-0">
+            <button @click="openProfile(s.user.username)" class="shrink-0" :title="`View ${s.user.username}`">
               <UserAvatar :icon="s.user.icon" :username="s.user.username" size-class="h-9 w-9" />
-            </router-link>
+            </button>
             <div class="min-w-0 flex-1">
-              <router-link :to="`/u/${s.user.username}`" class="font-bold text-sm truncate block hover:underline no-underline text-[var(--brand-text-main)]">{{ s.user.username }}</router-link>
+              <button @click="openProfile(s.user.username)" class="font-bold text-sm truncate block hover:underline text-left text-[var(--brand-text-main)]">{{ s.user.username }}</button>
               <div class="text-xs text-[var(--brand-text-dim)] truncate">{{ s.followers_count }} follower{{ s.followers_count !== 1 ? 's' : '' }}</div>
             </div>
             <button @click="socialStore.followUser(s.user.id)" class="btn btn-primary btn-sm px-3">Follow</button>

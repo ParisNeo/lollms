@@ -1,3 +1,4 @@
+
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue';
 import { storeToRefs } from 'pinia';
@@ -5,16 +6,19 @@ import { useSocialStore } from '../../stores/social';
 import { useUiStore } from '../../stores/ui';
 import { useAuthStore } from '../../stores/auth';
 import UserAvatar from '../ui/Cards/UserAvatar.vue';
+import PostCard from './PostCard.vue';
 
 // Icon Imports
 import IconPlus from '../../assets/icons/IconPlus.vue';
 import IconRefresh from '../../assets/icons/IconRefresh.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconPencil from '../../assets/icons/IconPencil.vue';
-import IconCheckCircle from '../../assets/icons/IconCheckCircle.vue';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 import IconArrowLeft from '../../assets/icons/IconArrowLeft.vue';
 import IconSend from '../../assets/icons/IconSend.vue';
+import IconMessage from '../../assets/icons/IconMessage.vue';
+
+const emit = defineEmits(['message']);
 
 const socialStore = useSocialStore();
 const uiStore = useUiStore();
@@ -26,6 +30,8 @@ const currentUser = computed(() => authStore.user);
 const selectedGroupId = ref(null);
 const isCreating = ref(false);
 const isEditing = ref(false);
+const isOpeningChat = ref(false);
+const memberFilter = ref('');
 
 // Forms
 const groupForm = ref({
@@ -54,8 +60,25 @@ const nonMemberFriends = computed(() => {
     return (friends.value || []).filter(f => !memberIds.has(f.id));
 });
 
+const filteredMembers = computed(() => {
+    const members = activeGroupDetails.value?.members || [];
+    const q = memberFilter.value.trim().toLowerCase();
+    if (!q) return members;
+    return members.filter(m => (m.username || '').toLowerCase().includes(q));
+});
+
+const sortedMembers = computed(() => {
+    const ownerId = activeGroupDetails.value?.owner?.id || activeGroupDetails.value?.owner_id;
+    return [...filteredMembers.value].sort((a, b) => {
+        if (a.id === ownerId) return -1;
+        if (b.id === ownerId) return 1;
+        return (a.username || '').localeCompare(b.username || '');
+    });
+});
+
 // Watch selected group to load details & feed
 watch(selectedGroupId, async (newId) => {
+    memberFilter.value = '';
     if (newId) {
         try {
             await socialStore.fetchSocialGroupDetails(newId);
@@ -92,11 +115,12 @@ function cancelCreate() {
 async function handleCreate() {
     if (!groupForm.value.display_name.trim()) return;
     try {
-        await socialStore.createSocialGroup({
+        const created = await socialStore.createSocialGroup({
             display_name: groupForm.value.display_name.trim(),
             description: groupForm.value.description.trim()
         });
         isCreating.value = false;
+        if (created?.id) selectedGroupId.value = created.id;
     } catch (e) {
         // Handled by store
     }
@@ -172,6 +196,12 @@ async function handleAddMember() {
     try {
         await socialStore.addMemberToSocialGroup(activeGroupDetails.value.id, parseInt(selectedFriendIdToAdd.value));
         selectedFriendIdToAdd.value = '';
+        // Keep the mirrored group chat in sync when it already exists.
+        const chat = socialStore.findGroupConversationByName(activeGroupDetails.value.display_name);
+        if (chat) {
+            await socialStore.addMemberToGroup(chat.id, parseInt(selectedFriendIdToAdd.value));
+        }
+        uiStore.addNotification('Member added to the group.', 'success');
     } catch (e) {
         // Handled by store
     }
@@ -192,6 +222,33 @@ async function handleRemoveMember(memberId, memberName) {
             // Handled by store
         }
     }
+}
+
+/** Opens (or creates) the live group chat for this social group inside the studio. */
+async function handleOpenGroupChat() {
+    if (!activeGroupDetails.value || isOpeningChat.value) return;
+    isOpeningChat.value = true;
+    try {
+        const convoId = await socialStore.openOrCreateGroupChat(activeGroupDetails.value, currentUser.value?.id);
+        if (!convoId) {
+            uiStore.addNotification('Could not open the group chat.', 'error');
+            return;
+        }
+        const convo = socialStore.activeConversations[convoId];
+        const target = { id: convoId, name: convo?.name || activeGroupDetails.value.display_name, is_group: true };
+        // Inside the studio: switch to the Messages panel with this chat selected.
+        emit('message', target);
+    } catch (e) {
+        uiStore.addNotification('Could not open the group chat.', 'error');
+    } finally {
+        isOpeningChat.value = false;
+    }
+}
+
+/** Starts a 1-on-1 chat with a member. */
+function handleMessageMember(member) {
+    const target = { id: member.id, username: member.username, icon: member.icon };
+    emit('message', target);
 }
 
 async function handleCreatePost() {
@@ -215,6 +272,11 @@ function getInitials(name) {
     if (!name) return 'GP';
     return name.split(' ').map(p => p[0]).join('').substring(0, 2).toUpperCase();
 }
+
+function isGroupOwner(member) {
+    const ownerId = activeGroupDetails.value?.owner?.id || activeGroupDetails.value?.owner_id;
+    return member.id === ownerId;
+}
 </script>
 
 <template>
@@ -223,7 +285,7 @@ function getInitials(name) {
         <div v-if="!selectedGroupId" class="flex-1 flex flex-col min-h-0">
             <!-- Header Controls -->
             <div class="flex justify-between items-center mb-4 shrink-0">
-                <h3 class="text-lg font-bold text-gray-900 dark:text-white">Social Groups</h3>
+                <h3 class="text-lg font-bold text-gray-900 dark:text-white">Groups</h3>
                 <div class="flex gap-2">
                     <button @click="socialStore.fetchSocialGroups()" class="btn btn-secondary btn-sm" title="Refresh">
                         <IconRefresh class="w-4 h-4" :class="{'animate-spin': isLoadingGroups}" />
@@ -264,9 +326,9 @@ function getInitials(name) {
                     <p class="text-xs text-gray-400 mt-1">Click "Create Group" to start a community space.</p>
                 </div>
                 <div v-else class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                    <div v-for="g in socialGroups" :key="g.id" @click="selectGroup(g.id)" 
+                    <div v-for="g in socialGroups" :key="g.id" @click="selectGroup(g.id)"
                          class="p-4 bg-white dark:bg-gray-800 border dark:border-gray-700 rounded-2xl shadow-sm hover:shadow-md hover:border-blue-500/30 dark:hover:border-blue-500/30 cursor-pointer transition-all flex items-start gap-4 group">
-                        
+
                         <!-- Group Icon / Initials -->
                         <div class="w-12 h-12 rounded-xl overflow-hidden bg-blue-100 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 border dark:border-gray-700 flex items-center justify-center font-bold shrink-0">
                             <img v-if="g.icon" :src="g.icon" class="w-full h-full object-cover" />
@@ -320,6 +382,18 @@ function getInitials(name) {
                         </div>
                     </div>
 
+                    <!-- Group Chat Bridge -->
+                    <button
+                        @click="handleOpenGroupChat"
+                        :disabled="isOpeningChat"
+                        class="w-full btn btn-primary btn-sm justify-center flex items-center gap-2 shadow-sm"
+                        title="Open the live group chat"
+                    >
+                        <IconAnimateSpin v-if="isOpeningChat" class="w-4 h-4 animate-spin" />
+                        <IconMessage v-else class="w-4 h-4" />
+                        <span>Open Group Chat</span>
+                    </button>
+
                     <!-- Actions -->
                     <div class="flex flex-col gap-2 pt-2 border-t dark:border-gray-700">
                         <template v-if="isOwner">
@@ -371,6 +445,15 @@ function getInitials(name) {
                             <h4 class="text-xs font-black uppercase text-gray-400 tracking-wider">Members ({{ (activeGroupDetails.members || []).length }})</h4>
                         </div>
 
+                        <!-- Member search -->
+                        <input
+                            v-if="(activeGroupDetails.members || []).length > 4"
+                            v-model="memberFilter"
+                            type="text"
+                            class="input-field !py-1 !text-xs w-full"
+                            placeholder="Filter members..."
+                        />
+
                         <!-- Add Member Section (If Owner) -->
                         <div v-if="isOwner" class="space-y-2 bg-gray-50 dark:bg-gray-900/40 p-3 rounded-xl border dark:border-gray-750">
                             <span class="text-[9px] font-black uppercase text-blue-500">Add Friend</span>
@@ -385,20 +468,31 @@ function getInitials(name) {
 
                         <!-- Members list -->
                         <div class="space-y-2">
-                            <div v-for="member in activeGroupDetails.members" :key="member.id" 
-                                 class="flex items-center justify-between p-2 rounded-lg bg-gray-50/50 dark:bg-gray-900/20 border dark:border-gray-800">
+                            <div v-if="sortedMembers.length === 0" class="text-[11px] text-gray-400 italic text-center py-3">No member matches the filter.</div>
+                            <div v-for="member in sortedMembers" :key="member.id"
+                                 class="flex items-center justify-between gap-2 p-2 rounded-lg bg-gray-50/50 dark:bg-gray-900/20 border dark:border-gray-800 group/member">
                                 <div class="flex items-center gap-2 min-w-0">
                                     <UserAvatar :icon="member.icon" :username="member.username" size-class="w-8 h-8" />
                                     <span class="text-xs font-bold text-gray-800 dark:text-gray-200 truncate">{{ member.username }}</span>
-                                    <span v-if="(activeGroupDetails.owner?.id || activeGroupDetails.owner_id) === member.id" class="text-[9px] text-emerald-500 bg-emerald-50 dark:bg-emerald-950 px-1 rounded border border-emerald-200 shrink-0 select-none">owner</span>
+                                    <span v-if="isGroupOwner(member)" class="text-[9px] text-emerald-500 bg-emerald-50 dark:bg-emerald-950 px-1 rounded border border-emerald-200 shrink-0 select-none">owner</span>
                                 </div>
 
-                                <button v-if="isOwner && member.id !== currentUser?.id" 
-                                        @click="handleRemoveMember(member.id, member.username)"
-                                        class="p-1 rounded text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/20 shrink-0" 
-                                        title="Remove Member">
-                                    <IconTrash class="w-3.5 h-3.5" />
-                                </button>
+                                <div class="flex items-center gap-1 shrink-0">
+                                    <button
+                                        v-if="member.id !== currentUser?.id"
+                                        @click="handleMessageMember(member)"
+                                        class="p-1 rounded text-gray-400 hover:text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-950/20 opacity-0 group-hover/member:opacity-100 transition-opacity"
+                                        title="Message member"
+                                    >
+                                        <IconMessage class="w-3.5 h-3.5" />
+                                    </button>
+                                    <button v-if="isOwner && member.id !== currentUser?.id"
+                                            @click="handleRemoveMember(member.id, member.username)"
+                                            class="p-1 rounded text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/20 shrink-0"
+                                            title="Remove Member">
+                                        <IconTrash class="w-3.5 h-3.5" />
+                                    </button>
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -406,9 +500,11 @@ function getInitials(name) {
 
                 <!-- Right Section: Group Feed -->
                 <div class="flex-1 flex flex-col min-h-0 bg-white dark:bg-gray-800 border dark:border-gray-700 rounded-2xl p-5">
-                    <div class="shrink-0 pb-4 border-b dark:border-gray-700">
-                        <h4 class="font-black text-xs uppercase tracking-widest text-gray-400">Group Feed</h4>
-                        <p class="text-xs text-gray-500 mt-1">Post updates and discuss topics with group members.</p>
+                    <div class="shrink-0 pb-4 border-b dark:border-gray-700 flex items-center justify-between">
+                        <div>
+                            <h4 class="font-black text-xs uppercase tracking-widest text-gray-400">Group Feed</h4>
+                            <p class="text-xs text-gray-500 mt-1">Post updates and discuss topics with group members.</p>
+                        </div>
                     </div>
 
                     <!-- Create Post Box -->
@@ -423,36 +519,17 @@ function getInitials(name) {
                         </div>
                     </div>
 
-                    <!-- Feed List -->
-                    <div class="flex-1 overflow-y-auto custom-scrollbar space-y-4">
+                    <!-- Feed List (rich PostCards: likes, comments, media, quotes) -->
+                    <div class="flex-1 overflow-y-auto custom-scrollbar -mx-4">
                         <div v-if="isLoadingGroupFeed" class="text-center py-10">
                             <IconAnimateSpin class="w-6 h-6 text-blue-500 animate-spin mx-auto" />
                         </div>
                         <div v-else-if="groupFeedPosts.length === 0" class="text-center py-12 text-gray-400 italic text-xs">
                             No posts in this group yet. Write the first one!
                         </div>
-                        <div v-else class="space-y-4">
-                            <div v-for="post in groupFeedPosts" :key="post.id" class="p-4 rounded-2xl border dark:border-gray-700 bg-white dark:bg-gray-800 hover:shadow-sm transition-all space-y-3">
-                                <div class="flex items-center justify-between">
-                                    <div class="flex items-center gap-2.5">
-                                        <UserAvatar :icon="post.author.icon" :username="post.author.username" size-class="w-9 h-9" />
-                                        <div class="flex flex-col">
-                                            <span class="font-bold text-xs text-gray-800 dark:text-gray-200">{{ post.author.username }}</span>
-                                            <span class="text-[9px] text-gray-400">{{ new Date(post.created_at).toLocaleString() }}</span>
-                                        </div>
-                                    </div>
-                                    <!-- Delete option if owner of group, or author of post, or admin -->
-                                    <button v-if="isOwner || post.author.id === currentUser?.id || currentUser?.is_admin" 
-                                            @click="socialStore.deletePost(post.id).then(() => socialStore.fetchSocialGroupFeed(activeGroupDetails.id))" 
-                                            class="text-gray-400 hover:text-red-500 p-1" title="Delete Post">
-                                        <IconTrash class="w-4 h-4"/>
-                                    </button>
-                                </div>
-                                <div class="text-sm text-gray-700 dark:text-gray-300 font-serif leading-relaxed whitespace-pre-wrap">
-                                    {{ post.content }}
-                                </div>
-                            </div>
-                        </div>
+                        <template v-else>
+                            <PostCard v-for="post in groupFeedPosts" :key="post.id" :post="post" />
+                        </template>
                     </div>
                 </div>
             </div>

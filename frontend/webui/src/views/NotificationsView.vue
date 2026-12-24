@@ -3,11 +3,18 @@
 import { onMounted } from 'vue';
 import { useRouter } from 'vue-router';
 import { useSocialStore } from '../stores/social';
+import { useUiStore } from '../stores/ui';
 import { storeToRefs } from 'pinia';
 import SocialShell from '../components/social/SocialShell.vue';
 import UserAvatar from '../components/ui/Cards/UserAvatar.vue';
 
+const props = defineProps({
+  /** Rendered inside the Feed Studio panel (no SocialShell chrome). */
+  embedded: { type: Boolean, default: false },
+});
+
 const socialStore = useSocialStore();
+const uiStore = useUiStore();
 const { notifications, isLoadingNotifications } = storeToRefs(socialStore);
 const router = useRouter();
 
@@ -27,6 +34,11 @@ const ICONS = {
 
 async function open(n) {
   await socialStore.markNotificationsRead();
+  if (props.embedded) {
+    if (n.post_id) uiStore.openSocialPanel('post', { postId: n.post_id });
+    else if (n.actor?.username) uiStore.openSocialPanel('profile', { username: n.actor.username });
+    return;
+  }
   if (n.post_id) router.push(`/posts/${n.post_id}`);
   else if (n.actor?.username) router.push(`/u/${n.actor.username}`);
 }
@@ -38,7 +50,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <SocialShell title="Notifications">
+  <component :is="embedded ? 'div' : SocialShell" v-bind="embedded ? {} : { title: 'Notifications' }">
     <div v-if="isLoadingNotifications" class="text-center py-12">
       <div class="inline-block animate-spin rounded-full h-8 w-8 border-4 border-[var(--brand-primary)] border-t-transparent"></div>
     </div>
@@ -67,5 +79,5 @@ onMounted(async () => {
         <span v-if="!n.is_read" class="w-2 h-2 rounded-full bg-[var(--brand-primary)] shrink-0 mt-2"></span>
       </button>
     </div>
-  </SocialShell>
+  </component>
 </template>

@@ -1,6 +1,7 @@
 
 <script setup>
 import { computed, ref } from 'vue';
+import { useRoute } from 'vue-router';
 import { useAuthStore } from '../../stores/auth';
 import { useSocialStore } from '../../stores/social';
 import { useUiStore } from '../../stores/ui';
@@ -15,6 +16,17 @@ const props = defineProps({
 const authStore = useAuthStore();
 const socialStore = useSocialStore();
 const uiStore = useUiStore();
+const route = useRoute();
+const router = useRouter();
+
+/** Opens a profile without leaving the Feed Studio when it is active. */
+function openProfile(username, event) {
+  if (!username) return;
+  if (route.path === '/' && uiStore.mainView === 'feed') {
+    event?.preventDefault?.();
+    uiStore.openSocialPanel('profile', { username });
+  }
+}
 
 const isReplying = ref(false);
 const replyContent = ref('');
@@ -69,13 +81,13 @@ async function submitReply() {
 
 <template>
   <div class="flex gap-2.5 py-2">
-    <router-link :to="`/u/${comment.author.username}`" class="shrink-0">
+    <router-link :to="`/u/${comment.author.username}`" class="shrink-0" @click="openProfile(comment.author.username, $event)">
       <UserAvatar :icon="comment.author.icon" :username="comment.author.username" size-class="h-8 w-8" />
     </router-link>
 
     <div class="flex-1 min-w-0">
       <div class="flex items-center gap-2 text-xs">
-        <router-link :to="`/u/${comment.author.username}`" class="font-bold text-[var(--brand-text-main)] hover:underline">{{ comment.author.username }}</router-link>
+        <router-link :to="`/u/${comment.author.username}`" class="font-bold text-[var(--brand-text-main)] hover:underline" @click="openProfile(comment.author.username, $event)">{{ comment.author.username }}</router-link>
         <span v-if="isBot" class="px-1.5 rounded-full text-[9px] font-black uppercase bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300">🤖 AI</span>
         <span class="text-[var(--brand-text-dim)]">· {{ formatTimestamp(comment.created_at) }}</span>
         <button v-if="canDelete" @click="handleDelete" class="ml-auto text-[var(--brand-text-dim)] hover:text-red-500" title="Delete">✕</button>

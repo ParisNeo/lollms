@@ -8,6 +8,13 @@ import SocialShell from '../components/social/SocialShell.vue';
 import PostCard from '../components/social/PostCard.vue';
 import CommentSection from '../components/social/CommentSection.vue';
 
+const props = defineProps({
+  /** Rendered inside the Feed Studio panel (no SocialShell chrome). */
+  embedded: { type: Boolean, default: false },
+  /** Post id to load when embedded (falls back to route.params.id). */
+  postId: { type: [Number, String], default: null },
+});
+
 const route = useRoute();
 const socialStore = useSocialStore();
 
@@ -16,11 +23,14 @@ const thread = ref([]);
 const isLoading = ref(true);
 const error = ref('');
 
+const resolvedId = () => (props.embedded ? props.postId : route.params.id);
+
 async function loadPost() {
+  const id = resolvedId();
+  if (!id) { isLoading.value = false; return; }
   isLoading.value = true;
   error.value = '';
   try {
-    const id = route.params.id;
     const [postRes, threadRes] = await Promise.all([
       apiClient.get(`/api/social/posts/${id}`),
       apiClient.get(`/api/social/posts/${id}/thread`).catch(() => ({ data: [] })),
@@ -36,11 +46,12 @@ async function loadPost() {
 }
 
 onMounted(loadPost);
-watch(() => route.params.id, loadPost);
+watch(() => route.params.id, () => { if (!props.embedded) loadPost(); });
+watch(() => props.postId, () => { if (props.embedded) loadPost(); });
 </script>
 
 <template>
-  <SocialShell :title="post ? `Post by ${post.author?.username}` : 'Post'">
+  <component :is="embedded ? 'div' : SocialShell" v-bind="embedded ? {} : { title: post ? `Post by ${post.author?.username}` : 'Post' }">
     <div v-if="isLoading" class="text-center py-12">
       <div class="inline-block animate-spin rounded-full h-8 w-8 border-4 border-[var(--brand-primary)] border-t-transparent"></div>
     </div>
@@ -59,5 +70,5 @@ watch(() => route.params.id, loadPost);
         <CommentSection :post-id="post.id" />
       </div>
     </template>
-  </SocialShell>
+  </component>
 </template>

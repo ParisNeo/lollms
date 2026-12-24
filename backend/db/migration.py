@@ -20,7 +20,7 @@ from backend.db.models.group import Group
 from backend.db.models.memory import UserMemory
 from backend.db.models.connections import WebSocketConnection
 from backend.db.models.image import UserImage, ImageAlbum
-from backend.db.models.dm import Conversation, ConversationMember, DirectMessage
+from backend.db.models.dm import Conversation, ConversationMember, DirectMessage, MeetingReport
 from backend.db.models.note import Note, NoteGroup
 from backend.db.models.notebook import Notebook
 from backend.db.models.flow import Flow, FlowNodeDefinition
@@ -547,7 +547,9 @@ def run_schema_migrations_and_bootstrap(connection, inspector):
             "topic": "VARCHAR",
             "meeting_duration_minutes": "INTEGER",
             "meeting_status": "VARCHAR",
-            "meeting_description": "TEXT"
+            "meeting_description": "TEXT",
+            "is_meeting": "BOOLEAN DEFAULT 0",
+            "meeting_meta": "JSON"
         }
         for col_name, col_sql_def in new_conversations_cols_defs.items():
             if col_name not in conversations_columns_db:
@@ -1629,7 +1631,10 @@ def run_schema_migrations_and_bootstrap(connection, inspector):
         
     if not inspector.has_table("conversations"):
         Conversation.__table__.create(connection)
-    
+
+    if not inspector.has_table("meeting_reports"):
+        MeetingReport.__table__.create(connection)
+
     if not inspector.has_table("conversation_members"):
         ConversationMember.__table__.create(connection)
     else:

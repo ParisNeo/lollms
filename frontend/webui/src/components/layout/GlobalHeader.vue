@@ -60,22 +60,27 @@ const showMainSidebarToggle = computed(() => {
     return !noSidebarPaths.some(path => route.path.startsWith(path));
 });
 
+/** True only while the user is inside the Chat Studio (route `/` + chat view). */
+const isChatStudio = computed(() => route.path === '/' && uiStore.mainView === 'chat');
+
 const showDataZoneButton = computed(() => {
-    return !!discussionsStore.currentDiscussionId;
+    return isChatStudio.value && !!discussionsStore.currentDiscussionId;
 });
 
 
 
 
 const showCopyDiscussionButton = computed(() => {
-    return !!discussionsStore.currentDiscussionId && 
-           Array.isArray(discussionsStore.messages) && 
+    return isChatStudio.value &&
+           !!discussionsStore.currentDiscussionId &&
+           Array.isArray(discussionsStore.messages) &&
            discussionsStore.messages.length > 0;
 });
 
 const showForkCompressButton = computed(() => {
-    return !!discussionsStore.currentDiscussionId && 
-           Array.isArray(discussionsStore.messages) && 
+    return isChatStudio.value &&
+           !!discussionsStore.currentDiscussionId &&
+           Array.isArray(discussionsStore.messages) &&
            discussionsStore.messages.length > 1; // Need at least 2 messages to compress
 });
 

@@ -229,19 +229,39 @@ def add_ui_routes(app):
         app.mount("/assets", NoCacheStaticFiles(directory=str(assets_path)), name="assets")
 
     # 1b. Self-hosted CDN (Pyodide + allow-listed npm assets) at the page origin.
-    @app.get("/pyodide/{relative:path}", include_in_schema=False)
-    @app.get("/npm/{relative:path}", include_in_schema=False)
+    @app.api_route("/pyodide/{relative:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    @app.api_route("/npm/{relative:path}", methods=["GET", "HEAD"], include_in_schema=False)
     async def serve_self_hosted_cdn(relative: str, request: Request):
         scope = "pyodide" if request.url.path.startswith("/pyodide/") else "npm"
         asset = _resolve_cdn_asset(scope, relative)
         if asset is None:
-            raise HTTPException(status_code=404, detail="CDN asset not found.")
+            # `no-store` matters: a cached 404 here survives a redeploy that
+            # finally ships the asset, leaving the WebUI stuck on
+            # "Pyodide script not loaded from the local CDN."
+            raise HTTPException(
+                status_code=404,
+                detail="CDN asset not found.",
+                headers={"Cache-Control": "no-store"},
+            )
         response = FileResponse(
             str(asset),
             media_type=CDN_MEDIA_TYPES.get(asset.suffix.lower(), "application/octet-stream"),
             headers={"Cache-Control": "public, max-age=31536000, immutable"},
         )
         return response
+
+    # Fail loud at boot when the Python runtime asset is missing. A deployment
+    # that upgraded the backend but never ran `npm i` in frontend/webui would
+    # otherwise only show up as a cryptic 404 → MIME refusal in the browser.
+    _pyodide_entry = _resolve_cdn_asset("pyodide", "pyodide.js")
+    if _pyodide_entry is not None:
+        print(f"[cdn] /pyodide/pyodide.js -> {_pyodide_entry}")
+    else:
+        print(
+            "[cdn] WARNING: /pyodide/pyodide.js does not resolve — the Python "
+            "runtime will fail to load. Run `npm i` in frontend/webui (or "
+            "vendor a build under cdn/pyodide/)."
+        )
 
     # 2. Dynamic User Assets
     @app.get("/user_assets/logo", include_in_schema=False)

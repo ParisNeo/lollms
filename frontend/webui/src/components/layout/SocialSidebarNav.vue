@@ -4,6 +4,7 @@ import { computed } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '../../stores/auth';
 import { useSocialStore } from '../../stores/social';
+import { useUiStore } from '../../stores/ui';
 import { storeToRefs } from 'pinia';
 import UserAvatar from '../ui/Cards/UserAvatar.vue';
 
@@ -11,29 +12,50 @@ const route = useRoute();
 const router = useRouter();
 const authStore = useAuthStore();
 const socialStore = useSocialStore();
-const { unreadNotifications, friendRequestCount } = storeToRefs(socialStore);
+const uiStore = useUiStore();
+const { unreadNotifications, friendRequestCount, conversations } = storeToRefs(socialStore);
 
 const user = computed(() => authStore.user);
+
+/**
+ * True when the sidebar sits inside the Feed Studio shell (route `/` with the
+ * feed view active). In that case every entry switches an in-studio panel so
+ * the studio shell, sidebar and workspace never unmount.
+ */
+const inFeedStudio = computed(() => route.path === '/' && uiStore.mainView === 'feed');
+
+/** Unread DM messages across every conversation. */
+const unreadMessages = computed(() =>
+    (conversations.value || []).reduce((sum, c) => sum + (c.unread_count || 0), 0)
+);
 
 const items = computed(() => {
     const u = user.value;
     return [
-        { to: '/', label: 'Home', exact: true, icon: 'home' },
-        { to: '/explore', label: 'Explore', icon: 'search' },
-        { to: '/notifications', label: 'Notifications', icon: 'bell', badge: unreadNotifications.value },
-        { to: '/bookmarks', label: 'Bookmarks', icon: 'bookmark' },
-        { to: '/messages', label: 'Messages', icon: 'message' },
-        { to: '/friends', label: 'Friends', icon: 'users', badge: friendRequestCount.value },
-        { to: u ? `/u/${u.username}` : '/', label: 'Profile', icon: 'user' },
+        { panel: 'home', to: '/', label: 'Home', exact: true, icon: 'home' },
+        { panel: 'explore', to: '/explore', label: 'Explore', icon: 'search' },
+        { panel: 'notifications', to: '/notifications', label: 'Notifications', icon: 'bell', badge: unreadNotifications.value },
+        { panel: 'bookmarks', to: '/bookmarks', label: 'Bookmarks', icon: 'bookmark' },
+        { panel: 'messages', to: '/messages', label: 'Messages', icon: 'message', badge: unreadMessages.value },
+        { panel: 'friends', to: '/friends', label: 'Friends', icon: 'users', badge: friendRequestCount.value },
+        { panel: 'profile', to: u ? `/u/${u.username}` : '/', label: 'Profile', icon: 'user', data: u ? { username: u.username } : {} },
     ];
 });
 
 function isActive(item) {
+    // Inside the studio, the active entry follows the open panel.
+    if (inFeedStudio.value) {
+        return uiStore.socialPanel === item.panel;
+    }
     if (item.exact) return route.path === '/';
     return route.path === item.to || route.path.startsWith(item.to + '/');
 }
 
 function navigate(item) {
+    if (inFeedStudio.value) {
+        uiStore.openSocialPanel(item.panel, item.data || {});
+        return;
+    }
     if (route.path !== item.to) router.push(item.to);
 }
 </script>
@@ -72,18 +94,23 @@ function navigate(item) {
         <svg v-else class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
 
         <span class="flex-1 text-left">{{ item.label }}</span>
-        <span v-if="item.badge > 0" class="bg-red-500 text-white text-[10px] font-bold rounded-full h-5 min-w-5 px-1 flex items-center justify-center">{{ item.badge }}</span>
+        <span v-if="item.badge > 0" class="bg-red-500 text-white text-[10px] font-bold rounded-full h-5 min-w-5 px-1 flex items-center justify-center">
+          {{ item.badge > 99 ? '99+' : item.badge }}
+        </span>
       </button>
     </nav>
 
     <div v-if="user" class="shrink-0 p-3 border-t border-border-main">
-      <router-link :to="`/u/${user.username}`" class="flex items-center gap-2 p-1.5 rounded-full hover:bg-bg-hover transition-colors">
+      <button
+        @click="navigate({ panel: 'profile', to: `/u/${user.username}`, data: { username: user.username } })"
+        class="w-full flex items-center gap-2 p-1.5 rounded-full hover:bg-bg-hover transition-colors"
+      >
         <UserAvatar :icon="user.icon" :username="user.username" size-class="h-9 w-9" />
         <div class="min-w-0">
           <div class="text-sm font-bold truncate text-text-main">{{ user.username }}</div>
           <div class="text-xs text-text-dim truncate">@{{ user.username }}</div>
         </div>
-      </router-link>
+      </button>
     </div>
   </div>
 </template>

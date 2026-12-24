@@ -89,7 +89,9 @@ const funnyStatusHint = computed(() => {
 
 const showMainSidebar = computed(() => {
     if (!isAuthenticated.value) return false;
-    const noSidebarPaths = ['/settings', '/admin', '/friends', '/help', '/messages'];
+    // /friends and /messages are social routes: they keep the social sidebar
+    // so the user stays inside the studio shell on direct links as well.
+    const noSidebarPaths = ['/settings', '/admin', '/help'];
     return !noSidebarPaths.some(path => route.path.startsWith(path));
 });
 
@@ -98,6 +100,9 @@ function toggleFactHang() { isFunFactHanging.value = !isFunFactHanging.value; }
 onMounted(async () => {
     // 1. Apply theme immediately to prevent flash
     uiStore.initializeTheme();
+
+    // Restore the durable error log (survives reload / toast dismissal)
+    uiStore._restoreErrorLog();
 
     // 2. Start Auth/Connection check immediately (Async)
     const authPromise = authStore.attemptInitialAuth();

@@ -864,9 +864,112 @@ export const useSocialStore = defineStore('social', () => {
          } catch(e) { console.error(e); }
     }
 
+    /**
+     * Finds the group chat conversation already linked to a social group,
+     * if any (matched by name — the DM backend has no social-group FK).
+     */
+    function findGroupConversationByName(name) {
+        if (!name) return null;
+        const needle = String(name).trim().toLowerCase();
+        return (conversations.value || []).find(c => c.is_group && String(c.name || '').trim().toLowerCase() === needle) || null;
+    }
+
+    /**
+     * Opens the group chat that mirrors a social group, creating it (with all
+     * current members) on first use. Returns the conversation id.
+     *
+     * @param {{display_name?: string, displayName?: string, members?: Array}} group
+     * @param {number} currentUserId
+     */
+    async function openOrCreateGroupChat(group, currentUserId) {
+        const name = group?.display_name || group?.displayName || 'Group Chat';
+        const existing = findGroupConversationByName(name);
+        if (existing) {
+            openConversation(existing);
+            return existing.id;
+        }
+        const participantIds = (group?.members || [])
+            .map(m => m.id)
+            .filter(id => id && id !== currentUserId);
+        const convo = await createGroupConversation(name, participantIds);
+        return convo?.id || null;
+    }
+
     // --- Meeting intelligence -------------------------------------------
     const isGeneratingReport = ref(false);
     const isOrganizingMeeting = ref(false);
+    const isBuildingMinutes = ref(false);
+    /** Persisted meeting state per conversation id: { [convoId]: meetingState }. */
+    const meetingStates = ref({});
+    /** Persisted minutes per conversation id: { [convoId]: minutes[] }. */
+    const meetingMinutes = ref({});
+
+    /** Fetches the persisted meeting state for a conversation. */
+    async function fetchMeetingState(conversationId) {
+        if (!conversationId) return null;
+        try {
+            const res = await apiClient.get(`/api/dm/conversations/${conversationId}/meeting`);
+            const meeting = res.data?.meeting || null;
+            if (meeting) meetingStates.value = { ...meetingStates.value, [conversationId]: meeting };
+            return meeting;
+        } catch (e) {
+            console.error('Fetch meeting state failed:', e);
+            return null;
+        }
+    }
+
+    /** Updates a meeting's schedule/agenda/status. */
+    async function updateMeeting(conversationId, patch) {
+        try {
+            const res = await apiClient.patch(`/api/dm/conversations/${conversationId}/meeting`, patch);
+            const meeting = res.data?.meeting || null;
+            if (meeting) meetingStates.value = { ...meetingStates.value, [conversationId]: meeting };
+            return meeting;
+        } catch (e) {
+            useUiStore().addNotification(e?.response?.data?.detail || 'Could not update the meeting.', 'error');
+            return null;
+        }
+    }
+
+    /** Auto-builds meeting minutes via LoLLMs and stores them on the conversation. */
+    async function buildMeetingMinutes(conversationId) {
+        if (!conversationId) return null;
+        isBuildingMinutes.value = true;
+        try {
+            const res = await apiClient.post(`/api/dm/conversations/${conversationId}/meeting/minutes`);
+            const minutes = res.data;
+            if (minutes?.conversation?.meeting) {
+                meetingStates.value = { ...meetingStates.value, [conversationId]: minutes.conversation.meeting };
+            }
+            if (Array.isArray(meetingMinutes.value[conversationId])) {
+                meetingMinutes.value[conversationId] = [minutes, ...meetingMinutes.value[conversationId]];
+            } else {
+                meetingMinutes.value = { ...meetingMinutes.value, [conversationId]: [minutes] };
+            }
+            return minutes;
+        } catch (e) {
+            useUiStore().addNotification(
+                e?.response?.data?.detail || 'Could not build the meeting minutes.', 'error'
+            );
+            return null;
+        } finally {
+            isBuildingMinutes.value = false;
+        }
+    }
+
+    /** Lists persisted minutes for a conversation. */
+    async function fetchMeetingMinutes(conversationId) {
+        if (!conversationId) return [];
+        try {
+            const res = await apiClient.get(`/api/dm/conversations/${conversationId}/meeting/minutes`);
+            const list = Array.isArray(res.data) ? res.data : [];
+            meetingMinutes.value = { ...meetingMinutes.value, [conversationId]: list };
+            return list;
+        } catch (e) {
+            console.error('Fetch meeting minutes failed:', e);
+            return [];
+        }
+    }
 
     async function generateMeetingReport(conversationId, messageIds = null) {
         if (!conversationId) return null;
@@ -916,6 +1019,9 @@ export const useSocialStore = defineStore('social', () => {
         }
     }
 
+    // Alias used by DmWindow's invite modal (kept in sync with searchDmUsers).
+    const searchUsers = searchDmUsers;
+
     // Logic to open a conversation from list or friend
     function openConversation(item) {
         let convoId = null;
@@ -961,7 +1067,12 @@ export const useSocialStore = defineStore('social', () => {
         }
         
         activeConversationId.value = convoId;
-        useUiStore().isChatSidebarOpen = true;
+        const uiStore = useUiStore();
+        // When the DM is rendered inside the Feed Studio panel, we must NOT
+        // also pop the floating ChatSidebar on top of it.
+        if (uiStore.socialPanel !== 'messages') {
+            uiStore.isChatSidebarOpen = true;
+        }
         
         // Auto-mark as read when opening
         markConversationAsRead(convoId);
@@ -1356,6 +1467,9 @@ export const useSocialStore = defineStore('social', () => {
         // COMPUTED / GETTERS
         totalUnreadDms, 
         friendRequestCount,
+    searchUsers,
+    findGroupConversationByName,
+    openOrCreateGroupChat,
         getPostsByUsername, // EXPORTED
         getActiveConversation,
         getCommentsForPost,
@@ -1366,6 +1480,8 @@ export const useSocialStore = defineStore('social', () => {
         handleDmReaction, handleDmTyping, handleDmBulkDeleted, handleDmCleaned,
         deleteMessage, deleteConversation, exportConversation, importConversation, createGroupConversation, addMemberToGroup,
     organizeMeeting, generateMeetingReport, isGeneratingReport, isOrganizingMeeting,
+    fetchMeetingState, updateMeeting, buildMeetingMinutes, fetchMeetingMinutes,
+    meetingStates, meetingMinutes, isBuildingMinutes,
         fetchPendingRequests, fetchBlockedUsers, fetchUserProfile, sendFriendRequest, acceptFriendRequest, rejectFriendRequest, removeFriend, blockUser, unblockUser,
         handleNewDm, handleNewComment, handleIncomingFriendRequest, markConversationAsRead,
         fetchFeed, loadMoreFeed, setFeedTab, registerPostView,

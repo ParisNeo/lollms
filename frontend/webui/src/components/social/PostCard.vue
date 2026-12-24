@@ -25,6 +25,33 @@ const socialStore = useSocialStore();
 const discussionsStore = useDiscussionsStore();
 const uiStore = useUiStore();
 
+/** True when the card is rendered inside the Feed Studio (route `/` + feed view). */
+const inFeedStudio = computed(() => router.currentRoute.value.path === '/' && uiStore.mainView === 'feed');
+
+/** Opens a profile inside the studio panel instead of leaving the studio. */
+function openProfile(username, event) {
+  if (!inFeedStudio.value || !username) return false;
+  event?.preventDefault?.();
+  uiStore.openSocialPanel('profile', { username });
+  return true;
+}
+
+/** Opens a hashtag inside the studio panel. */
+function openHashtag(tag, event) {
+  if (!inFeedStudio.value || !tag) return false;
+  event?.preventDefault?.();
+  uiStore.openSocialPanel('hashtag', { tag });
+  return true;
+}
+
+/** Opens the post thread inside the studio panel. */
+function openThread(postId, event) {
+  if (!inFeedStudio.value) return false;
+  event?.preventDefault?.();
+  uiStore.openSocialPanel('post', { postId });
+  return true;
+}
+
 const isOptionsMenuOpen = ref(false);
 const isAiMenuOpen = ref(false);
 const isExplaining = ref(false);
@@ -185,10 +212,11 @@ async function submitReply() {
   if (!replyContent.value.trim() || isSubmittingReply.value) return;
   isSubmittingReply.value = true;
   try {
-    await socialStore.createPost({
+    // Replies are threaded COMMENTS on the post — never new top-level posts.
+    await socialStore.createComment({
+      postId: props.post.id,
       content: replyContent.value.trim(),
-      visibility: 'public',
-      reply_to_id: props.post.id,
+      parentId: null,
     });
     replyContent.value = '';
     isReplying.value = false;
@@ -196,6 +224,7 @@ async function submitReply() {
     socialStore.fetchComments(props.post.id);
   } catch (err) {
     console.error('Failed to post reply:', err);
+    uiStore.addNotification('Could not post your comment.', 'error');
   } finally {
     isSubmittingReply.value = false;
   }
@@ -242,7 +271,7 @@ async function handleAiAction(action = 'explain') {
   >
     <!-- Avatar column -->
     <div class="shrink-0 flex flex-col items-center">
-      <router-link :to="`/u/${post.author?.username}`">
+      <router-link :to="`/u/${post.author?.username}`" @click="openProfile(post.author?.username, $event)">
         <UserAvatar :icon="post.author?.icon" :username="post.author?.username" size-class="h-10 w-10" />
       </router-link>
     </div>
@@ -252,7 +281,7 @@ async function handleAiAction(action = 'explain') {
       <!-- Header row -->
       <div class="flex items-start justify-between gap-2">
         <div class="flex items-center flex-wrap gap-x-1.5 gap-y-0.5 min-w-0 text-sm">
-          <router-link :to="`/u/${post.author?.username}`" class="font-bold text-[var(--brand-text-main)] hover:underline truncate">
+          <router-link :to="`/u/${post.author?.username}`" @click="openProfile(post.author?.username, $event)" class="font-bold text-[var(--brand-text-main)] hover:underline truncate">
             {{ post.author?.username }}
           </router-link>
           <span v-if="isBot" class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300 border border-purple-200 dark:border-purple-800 select-none">
@@ -284,7 +313,7 @@ async function handleAiAction(action = 'explain') {
 
       <!-- Replying-to context -->
       <div v-if="post.reply_to_author" class="text-xs text-[var(--brand-text-dim)] mt-0.5">
-        Replying to <router-link :to="`/u/${post.reply_to_author.username}`" class="text-[var(--brand-primary)] hover:underline">@{{ post.reply_to_author.username }}</router-link>
+        Replying to <router-link :to="`/u/${post.reply_to_author.username}`" @click="openProfile(post.reply_to_author.username, $event)" class="text-[var(--brand-primary)] hover:underline">@{{ post.reply_to_author.username }}</router-link>
       </div>
 
       <!-- Inline edit form -->
@@ -317,6 +346,7 @@ async function handleAiAction(action = 'explain') {
             v-for="tag in post.tags"
             :key="tag"
             :to="`/hashtag/${tag}`"
+            @click="openHashtag(tag, $event)"
             class="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-[var(--brand-bg-subtle)] text-[var(--brand-primary)] border border-[var(--brand-border-main)] hover:bg-[var(--brand-bg-hover)] transition-colors no-underline"
           >
             #{{ tag }}
@@ -367,6 +397,7 @@ async function handleAiAction(action = 'explain') {
         <router-link
           v-if="quotedPost"
           :to="`/posts/${quotedPost.id}`"
+          @click="openThread(quotedPost.id, $event)"
           class="block mt-3 rounded-2xl border border-[var(--brand-border-main)] p-3 hover:bg-[var(--brand-bg-hover)]/50 transition-colors no-underline"
         >
           <div class="flex items-center gap-1.5 text-xs mb-1">
@@ -451,6 +482,7 @@ async function handleAiAction(action = 'explain') {
       <router-link
         v-if="!detail && (post.reply_count > 0 || post.quote_count > 0)"
         :to="`/posts/${post.id}`"
+        @click="openThread(post.id, $event)"
         class="mt-1 inline-block text-xs text-[var(--brand-primary)] hover:underline"
       >
         View thread →

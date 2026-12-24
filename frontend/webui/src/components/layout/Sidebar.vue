@@ -133,7 +133,9 @@ const STUDIO_ROUTES = [
     '/notes-studio', '/skills-studio', '/artefacts-studio', 
     '/personality-studio', '/flow-studio', '/voices-studio', 
     '/music-studio', '/image-studio', '/comic-studio', '/character-studio', '/video-studio',
-    '/apps-studio', '/notebooks', '/notebook-studio', '/datastores'
+    '/apps-studio', '/notebooks', '/notebook-studio', '/datastores',
+    // Social studio surfaces: opening them must reveal the social menu.
+    '/friends', '/messages', '/explore', '/notifications', '/bookmarks'
 ];
 
 watch(() => route.path, (newPath) => {

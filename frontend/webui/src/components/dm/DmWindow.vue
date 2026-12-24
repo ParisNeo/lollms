@@ -21,6 +21,7 @@ import IconArrowUpTray from '../../assets/icons/IconArrowUpTray.vue';
 import IconMagnifyingGlass from '../../assets/icons/IconMagnifyingGlass.vue';
 import IconCheckCircle from '../../assets/icons/IconCheckCircle.vue';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
+import MeetingPanel from './MeetingPanel.vue';
 
 const props = defineProps({
     conversation: { type: Object, required: true },
@@ -52,6 +53,7 @@ const isReportOpen = ref(false);
 const isReportLoading = ref(false);
 const meetingReport = ref(null);
 const isInviteOpen = ref(false);
+const isMeetingPanelOpen = ref(false);
 const inviteSearch = ref('');
 const inviteCandidates = ref([]);
 const isInviteSearching = ref(false);
@@ -396,6 +398,16 @@ async function handleImport(e) {
 
                 <button
                     v-if="conversation.isGroup"
+                    @click="isMeetingPanelOpen = true"
+                    class="btn-icon p-1.5 text-gray-500 hover:text-indigo-500"
+                    :class="{ 'text-indigo-600 bg-indigo-50 dark:bg-indigo-900/30': isMeetingPanelOpen }"
+                    title="Meeting (schedule & minutes)"
+                >
+                    <span class="text-sm">&#128197;</span>
+                </button>
+
+                <button
+                    v-if="conversation.isGroup"
                     @click="openInviteModal"
                     class="btn-icon p-1.5 text-gray-500 hover:text-emerald-500"
                     title="Invite members"
@@ -621,6 +633,13 @@ async function handleImport(e) {
                 </button>
             </div>
         </div>
+
+        <!-- ══ MEETING PANEL (schedule + auto minutes) ══ -->
+        <MeetingPanel
+            v-if="isMeetingPanelOpen"
+            :conversation="conversation"
+            @close="isMeetingPanelOpen = false"
+        />
 
         <!-- ══ MEETING REPORT MODAL ══ -->
         <div v-if="isReportOpen" class="absolute inset-0 z-40 flex items-center justify-center bg-black/40 backdrop-blur-[2px] p-4" @click.self="isReportOpen = false">

@@ -4,21 +4,34 @@ import { ref, watch, onMounted } from 'vue';
 import { useRoute } from 'vue-router';
 import { useSocialStore } from '../stores/social';
 import { useAuthStore } from '../stores/auth';
+import { useUiStore } from '../stores/ui';
 import SocialShell from '../components/social/SocialShell.vue';
 import PostCard from '../components/social/PostCard.vue';
 import UserAvatar from '../components/ui/Cards/UserAvatar.vue';
+import IconMessage from '../assets/icons/IconMessage.vue';
+
+const props = defineProps({
+  /** Rendered inside the Feed Studio panel (no SocialShell chrome). */
+  embedded: { type: Boolean, default: false },
+  /** Username to load when embedded (falls back to route.params.username). */
+  username: { type: String, default: '' },
+});
 
 const route = useRoute();
 const socialStore = useSocialStore();
 const authStore = useAuthStore();
+const uiStore = useUiStore();
 
 const profile = ref(null);
 const posts = ref([]);
 const isLoading = ref(true);
 
+const resolvedUsername = () => (props.embedded ? props.username : route.params.username);
+
 async function load() {
+  const username = resolvedUsername();
+  if (!username) { isLoading.value = false; return; }
   isLoading.value = true;
-  const username = route.params.username;
   profile.value = await socialStore.fetchSocialProfile(username);
   await socialStore.fetchUserPosts(username);
   posts.value = socialStore.userPosts?.[username] || [];
@@ -38,12 +51,25 @@ async function toggleFollow() {
   }
 }
 
+/** Message the profile owner in the in-studio Messages panel. */
+function openMessage() {
+  if (!profile.value) return;
+  uiStore.openSocialPanel('messages', {
+    target: {
+      id: profile.value.user.id,
+      username: profile.value.user.username,
+      icon: profile.value.user.icon,
+    }
+  });
+}
+
 onMounted(load);
-watch(() => route.params.username, load);
+watch(() => route.params.username, () => { if (!props.embedded) load(); });
+watch(() => props.username, () => { if (props.embedded) load(); });
 </script>
 
 <template>
-  <SocialShell :title="profile ? profile.user.username : 'Profile'">
+  <component :is="embedded ? 'div' : SocialShell" v-bind="embedded ? {} : { title: profile ? profile.user.username : 'Profile' }">
     <div v-if="isLoading" class="text-center py-12">
       <div class="inline-block animate-spin rounded-full h-8 w-8 border-4 border-[var(--brand-primary)] border-t-transparent"></div>
     </div>
@@ -55,14 +81,19 @@ watch(() => route.params.username, load);
           <div class="rounded-full border-4 border-[var(--brand-bg-app)] bg-[var(--brand-bg-app)]">
             <UserAvatar :icon="profile.user.icon" :username="profile.user.username" size-class="h-24 w-24" />
           </div>
-          <button
-            v-if="authStore.user?.id !== profile.user.id"
-            @click="toggleFollow"
-            class="btn btn-sm"
-            :class="profile.is_following ? 'btn-secondary' : 'btn-primary'"
-          >
-            {{ profile.is_following ? 'Following' : 'Follow' }}
-          </button>
+          <div v-if="authStore.user?.id !== profile.user.id" class="flex items-center gap-2">
+            <button @click="openMessage" class="btn btn-secondary btn-sm flex items-center gap-1.5" title="Send a direct message">
+              <IconMessage class="w-4 h-4" />
+              <span>Message</span>
+            </button>
+            <button
+              @click="toggleFollow"
+              class="btn btn-sm"
+              :class="profile.is_following ? 'btn-secondary' : 'btn-primary'"
+            >
+              {{ profile.is_following ? 'Following' : 'Follow' }}
+            </button>
+          </div>
         </div>
 
         <div class="mt-3">
@@ -83,5 +114,5 @@ watch(() => route.params.username, load);
         <PostCard v-for="p in posts" :key="p.id" :post="p" />
       </div>
     </template>
-  </SocialShell>
+  </component>
 </template>

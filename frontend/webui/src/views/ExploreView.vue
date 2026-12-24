@@ -8,24 +8,38 @@ import SocialShell from '../components/social/SocialShell.vue';
 import PostCard from '../components/social/PostCard.vue';
 import IconMagnifyingGlass from '../assets/icons/IconMagnifyingGlass.vue';
 
+const props = defineProps({
+  /** Rendered inside the Feed Studio panel (no SocialShell chrome). */
+  embedded: { type: Boolean, default: false },
+  /** Initial query when embedded (falls back to route.query). */
+  query: { type: String, default: '' },
+  /** Initial theme filter when embedded. */
+  theme: { type: String, default: null },
+  /** Initial hashtag filter when embedded. */
+  tag: { type: String, default: null },
+});
+
 const route = useRoute();
 const router = useRouter();
 const socialStore = useSocialStore();
 const { searchResults, isSearching, trending } = storeToRefs(socialStore);
 
-const q = ref(route.query.q || '');
-const activeTheme = ref(route.query.theme || null);
+const q = ref(props.embedded ? props.query : (route.query.q || ''));
+const activeTheme = ref(props.embedded ? props.theme : (route.query.theme || null));
+const activeTag = ref(props.embedded ? props.tag : (route.query.tag || null));
 
 async function runSearch() {
   await socialStore.searchPosts({
     q: q.value,
     theme: activeTheme.value,
-    tag: route.query.tag || null,
+    tag: activeTag.value,
   });
 }
 
 function submit() {
-  router.replace({ query: { ...route.query, q: q.value || undefined } });
+  if (!props.embedded) {
+    router.replace({ query: { ...route.query, q: q.value || undefined } });
+  }
   runSearch();
 }
 
@@ -34,12 +48,28 @@ onMounted(() => {
   socialStore.fetchTrending();
 });
 
-watch(() => route.query.q, (v) => { q.value = v || ''; runSearch(); });
-watch(() => route.query.theme, (v) => { activeTheme.value = v || null; runSearch(); });
+watch(() => route.query.q, (v) => {
+  if (props.embedded) return;
+  q.value = v || '';
+  runSearch();
+});
+watch(() => route.query.theme, (v) => {
+  if (props.embedded) return;
+  activeTheme.value = v || null;
+  runSearch();
+});
+// Embedded prop changes (panel navigation reuses the component)
+watch(() => [props.query, props.theme, props.tag], () => {
+  if (!props.embedded) return;
+  q.value = props.query || '';
+  activeTheme.value = props.theme || null;
+  activeTag.value = props.tag || null;
+  runSearch();
+});
 </script>
 
 <template>
-  <SocialShell title="Explore">
+  <component :is="embedded ? 'div' : SocialShell" v-bind="embedded ? {} : { title: 'Explore' }">
     <div class="p-4 border-b border-[var(--brand-border-main)]">
       <form @submit.prevent="submit" class="relative">
         <IconMagnifyingGlass class="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--brand-text-dim)]" />
@@ -53,7 +83,12 @@ watch(() => route.query.theme, (v) => { activeTheme.value = v || null; runSearch
       <div v-if="activeTheme" class="mt-3 flex items-center gap-2">
         <span class="text-xs text-[var(--brand-text-dim)]">Theme:</span>
         <span class="px-2 py-0.5 rounded-full bg-[var(--brand-primary)] text-[var(--brand-text-on-primary)] text-xs font-bold">{{ activeTheme }}</span>
-        <button @click="router.replace({ query: {} }); activeTheme = null; runSearch()" class="text-xs text-[var(--brand-text-dim)] hover:underline">clear</button>
+        <button @click="activeTheme = null; (embedded ? runSearch() : router.replace({ query: {} }))" class="text-xs text-[var(--brand-text-dim)] hover:underline">clear</button>
+      </div>
+      <div v-if="activeTag" class="mt-2 flex items-center gap-2">
+        <span class="text-xs text-[var(--brand-text-dim)]">Tag:</span>
+        <span class="px-2 py-0.5 rounded-full bg-[var(--brand-bg-subtle)] border border-[var(--brand-border-main)] text-xs font-bold">#{{ activeTag }}</span>
+        <button @click="activeTag = null; (embedded ? runSearch() : router.replace({ query: {} }))" class="text-xs text-[var(--brand-text-dim)] hover:underline">clear</button>
       </div>
     </div>
 
@@ -78,5 +113,5 @@ watch(() => route.query.theme, (v) => { activeTheme.value = v || null; runSearch
     <template v-else>
       <PostCard v-for="p in searchResults" :key="p.id" :post="p" />
     </template>
-  </SocialShell>
+  </component>
 </template>

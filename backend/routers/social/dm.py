@@ -700,12 +700,17 @@ async def get_user_conversations(
         groups_db = db.query(DBConversation).filter(DBConversation.id.in_(group_ids)).all()
         for g in groups_db:
             last_msg = db.query(DBDirectMessage).filter(DBDirectMessage.conversation_id == g.id).order_by(desc(DBDirectMessage.sent_at)).first()
+            meta = g.meeting_meta or {}
             groups.append(ConversationPublic(
                 id=g.id,
                 name=g.name or "Group Chat",
                 is_group=True,
                 last_message=last_msg.content if last_msg else "No messages",
-                last_message_at=last_msg.sent_at if last_msg else g.created_at
+                last_message_at=last_msg.sent_at if last_msg else g.created_at,
+                is_meeting=bool(g.is_meeting),
+                meeting_title=meta.get("title"),
+                meeting_status=meta.get("status"),
+                meeting_scheduled_at=meta.get("scheduled_at"),
             ))
 
     # 2. Fetch Legacy 1-on-1 DMs with window function for speed

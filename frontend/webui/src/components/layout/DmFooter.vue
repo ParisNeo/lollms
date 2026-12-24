@@ -3,10 +3,12 @@ import { onMounted, computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useSocialStore } from '../../stores/social';
 import { useAuthStore } from '../../stores/auth';
+import { useUiStore } from '../../stores/ui';
 import UserAvatar from '../ui/Cards/UserAvatar.vue';
 
 const socialStore = useSocialStore();
 const authStore = useAuthStore();
+const uiStore = useUiStore();
 const router = useRouter();
 
 const user = computed(() => authStore.user);
@@ -29,17 +31,18 @@ onMounted(() => {
   }
 });
 
-function openDm(user) {
-    // Construct the object expected by openConversation
-    const partner = {
-        id: user.id, // This is either partner_id or conversation_id (for groups)
-        username: user.username,
-        icon: user.icon || null,
-        // Pass through critical flags if they exist
-        is_group: user.is_group,
-        partner_user_id: user.partner_user_id
-    };
-    socialStore.openConversation(partner);
+function openDm(contact) {
+    // Normalize both DM partners and group conversations.
+    const target = contact.is_group
+        ? { id: contact.id, name: contact.username, is_group: true }
+        : { id: contact.partner_user_id || contact.id, username: contact.username, icon: contact.icon || null };
+
+    // Inside the Feed Studio: open the in-studio Messages panel (never leave).
+    if (router.currentRoute.value.path === '/' && uiStore.mainView === 'feed') {
+        uiStore.openSocialPanel('messages', { target });
+        return;
+    }
+    socialStore.openConversation(target);
     router.push('/messages');
 }
 

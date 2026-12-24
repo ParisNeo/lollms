@@ -190,6 +190,20 @@ async function handleDeleteConversation(convo) {
                                     <span v-if="convo.partner_username?.toLowerCase() === 'lollms'" class="text-[8px] bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300 px-1 rounded font-black uppercase">
                                         AI
                                     </span>
+                                    <span
+                                        v-if="convo.is_meeting"
+                                        class="text-[8px] px-1 rounded font-black uppercase tracking-wide shrink-0"
+                                        :class="convo.meeting_status === 'completed'
+                                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                                            : convo.meeting_status === 'in_progress'
+                                                ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
+                                                : convo.meeting_status === 'cancelled'
+                                                    ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                                                    : 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300'"
+                                        :title="convo.meeting_title || 'Meeting'"
+                                    >
+                                        📅 {{ convo.meeting_status || 'meeting' }}
+                                    </span>
                                 </div>
                                 <span class="text-[9px] text-gray-400 shrink-0 font-mono">{{ formatTime(convo.last_message_at) }}</span>
                             </div>

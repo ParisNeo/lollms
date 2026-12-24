@@ -7,9 +7,22 @@ export const useUiStore = defineStore('ui', {
 
   state: () => ({
     mainView: 'chat',
+    // Feed Studio in-place navigation: instead of routing away (which unmounts
+    // the feed and hides the social sidebar), the studio swaps its center panel.
+    // panel: 'home' | 'messages' | 'friends' | 'explore' | 'notifications'
+    //        | 'bookmarks' | 'profile' | 'hashtag' | 'post'
+    socialPanel: 'home',
+    // Context payload for the panel (username, hashtag, postId, query, theme...)
+    socialPanelData: {},
+    // Panel history so "back" can return to the previous in-studio panel
+    socialPanelHistory: [],
     modalStack: [],
     modalProps: {},
     notifications: [],
+    // Durable error log: system failures that survive after a toast auto-dismisses,
+    // so the user can re-read and copy them from the notification bell.
+    errorLog: [],
+    errorLogSeen: 0,
     currentVibe: localStorage.getItem('lollms-vibe') || 'default',
     currentTheme: localStorage.getItem('lollms-theme') || 'light',
     currentCustomTheme: JSON.parse(localStorage.getItem('lollms-custom-theme') || 'null'),
@@ -140,10 +153,58 @@ export const useUiStore = defineStore('ui', {
     setMainView(viewName) {
         if (['feed', 'chat', 'messages'].includes(viewName)) {
             this.mainView = viewName;
-            if (viewName !== 'messages' && router.currentRoute.value?.path !== '/') {
+            if (viewName === 'feed' && router.currentRoute.value?.path !== '/') {
                 router.push('/');
             }
+            if (viewName === 'chat') {
+                this.socialPanel = 'home';
+            }
+            if (viewName === 'messages') {
+                this.socialPanel = 'messages';
+            }
         }
+    },
+
+    /**
+     * Switches the Feed Studio center panel WITHOUT leaving the studio.
+     * The router stays on '/' so the feed sidebar, studio tab bar and the
+     * surrounding workspace are never torn down.
+     *
+     * @param {string} panel  'home' | 'messages' | 'friends' | 'explore'
+     *                       | 'notifications' | 'bookmarks' | 'profile'
+     *                       | 'hashtag' | 'post'
+     * @param {object} [data] contextual payload (username, tag, postId, q, theme)
+     */
+    openSocialPanel(panel, data = {}) {
+        const known = ['home', 'messages', 'friends', 'explore', 'notifications', 'bookmarks', 'profile', 'hashtag', 'post'];
+        if (!known.includes(panel)) return;
+        // Remember the outgoing panel so "back" can return to it.
+        if (this.socialPanel !== panel || Object.keys(data).length === 0) {
+            this.socialPanelHistory.push({ panel: this.socialPanel, data: this.socialPanelData });
+            if (this.socialPanelHistory.length > 20) this.socialPanelHistory.shift();
+        }
+        this.socialPanel = panel;
+        this.socialPanelData = data || {};
+        this.mainView = 'feed';
+    },
+
+    /** Returns to the previous in-studio panel, or the home timeline. */
+    closeSocialPanel() {
+        const prev = this.socialPanelHistory.pop();
+        if (prev && prev.panel !== this.socialPanel) {
+            this.socialPanel = prev.panel;
+            this.socialPanelData = prev.data || {};
+        } else {
+            this.socialPanel = 'home';
+            this.socialPanelData = {};
+        }
+    },
+
+    /** Resets the studio panels (used when switching away from the feed). */
+    resetSocialPanel() {
+        this.socialPanel = 'home';
+        this.socialPanelData = {};
+        this.socialPanelHistory = [];
     },
 
     openModal(name, props = {}) {
@@ -299,6 +360,75 @@ export const useUiStore = defineStore('ui', {
                 this.removeNotification(id);
             }, duration);
         }
+
+        // Every error notification is also recorded in the durable error log,
+        // so it remains readable/copyable after the toast fades away.
+        if (type === 'error') {
+            this.logError(message);
+        }
+    },
+
+    /**
+     * Append a durable entry to the error log (persisted to localStorage).
+     * Deduped against the last entry to avoid repeats; ring-bounded to 100.
+     *
+     * @param {string} message  human-readable summary
+     * @param {string} [detail] optional technical detail / stack
+     */
+    logError(message, detail = '') {
+        const text = String(message || '').trim();
+        if (!text) return;
+        const last = this.errorLog[0];
+        if (last && last.message === text && last.detail === detail) return;
+
+        const entry = {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            message: text,
+            detail: detail ? String(detail) : '',
+            at: new Date().toISOString(),
+        };
+        this.errorLog.unshift(entry);
+        if (this.errorLog.length > 100) this.errorLog.length = 100;
+        this._persistErrorLog();
+    },
+
+    /** Serialise one error entry (or all of them) as copyable text. */
+    errorLogAsText(entry = null) {
+        const fmt = (e) => `[${new Date(e.at).toLocaleString()}] ${e.message}${e.detail ? `\n${e.detail}` : ''}`;
+        if (entry) return fmt(entry);
+        return this.errorLog.map(fmt).join('\n---\n');
+    },
+
+    /** Remove one error entry or clear the whole log. */
+    clearErrorLog(id = null) {
+        this.errorLog = id === null ? [] : this.errorLog.filter(e => e.id !== id);
+        this._persistErrorLog();
+    },
+
+    markErrorLogSeen() {
+        this.errorLogSeen = this.errorLog.length;
+        this._persistErrorLog();
+    },
+
+    _persistErrorLog() {
+        try {
+            localStorage.setItem('lollms-error-log', JSON.stringify({
+                entries: this.errorLog,
+                seen: this.errorLogSeen,
+            }));
+        } catch (e) {
+            // Storage may be unavailable (private mode) — the log still lives in memory.
+        }
+    },
+
+    _restoreErrorLog() {
+        try {
+            const raw = JSON.parse(localStorage.getItem('lollms-error-log') || 'null');
+            if (raw && Array.isArray(raw.entries)) {
+                this.errorLog = raw.entries.slice(0, 100);
+                this.errorLogSeen = Number(raw.seen) || 0;
+            }
+        } catch (e) { /* corrupted storage — start clean */ }
     },
 
     removeNotification(id) {

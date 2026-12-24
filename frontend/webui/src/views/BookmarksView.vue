@@ -6,6 +6,11 @@ import { storeToRefs } from 'pinia';
 import SocialShell from '../components/social/SocialShell.vue';
 import PostCard from '../components/social/PostCard.vue';
 
+const props = defineProps({
+  /** Rendered inside the Feed Studio panel (no SocialShell chrome). */
+  embedded: { type: Boolean, default: false },
+});
+
 const socialStore = useSocialStore();
 const { bookmarks, isLoadingBookmarks } = storeToRefs(socialStore);
 
@@ -13,7 +18,7 @@ onMounted(() => socialStore.fetchBookmarks());
 </script>
 
 <template>
-  <SocialShell title="Bookmarks">
+  <component :is="embedded ? 'div' : SocialShell" v-bind="embedded ? {} : { title: 'Bookmarks' }">
     <div v-if="isLoadingBookmarks" class="text-center py-12">
       <div class="inline-block animate-spin rounded-full h-8 w-8 border-4 border-[var(--brand-primary)] border-t-transparent"></div>
     </div>
@@ -25,5 +30,5 @@ onMounted(() => socialStore.fetchBookmarks());
     <div v-else>
       <PostCard v-for="p in bookmarks" :key="p.id" :post="p" />
     </div>
-  </SocialShell>
+  </component>
 </template>
