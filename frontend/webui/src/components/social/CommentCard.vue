@@ -7,6 +7,7 @@ import { useSocialStore } from '../../stores/social';
 import { useUiStore } from '../../stores/ui';
 import UserAvatar from '../ui/Cards/UserAvatar.vue';
 import MessageContentRenderer from '../ui/MessageContentRenderer/MessageContentRenderer.vue';
+import IconTrash from '../../assets/icons/IconTrash.vue';
 
 const props = defineProps({
   comment: { type: Object, required: true },
@@ -30,9 +31,11 @@ function openProfile(username, event) {
 const isReplying = ref(false);
 const replyContent = ref('');
 const isSubmitting = ref(false);
+const isDeleting = ref(false);
 
 const user = computed(() => authStore.user);
-const isAuthor = computed(() => user.value?.id === props.comment.author.id);
+const isAuthor = computed(() => user.value?.id === props.comment.author?.id);
+/** Own comments are always deletable; admins/moderators can moderate any. */
 const canDelete = computed(() => isAuthor.value || user.value?.is_admin || user.value?.is_moderator);
 const isBot = computed(() => props.comment.is_ai_generated || props.comment.author?.username?.toLowerCase() === 'lollms');
 
@@ -47,12 +50,21 @@ function formatTimestamp(dateString) {
 }
 
 async function handleDelete() {
+  if (isDeleting.value) return;
   const confirmed = await uiStore.showConfirmation({
     title: 'Delete Comment',
-    message: 'Delete this comment?',
-    confirmText: 'Delete'
+    message: 'Delete this comment? This cannot be undone.',
+    confirmText: 'Delete',
   });
-  if (confirmed) await socialStore.deleteComment({ commentId: props.comment.id, postId: props.postId });
+  if (!confirmed) return;
+  isDeleting.value = true;
+  try {
+    await socialStore.deleteComment({ commentId: props.comment.id, postId: props.postId });
+  } catch (e) {
+    uiStore.addNotification('Could not delete the comment.', 'error');
+  } finally {
+    isDeleting.value = false;
+  }
 }
 
 function toggleLike() {
@@ -86,10 +98,19 @@ async function submitReply() {
 
     <div class="flex-1 min-w-0">
       <div class="flex items-center gap-2 text-xs">
-        <router-link :to="`/u/${comment.author.username}`" class="font-bold text-[var(--brand-text-main)] hover:underline" @click="openProfile(comment.author.username, $event)">{{ comment.author.username }}</router-link>
-        <span v-if="isBot" class="px-1.5 rounded-full text-[9px] font-black uppercase bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300">ðŸ¤– AI</span>
-        <span class="text-[var(--brand-text-dim)]">Â· {{ formatTimestamp(comment.created_at) }}</span>
-        <button v-if="canDelete" @click="handleDelete" class="ml-auto text-[var(--brand-text-dim)] hover:text-red-500" title="Delete">âœ•</button>
+        <router-link :to="`/u/${comment.author.username}`" class="font-bold text-[var(--brand-text-main)] hover:underline truncate" @click="openProfile(comment.author.username, $event)">{{ comment.author.username }}</router-link>
+        <span v-if="isBot" class="px-1.5 rounded-full text-[9px] font-black uppercase bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300">&#129302; AI</span>
+        <span class="text-[var(--brand-text-dim)] shrink-0">&#183; {{ formatTimestamp(comment.created_at) }}</span>
+        <button
+          v-if="canDelete"
+          @click="handleDelete"
+          :disabled="isDeleting"
+          class="ml-auto flex items-center gap-1 text-[11px] font-semibold text-[var(--brand-text-dim)] hover:text-red-500 disabled:opacity-50"
+          title="Delete this comment"
+        >
+          <IconTrash class="w-3.5 h-3.5" />
+          <span>Delete</span>
+        </button>
       </div>
 
       <MessageContentRenderer :content="comment.content" class="prose prose-sm dark:prose-invert max-w-none text-sm break-words mt-0.5" />
@@ -103,7 +124,7 @@ async function submitReply() {
       </div>
 
       <div v-if="isReplying" class="mt-2 flex gap-2">
-        <textarea v-model="replyContent" rows="1" class="flex-1 input-field text-xs resize-none" placeholder="Replyâ€¦" @keydown.enter.exact.prevent="submitReply"></textarea>
+        <textarea v-model="replyContent" rows="1" class="flex-1 input-field text-xs resize-none" placeholder="Reply..." @keydown.enter.exact.prevent="submitReply"></textarea>
         <button @click="submitReply" class="btn btn-primary btn-sm" :disabled="isSubmitting || !replyContent.trim()">Send</button>
       </div>
     </div>

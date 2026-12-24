@@ -13,7 +13,7 @@ import { useDataStore } from './data';
  * history for free.
  *
  * Apps are plain HTML/CSS/JS bundles served by the platform under their own
- * sub-path (`/api/apps-studio/serve/<owner>/<slug>/`) â€” no per-app port.
+ * sub-path (`/api/apps-studio/serve/<owner>/<slug>/`), no per-app port.
  *
  * Two flavours coexist:
  *  - `user` projects: created by anyone, editable only by their owner.

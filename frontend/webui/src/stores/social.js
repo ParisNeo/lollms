@@ -758,23 +758,51 @@ export const useSocialStore = defineStore('social', () => {
         }
     }
     
+    /** Ids of a comment plus every nested reply beneath it. */
+    function _commentSubtreeIds(list, rootId) {
+        const ids = new Set([rootId]);
+        let changed = true;
+        while (changed) {
+            changed = false;
+            for (const c of list) {
+                if (c.parent_id != null && ids.has(c.parent_id) && !ids.has(c.id)) {
+                    ids.add(c.id);
+                    changed = true;
+                }
+            }
+        }
+        return ids;
+    }
+
     async function deleteComment({ commentId, postId }) {
         try {
             await apiClient.delete(`/api/social/comments/${commentId}`);
+            const prune = (list) => {
+                if (!Array.isArray(list)) return list;
+                // Backend deletes the comment (and its replies cascade), so prune the subtree.
+                const ids = _commentSubtreeIds(list, commentId);
+                return list.filter(c => !ids.has(c.id));
+            };
             if (comments.value[postId]) {
-                const index = comments.value[postId].findIndex(c => c.id === commentId);
-                if (index > -1) {
-                    comments.value[postId].splice(index, 1);
+                const before = comments.value[postId].length;
+                comments.value[postId] = prune(comments.value[postId]);
+                const removed = before - comments.value[postId].length;
+                // Keep the post card's comment_count in sync.
+                for (const p of feedPosts.value) {
+                    if (p.id === postId && typeof p.comment_count === 'number') {
+                        p.comment_count = Math.max(0, p.comment_count - removed);
+                    }
                 }
             }
-            // Also update feed posts if present
-             const postInFeed = feedPosts.value.find(p => p.id === postId);
-             if(postInFeed && postInFeed.comments) {
-                 postInFeed.comments = postInFeed.comments.filter(c => c.id !== commentId);
-             }
-
+            const postInFeed = feedPosts.value.find(p => p.id === postId);
+            if (postInFeed?.comments) {
+                postInFeed.comments = prune(postInFeed.comments);
+            }
             useUiStore().addNotification('Comment deleted.', 'success');
         } catch (error) {
+            useUiStore().addNotification(
+                error?.response?.data?.detail || 'Could not delete the comment.', 'error'
+            );
             throw error;
         }
     }
