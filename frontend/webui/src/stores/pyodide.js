@@ -21,6 +21,40 @@ export const usePyodideStore = defineStore('pyodide', () => {
         }
     };
     
+    /** Public fallback runtime, used only when the self-hosted CDN is unavailable. */
+    const PYODIDE_FALLBACK_VERSION = '0.25.1';
+    const PYODIDE_FALLBACK_INDEX = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_FALLBACK_VERSION}/full/`;
+
+    /** Resolves once `window.loadPyodide` exists (or rejects after `timeoutMs`). */
+    function waitForLoadPyodide(timeoutMs = 15000) {
+        if (typeof window.loadPyodide === 'function') return Promise.resolve();
+        return new Promise((resolve, reject) => {
+            const start = Date.now();
+            const tick = () => {
+                if (typeof window.loadPyodide === 'function') return resolve();
+                if (Date.now() - start > timeoutMs) {
+                    return reject(new Error('Pyodide script did not load in time.'));
+                }
+                setTimeout(tick, 50);
+            };
+            tick();
+        });
+    }
+
+    /** Dynamically loads a Pyodide bootstrap script from a URL. */
+    function loadPyodideScript(url) {
+        return new Promise((resolve, reject) => {
+            const existing = document.querySelector(`script[src="${url}"]`);
+            if (existing && existing.dataset.loaded === 'true') return resolve();
+            const tag = document.createElement('script');
+            tag.src = url;
+            tag.async = true;
+            tag.onload = () => { tag.dataset.loaded = 'true'; resolve(); };
+            tag.onerror = () => reject(new Error(`Failed to load ${url}`));
+            document.head.appendChild(tag);
+        });
+    }
+
     async function initialize() {
         if (isReady.value || isLoading.value) return;
 
@@ -29,18 +63,25 @@ export const usePyodideStore = defineStore('pyodide', () => {
         uiStore.addNotification('Loading Python runtime...', 'info', 10000);
 
         try {
-            if (typeof window.loadPyodide !== 'function') {
-                throw new Error("Pyodide script not loaded from the local CDN.");
+            // The bootstrap <script> in index.html is deferred; give it a moment
+            // to register window.loadPyodide before deciding it failed.
+            let indexURL;
+            const cdnBase = String(window.__LOLLMS_CDN__ || '').replace(/\/+$/, '');
+            try {
+                await waitForLoadPyodide();
+                // Pin wasm/stdlib downloads to our own CDN rather than jsDelivr.
+                indexURL = cdnBase ? `${cdnBase}/pyodide/` : undefined;
+            } catch (localErr) {
+                // Self-hosted CDN unavailable (e.g. assets not deployed): fall
+                // back to the public jsDelivr runtime instead of breaking Python.
+                console.warn('[pyodide] local CDN unavailable, falling back to jsDelivr:', localErr.message);
+                await loadPyodideScript(`${PYODIDE_FALLBACK_INDEX}pyodide.js`);
+                await waitForLoadPyodide();
+                indexURL = PYODIDE_FALLBACK_INDEX;
             }
 
             window.pyodideAPI = PyodideAPI;
-            // `indexBaseUrl` pins the wasm/stdlib/data downloads to our own
-            // Node CDN instead of the public jsDelivr endpoint that
-            // `pyodide.js` defaults to.
-            const cdnBase = String(window.__LOLLMS_CDN__ || '').replace(/\/+$/, '');
-            const pyodideInstance = await window.loadPyodide(
-                cdnBase ? { indexURL: `${cdnBase}/pyodide/` } : undefined
-            );
+            const pyodideInstance = await window.loadPyodide(indexURL ? { indexURL } : undefined);
             
             await pyodideInstance.runPythonAsync(`
                 import sys

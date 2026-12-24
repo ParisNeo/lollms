@@ -68,7 +68,12 @@
             var cdn = String(window.__LOLLMS_CDN__ || '').replace(/\/+$/, '');
             var tag = document.createElement('script');
             tag.src = cdn + '/pyodide/pyodide.js';
-            tag.defer = true;
+            tag.async = true;
+            // If the self-hosted CDN is unavailable, the store falls back to the
+            // public Pyodide build; swallow the network error to avoid console noise.
+            tag.onerror = function () {
+                window.__PYODIDE_LOCAL_FAILED__ = true;
+            };
             document.head.appendChild(tag);
         })();
     </script>

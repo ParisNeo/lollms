@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-24 01:48]
+
+- feat(frontend): add CDN loading and extend pyodide store
+
 ## [2026-12-24 01:45]
 
 - fix(social): update comment handling and store logic in social and apps stores
