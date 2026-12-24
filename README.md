@@ -72,13 +72,14 @@ The easiest way to get started is by using the provided run scripts, which handl
 
 ## ⚙️ Configuration (`.env` file)
 
-Configuration is managed through the `.env` file in the project's root directory. When you first run the application, this file is created for you from `.env.example`.
+Settings are stored in the database and managed from the admin panel. Environment variables (process environment or an optional `.env` file) override the stored values - a real environment variable always wins over `.env`.
 
-*   `SERVER_HOST` & `SERVER_PORT`: The host and port the application will run on.
-*   `DATABASE_URL`: The location of the main SQLite database file.
-*   `SECRET_KEY`: **Change this to a long, random string for production.**
-*   `ALLOW_NEW_REGISTRATIONS`: Set to `false` to disable public sign-ups.
-*   `INITIAL_ADMIN_USERNAME` & `INITIAL_ADMIN_PASSWORD`: Used on first startup if no admin exists.
+*   `SERVER_HOST` & `SERVER_PORT`: Fallback bind host and port; the admin Server setting in the database takes precedence.
+*   `DATABASE_URL`: The location of the main database file (set before the first run).
+*   `SECRET_KEY`: **Set a long, random string for production.** If unset, a strong key is generated and stored in the database.
+*   `ALLOWED_HOSTS`: Comma-separated public hostnames. Set this whenever the server is exposed beyond loopback.
+*   `ALLOW_NEW_REGISTRATIONS` / `REGISTRATION_MODE`: Control public sign-ups (`admin_approval` keeps new accounts pending).
+*   `INITIAL_ADMIN_USERNAME` & `INITIAL_ADMIN_PASSWORD`: Only used to seed the first administrator when the database has none. A placeholder password such as `admin` is refused - a strong random password is generated and printed once instead.
 
 For detailed information on all available settings, please refer to the comments within the `.env.example` file.
 

@@ -2,10 +2,7 @@
 # Standard Library Imports
 import os
 import shutil
-import secrets
-import re
 from pathlib import Path
-import toml
 from dotenv import load_dotenv
 from multiprocessing import cpu_count
 from ascii_colors import ASCIIColors
@@ -29,107 +26,17 @@ def get_env_var(key, default, cast_type=str):
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 env_path = PROJECT_ROOT / ".env"
 
-# --- One-Time Migration from config.toml to .env ---
-def _migrate_toml_to_env_if_needed():
-    """
-    Checks for a config.toml file and migrates its settings to a new .env file
-    if .env doesn't already exist.
-    """
-    toml_path = PROJECT_ROOT / "config.toml"
-
-    
-    if not env_path.exists() and toml_path.exists():
-        print("INFO: Found config.toml. Migrating settings to .env file...")
-        try:
-            config = toml.load(toml_path)
-            env_lines = [
-                "# This file was automatically migrated from config.toml",
-                "# Please review and update these settings as needed."
-            ]
-            
-            # Helper to process a section
-            def process_section(section_name, prefix, defaults={}):
-                if section_name in config:
-                    env_lines.append(f"\n# {section_name.replace('_', ' ').title()} Settings")
-                    for key, value in config[section_name].items():
-                        env_key = f"{prefix}_{key.upper()}"
-                        env_lines.append(f"{env_key}={value}")
-
-            process_section("server", "SERVER")
-            process_section("app_settings", "APP")
-            process_section("initial_admin_user", "INITIAL_ADMIN")
-            process_section("safe_store_defaults", "SAFESTORE")
-            process_section("redis", "REDIS")
-
-            with open(env_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(env_lines))
-            
-            # Rename the old config file to prevent re-migration
-            toml_path.rename(toml_path.with_suffix('.toml.migrated'))
-            
-            print("INFO: Migration successful. 'config.toml' has been renamed to 'config.toml.migrated'.")
-            print("INFO: The application will now use the new '.env' file.")
-
-        except Exception as e:
-            print(f"CRITICAL: Failed to migrate config.toml to .env file. Error: {e}")
-
-# --- Security: Auto-rotate weak keys ---
-
-def _ensure_secure_secret_key():
-    """
-    SECURITY FIX: 
-    Checks if the current SECRET_KEY is weak/default or missing.
-    If vulnerable, generates a new CSPRNG key, updates the runtime, and persists it to .env.
-    """
-    weak_keys = [
-        "changeme",
-        "a_very_secret_key_that_should_be_changed_for_production",
-        "a_very_secret_key_for_flask_sessions_or_jwt",
-        "your_secret_key_here",
-        "" 
-    ]
-
-    current_key = os.environ.get("SECRET_KEY", "")
-
-    if not current_key or current_key in weak_keys:
-        ASCIIColors.warning("[Security] SECRET_KEY is missing or weak. Generating a persistent secure key...")
-        new_key = secrets.token_urlsafe(32)
-        os.environ["SECRET_KEY"] = new_key
-
-        try:
-            # Force absolute path for .env to ensure we write to the correct location
-            abs_env_path = env_path.absolute()
-            content = ""
-            if abs_env_path.exists():
-                with open(abs_env_path, "r", encoding="utf-8") as f:
-                    content = f.read()
-
-            pattern = re.compile(r'^SECRET_KEY\s*=.*$', re.MULTILINE)
-
-            if pattern.search(content):
-                content = pattern.sub(f'SECRET_KEY="{new_key}"', content)
-            else:
-                if content and not content.endswith('\n'):
-                    content += '\n'
-                content += f'SECRET_KEY="{new_key}"\n'
-
-            with open(abs_env_path, "w", encoding="utf-8") as f:
-                f.write(content)
-
-            ASCIIColors.success(f"[Security] New key persisted to: {abs_env_path}")
-
-        except Exception as e:
-            ASCIIColors.error(f"[Security] Persistence failure: {e}. Sessions will reset on next restart.")
-
 # --- Load Environment Variables ---
-_migrate_toml_to_env_if_needed()
-# Ensure path is clean before loading
-load_dotenv(dotenv_path=env_path.absolute(), override=True)
+# Real process/deployment environment variables always win over a leftover .env
+# file: the platform's authoritative settings live in the database (see
+# backend/settings.py) and are supplied through the environment by the operator.
+# We only fill in *missing* variables from .env, and never write to it.
+if env_path.exists():
+    load_dotenv(dotenv_path=env_path.absolute(), override=False)
 
-# Ensure secure key exists after loading env
-_ensure_secure_secret_key()
-
-# Re-read to ensure the rotated key is the one we use for the rest of the config
+# NOTE: SECRET_KEY resolution (env -> database -> auto-generated, persisted in
+# the database) is handled by backend/settings.py::_ensure_secure_secret_key
+# after the database is loaded. This module only surfaces the env value.
 SECRET_KEY = os.environ.get("SECRET_KEY", "")
 if SECRET_KEY:
     import hashlib
@@ -185,10 +92,10 @@ os.environ['HF_HOME'] = str(HUGGINGFACE_CACHE_DIR)
 DATABASE_URL_CONFIG_KEY = "database_url"
 APP_DB_URL = get_env_var("DATABASE_URL", f"sqlite:///{APP_DATA_DIR / 'app_main.db'}")
 
-# Secret Key is now guaranteed to be secure by _ensure_secure_secret_key
+# SECRET_KEY resolution (env -> database -> auto-generated, persisted in the
+# database) happens in backend/settings.py once the DB is loaded. Here we only
+# mirror the environment value for modules that import it before that point.
 SECRET_KEY = get_env_var("SECRET_KEY", "")
-if not SECRET_KEY:
-    ASCIIColors.error("CRITICAL: SECRET_KEY is empty after initialization!")
 
 APP_SETTINGS = {
     "data_dir": str(APP_DATA_DIR),
@@ -217,80 +124,10 @@ SAFE_STORE_DEFAULTS = {
 }
 
 
-# --- Production hardening audit (warn loudly, never break a dev boot) ---
-_PLACEHOLDER_SECRETS = {
-    "",
-    "admin",
-    "changeme",
-    "change_me",
-    "my_super_secret_safe_store_key_CHANGE_ME",
-    "my_super_secret_safe_store_key",
-    "a_very_secret_key_for_flask_sessions_or_jwt",
-}
-
-
-def _warn_insecure_production_defaults() -> None:
-    """Surface insecure-by-default settings that must be changed for production.
-
-    Emits a single consolidated panel of actionable warnings. Intentionally
-    non-fatal: a developer running locally on 127.0.0.1 should still boot, but
-    an operator binding 0.0.0.0 / exposing the service will see exactly what to
-    harden. Suppress per-item with LOLLMS_SUPPRESS_CONFIG_WARNINGS=1.
-    """
-    if get_env_var("LOLLMS_SUPPRESS_CONFIG_WARNINGS", False, bool):
-        return
-
-    issues: list[str] = []
-    exposed = str(SERVER_CONFIG.get("host", "127.0.0.1")) not in ("127.0.0.1", "localhost", "::1")
-
-    admin_pw = str(INITIAL_ADMIN_USER_CONFIG.get("password") or "")
-    if admin_pw.lower() in _PLACEHOLDER_SECRETS:
-        issues.append(
-            "INITIAL_ADMIN_PASSWORD is the default/placeholder 'admin'. "
-            "Set a strong INITIAL_ADMIN_PASSWORD before first boot (an existing "
-            "admin's stored password is NOT changed by this setting)."
-        )
-
-    enc_key = str(SAFE_STORE_DEFAULTS.get("encryption_key") or "")
-    if enc_key in _PLACEHOLDER_SECRETS:
-        issues.append(
-            "SAFESTORE_ENCRYPTION_KEY is a public placeholder. Generate one with "
-            "`python -c \"import secrets;print(secrets.token_urlsafe(32))\"` and set "
-            "SAFESTORE_ENCRYPTION_KEY (existing encrypted datastores will need re-ingesting)."
-        )
-
-    if exposed and not SERVER_CONFIG.get("https_enabled") and not SERVER_CONFIG.get("secure_cookies"):
-        issues.append(
-            f"Server binds to '{SERVER_CONFIG.get('host')}' with HTTPS disabled. "
-            "Terminate TLS at a reverse proxy and set HTTPS_ENABLED=true or "
-            "SECURE_COOKIES=true, otherwise session cookies and API keys cross the "
-            "network in clear text."
-        )
-
-    if APP_SETTINGS.get("allow_new_registrations"):
-        issues.append(
-            "ALLOW_NEW_REGISTRATIONS=true. On a public deployment set it to false "
-            "(or keep REGISTRATION_MODE='admin_approval') unless open signup is intended."
-        )
-
-    if exposed and not SERVER_CONFIG.get("allowed_hosts"):
-        issues.append(
-            "No ALLOWED_HOSTS configured while binding a non-loopback address. "
-            "Add your public hostname(s) (comma-separated) so TrustedHostMiddleware "
-            "stops forged Host headers in password-reset/SSO links."
-        )
-
-    if issues:
-        lines = "\n".join(f"  - {i}" for i in issues)
-        ASCIIColors.panel(
-            "[bold red]PRODUCTION SECURITY WARNINGS[/bold red]\n"
-            f"{lines}\n\n"
-            "  (set LOLLMS_SUPPRESS_CONFIG_WARNINGS=1 to hide this panel)",
-            title="Security",
-        )
-
-
-_warn_insecure_production_defaults()
+# Production hardening audit moved to backend/security_audit.py and is invoked
+# from main.py::startup_event AFTER the database-backed settings are loaded, so
+# it reports on the values the server is really running with instead of stale
+# dotenv placeholders.
 
 
 # --- Constants for directory names ---

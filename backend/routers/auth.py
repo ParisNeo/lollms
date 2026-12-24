@@ -132,8 +132,6 @@ async def login_for_access_token(
     db: Session = Depends(get_db)
 ):
     settings.refresh(db)
-    admin_username = INITIAL_ADMIN_USER_CONFIG.get("username", "admin")
-    admin_password = INITIAL_ADMIN_USER_CONFIG.get("password", "admin")
 
     user = db.query(DBUser).filter(
         or_(
@@ -169,32 +167,6 @@ async def login_for_access_token(
                 is_password_correct = verify_password(form_data.password, user.hashed_password)
             except Exception:
                 is_password_correct = False
-
-        # Self-healing fallback for initial admin
-        if not is_password_correct and user.username.lower() == admin_username.lower():
-            if form_data.password == admin_password:
-                is_password_correct = True
-                user.hashed_password = get_password_hash(form_data.password)
-                user.is_admin = True
-                user.is_active = True
-                user.status = "active"
-                db.commit()
-                print(f"INFO: Auto-healed password hash for initial admin '{user.username}'.")
-    else:
-        # If user record is missing but matches initial admin config, auto-create it
-        if form_data.username.lower() == admin_username.lower() and form_data.password == admin_password:
-            user = DBUser(
-                username=admin_username,
-                hashed_password=get_password_hash(admin_password),
-                is_admin=True,
-                is_active=True,
-                status="active"
-            )
-            db.add(user)
-            db.commit()
-            db.refresh(user)
-            is_password_correct = True
-            print(f"INFO: Auto-created initial admin user '{admin_username}' on login.")
 
     if not user or not is_password_correct:
         raise HTTPException(
@@ -817,32 +789,15 @@ async def reset_password(request: PasswordResetRequest, db: Session = Depends(ge
 
 @auth_router.get("/admin_status", response_model=Dict[str, bool])
 async def get_admin_status(db: Session = Depends(get_db)):
-    """
-    Checks if any admin user exists in the database, automatically creating or promoting the default admin if missing.
+    """Report whether an administrator account exists.
+
+    This endpoint is unauthenticated on purpose (the login screen uses it to
+    decide between "sign in" and "create the first admin"). It MUST stay
+    read-only: it used to auto-create/promote the default admin from the
+    initial-admin configuration, which let anyone who could reach the endpoint
+    bootstrap an account with a known password.
     """
     admin_exists = db.query(DBUser).filter(DBUser.is_admin == True).first() is not None
-    if not admin_exists:
-        from backend.config import INITIAL_ADMIN_USER_CONFIG
-        admin_username = INITIAL_ADMIN_USER_CONFIG.get("username", "admin")
-        admin_password = INITIAL_ADMIN_USER_CONFIG.get("password", "admin")
-        existing_user = db.query(DBUser).filter(DBUser.username == admin_username).first()
-        if existing_user:
-            existing_user.is_admin = True
-            existing_user.is_active = True
-            existing_user.status = "active"
-            db.commit()
-            admin_exists = True
-        else:
-            new_admin = DBUser(
-                username=admin_username,
-                hashed_password=get_password_hash(admin_password),
-                is_admin=True,
-                is_active=True,
-                status="active"
-            )
-            db.add(new_admin)
-            db.commit()
-            admin_exists = True
     return {"admin_exists": admin_exists}
 
 @auth_router.post("/create_first_admin", response_model=UserPublic, status_code=status.HTTP_201_CREATED)

@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import inspect
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -413,8 +414,21 @@ def _migrate_legacy_discussions():
 
 
 def _ensure_default_admin():
+    """Create the first administrator when the database has none.
+
+    The configured password is used only when it is a real secret; the shipped
+    placeholder ('admin') is refused and replaced by a strong random password
+    printed once, so a fresh deployment can never expose a known default login.
+    """
+    from backend.security_audit import is_placeholder_secret
+
     admin_username = INITIAL_ADMIN_USER_CONFIG.get("username", "admin")
     admin_password = INITIAL_ADMIN_USER_CONFIG.get("password", "admin")
+    generated = False
+    if is_placeholder_secret(admin_password):
+        admin_password = secrets.token_urlsafe(16)
+        generated = True
+
     with db_scope() as db:
         if db.query(DBUser).filter(DBUser.is_admin.is_(True)).first():
             return
@@ -432,6 +446,15 @@ def _ensure_default_admin():
                 status="active"
             ))
         db.commit()
+
+    if generated:
+        ASCIIColors.panel(
+            "A first administrator account was created with a generated password "
+            "(the configured INITIAL_ADMIN_PASSWORD is a placeholder and was refused).\n\n"
+            f"  Username: {admin_username}\n  Password: {admin_password}\n\n"
+            "  Change it after your first sign-in.",
+            title="Initial administrator",
+        )
 
 
 def _ensure_zoo(repo_model, name: str, url: str, root_path: Path):
@@ -708,6 +731,14 @@ async def startup_event():
 
     with db_scope() as db:
         settings.load_from_db(db)
+
+    # The hardening audit runs now that the effective (database-backed) settings
+    # are known, so it reports on real values instead of dotenv placeholders.
+    try:
+        from backend.security_audit import run_security_audit
+        await asyncio.to_thread(run_security_audit)
+    except Exception as _audit_err:  # never block startup on the advisory audit
+        ASCIIColors.warning(f"Security audit unavailable: {_audit_err}")
 
     manager.set_loop(asyncio.get_running_loop())
     _ensure_task_manager()
