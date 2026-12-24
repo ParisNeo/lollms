@@ -17,7 +17,6 @@ const authStore = useAuthStore();
 const socialStore = useSocialStore();
 const uiStore = useUiStore();
 const route = useRoute();
-const router = useRouter();
 
 /** Opens a profile without leaving the Feed Studio when it is active. */
 function openProfile(username, event) {
@@ -88,9 +87,9 @@ async function submitReply() {
     <div class="flex-1 min-w-0">
       <div class="flex items-center gap-2 text-xs">
         <router-link :to="`/u/${comment.author.username}`" class="font-bold text-[var(--brand-text-main)] hover:underline" @click="openProfile(comment.author.username, $event)">{{ comment.author.username }}</router-link>
-        <span v-if="isBot" class="px-1.5 rounded-full text-[9px] font-black uppercase bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300">🤖 AI</span>
-        <span class="text-[var(--brand-text-dim)]">· {{ formatTimestamp(comment.created_at) }}</span>
-        <button v-if="canDelete" @click="handleDelete" class="ml-auto text-[var(--brand-text-dim)] hover:text-red-500" title="Delete">✕</button>
+        <span v-if="isBot" class="px-1.5 rounded-full text-[9px] font-black uppercase bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300">ðŸ¤– AI</span>
+        <span class="text-[var(--brand-text-dim)]">Â· {{ formatTimestamp(comment.created_at) }}</span>
+        <button v-if="canDelete" @click="handleDelete" class="ml-auto text-[var(--brand-text-dim)] hover:text-red-500" title="Delete">âœ•</button>
       </div>
 
       <MessageContentRenderer :content="comment.content" class="prose prose-sm dark:prose-invert max-w-none text-sm break-words mt-0.5" />
@@ -104,7 +103,7 @@ async function submitReply() {
       </div>
 
       <div v-if="isReplying" class="mt-2 flex gap-2">
-        <textarea v-model="replyContent" rows="1" class="flex-1 input-field text-xs resize-none" placeholder="Reply…" @keydown.enter.exact.prevent="submitReply"></textarea>
+        <textarea v-model="replyContent" rows="1" class="flex-1 input-field text-xs resize-none" placeholder="Replyâ€¦" @keydown.enter.exact.prevent="submitReply"></textarea>
         <button @click="submitReply" class="btn btn-primary btn-sm" :disabled="isSubmitting || !replyContent.trim()">Send</button>
       </div>
     </div>
