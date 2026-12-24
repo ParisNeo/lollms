@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-24 01:36]
+
+- build(frontend): rebuild dist assets
+
 ## [2026-12-24 01:32]
 
 - fix(webui): remove unused router import in CommentCard
