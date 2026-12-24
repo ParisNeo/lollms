@@ -142,7 +142,20 @@ def collect_issues(server_config: dict) -> List[str]:
             "cookies and API keys travel in clear text."
         )
 
-    allowed_configured = bool(_explicit_allowed_hosts()) or bool(state.get("allowed_hosts"))
+    # The Host allow-list accepts loopback, the machine's own name/IPs and any
+    # explicit ALLOWED_HOSTS. A configured public domain name is also honoured by
+    # the middleware (see main.py::_allowed_hosts), so it counts as configured.
+    public_domain = ""
+    for candidate in (os.getenv("PUBLIC_DOMAIN_NAME"), state.get("public_domain_name")):
+        text = str(candidate or "").strip()
+        if text:
+            public_domain = text
+            break
+    allowed_configured = (
+        bool(_explicit_allowed_hosts())
+        or bool(state.get("allowed_hosts"))
+        or bool(public_domain)
+    )
     if exposed and not allowed_configured:
         issues.append(
             "ALLOWED_HOSTS is not set while the server is exposed on a non-loopback address. "

@@ -42,6 +42,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-24 00:13]
+
+- feat: allow configured public domain and local hostnames in host validation
+
 ## [2026-12-24 00:06]
 
 - refactor(auth): streamline initial admin user setup

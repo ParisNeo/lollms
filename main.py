@@ -3,8 +3,10 @@ import datetime
 import hashlib
 import inspect
 import os
+import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -855,13 +857,47 @@ def _allowed_origins() -> list:
     return list(dict.fromkeys(origins))
 
 
+def _bare_host(value: object) -> str:
+    """Reduce a URL / host[:port] / bare hostname to the bare hostname."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/", 1)[0]
+    if text.startswith("["):                      # [::1]:9642
+        return text.split("]", 1)[0].lstrip("[")
+    if text.count(":") == 1:                      # host:port
+        text = text.split(":", 1)[0]
+    return text
+
+
+def _allow_origin_regex() -> str:
+    """Loopback on any port, plus the configured public domain when known."""
+    parts = [r"https?://(localhost|127\.0\.0\.1)(:\d+)?"]
+    bare = ""
+    for candidate in (os.getenv("PUBLIC_DOMAIN_NAME"), SERVER_CONFIG.get("public_domain_name")):
+        bare = _bare_host(candidate)
+        if bare:
+            break
+    if not bare:
+        try:
+            bare = _bare_host(settings.get("public_domain_name"))
+        except Exception:
+            bare = ""
+    if bare:
+        parts.append(rf"https?://{re.escape(bare)}(:\d+)?")
+    return "^" + "|".join(parts) + "$"
+
+
 ALLOWED_ORIGINS = _allowed_origins()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    # Any port on loopback only. Never `.*` together with credentials.
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    # Loopback on any port, plus the configured public domain when set.
+    # Never `.*` together with credentials.
+    allow_origin_regex=_allow_origin_regex(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -877,27 +913,77 @@ _SECURE_TRANSPORT = bool(
 
 
 def _allowed_hosts() -> list:
-    """Host header allow-list. Defaults to localhost + the configured bind host.
+    """Host header allow-list (recomputed per call so DB settings are honoured).
 
-    Extend via SERVER_CONFIG['allowed_hosts'] (list) or ALLOWED_HOSTS
-    (comma-separated). A wildcard ("*") is intentionally NOT the default: a
-    forged Host header is used by password-reset links, SSO redirect URIs and
-    cache poisoning. Behind a reverse proxy list the public hostname.
+    Always allows loopback, the configured bind host (when not a wildcard), any
+    explicit ALLOWED_HOSTS / SERVER_CONFIG['allowed_hosts'], the configured
+    public domain name and the machine's own hostname/FQDN and LAN IPs. That
+    lets an operator reach the UI by its LAN name (e.g. host.intra.example)
+    without disabling Host-header validation. A wildcard ("*") is intentionally
+    NOT allowed by default: forged Host headers are used by password-reset
+    links, SSO redirect URIs and cache poisoning.
     """
-    hosts = ["localhost", "127.0.0.1", "[::1]", "::1"]
+    hosts = ["localhost", "127.0.0.1", "[::1]", "::1", "::"]
     configured = SERVER_CONFIG.get("host")
     if configured and configured not in ("0.0.0.0", "::"):
-        hosts.append(str(configured))
+        hosts.append(_bare_host(configured))
     hosts += [str(h).strip() for h in (SERVER_CONFIG.get("allowed_hosts") or []) if str(h).strip()]
     env = os.getenv("ALLOWED_HOSTS", "")
-    hosts += [h.strip() for h in env.split(",") if h.strip()]
-    return list(dict.fromkeys(hosts))
+    hosts += [_bare_host(h) for h in env.split(",") if h.strip()]
+
+    # Public domain name: env/config at import, and the admin DB setting once loaded.
+    for candidate in (os.getenv("PUBLIC_DOMAIN_NAME"), SERVER_CONFIG.get("public_domain_name")):
+        bare = _bare_host(candidate)
+        if bare:
+            hosts.append(bare)
+    try:
+        public_domain = settings.get("public_domain_name")
+        bare = _bare_host(public_domain)
+        if bare:
+            hosts.append(bare)
+    except Exception:
+        pass
+
+    # The machine's own names and LAN addresses: reaching the server by its
+    # hostname is the common LAN case and must not be blocked by the host check.
+    try:
+        for name in (socket.gethostname(), socket.getfqdn()):
+            bare = _bare_host(name)
+            if bare:
+                hosts.append(bare)
+    except Exception:
+        pass
+    try:
+        from backend.utils import get_local_ip_addresses
+        hosts += [h for h in get_local_ip_addresses() if h]
+    except Exception:
+        pass
+
+    return list(dict.fromkeys(h for h in hosts if h))
 
 
-app.add_middleware(
-    TrustedHostMiddleware,
-    allowed_hosts=_allowed_hosts(),
-)
+def _host_is_allowed(host_header: str) -> bool:
+    """True when the Host header (host[:port]) targets an allowed hostname."""
+    if not host_header:
+        return False
+    bare = _bare_host(host_header)
+    allowed = {h.lower() for h in _allowed_hosts()}
+    if bare in allowed:
+        return True
+    # Accept subdomains of an explicitly allowed host? No: keep exact matching
+    # except for the machine's FQDN which is added as-is above.
+    return False
+
+
+@app.middleware("http")
+async def host_validation_middleware(request: Request, call_next):
+    """Reject requests whose Host header is not in the allow-list (HTTP 400)."""
+    if not _host_is_allowed(request.headers.get("host", "")):
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "Invalid host header"},
+        )
+    return await call_next(request)
 
 
 @app.middleware("http")
