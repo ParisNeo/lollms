@@ -1,6 +1,6 @@
 
 import { createApp } from 'vue';
-import { createPinia } from 'pinia';
+import { createPinia, setActivePinia } from 'pinia';
 import App from './App.vue';
 import router from './router';
 import { downloadBlob } from './services/api';
@@ -55,7 +55,12 @@ ChartJS.register(
 
 const app = createApp(App);
 
-app.use(createPinia());
+const pinia = createPinia();
+// Activate the Pinia instance globally before install/mount so store factories
+// reached from module scope, router guards or async/lazy components always
+// resolve a live active pinia.
+setActivePinia(pinia);
+app.use(pinia);
 app.use(router);
 
 /**
@@ -96,5 +101,6 @@ document.addEventListener('click', (event) => {
     console.error('[download] authenticated fetch failed:', err);
   });
 });
+
 
 app.mount('#app');

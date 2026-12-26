@@ -45,6 +45,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-26 04:53]
+
+- build(frontend): rebuild bundle and update Vite config entry
+
 ## [2026-12-26 04:02]
 
 - feat: add capability registry, model profile tools, voice workspace components, and UI quality docs

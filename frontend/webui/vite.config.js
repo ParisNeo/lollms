@@ -7,12 +7,39 @@ import { fileURLToPath } from 'url'
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const PINIA_ESM = path.resolve(__dirname, './node_modules/pinia/dist/pinia.mjs');
+
+// The bundle must contain EXACTLY ONE pinia runtime: each copy owns its own
+// `activePinia` variable and `piniaSymbol`, so `useStore()` from copy B reads
+// an unset active pinia and throws
+// "Cannot read properties of undefined (reading '_s')".
+// The `pinia` alias covers the bare specifier; this plugin redirects ANY
+// resolved pinia entry (cjs/mjs sub-entries, deep imports) to the ESM file.
+function singlePinia() {
+  return {
+    name: 'single-pinia',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      const normalised = source.replace(/\\/g, '/');
+      const isPiniaEntry =
+        source === 'pinia' ||
+        /(^|\/)node_modules\/pinia\/(dist\/pinia\.(mjs|cjs|prod\.cjs)|index\.cjs)$/.test(normalised);
+      if (!isPiniaEntry) return null;
+      // Only redirect when we're actually inside the pinia package, so bare
+      // `pinia` specifiers from app code keep Vite's normal resolution flow.
+      if (source !== 'pinia' && !normalised.includes('/pinia/')) return null;
+      return PINIA_ESM;
+    },
+  };
+}
+
 // https://vitejs.dev/config/
 export default defineConfig({
-  plugins: [vue(), tailwindcss()],
+  plugins: [singlePinia(), vue(), tailwindcss()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
+      pinia: PINIA_ESM,
     },
   },
   server: {
