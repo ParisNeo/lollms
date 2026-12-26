@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -274,9 +275,60 @@ def _read_handbag_icon(path: Path) -> Optional[str]:
     return None
 
 
+_dto_cache_lock = threading.Lock()
+# (path, scope, owner) -> (signature, dto). Scanning a handbag means parsing
+# handbag.yaml and base64-encoding its icon — two expensive operations that
+# depend only on the folder contents. The signature (a bounded depth-2
+# directory listing with mtime/size) invalidates the entry as soon as any
+# file is edited, added or removed.
+_dto_cache: Dict[Tuple[Path, str, Optional[str]], Tuple[Tuple[Any, ...], Dict[str, Any]]] = {}
+
+
+def _handbag_signature(path: Path, max_depth: int = 2) -> Tuple[Any, ...]:
+    """Cheap fingerprint of a handbag folder (name, mtime_ns, size)."""
+    parts: List[Tuple[str, int, int]] = []
+
+    def walk(directory: Path, prefix: str, depth: int) -> bool:
+        try:
+            with os.scandir(directory) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return False
+        for entry in entries:
+            rel = f"{prefix}{entry.name}"
+            try:
+                stat = entry.stat()
+            except OSError:
+                continue
+            is_dir = entry.is_dir()
+            parts.append((rel, stat.st_mtime_ns, stat.st_size))
+            if is_dir and depth < max_depth:
+                walk(Path(entry.path), rel + "/", depth + 1)
+        return True
+
+    if not walk(path, "", 1):
+        return ()
+    return tuple(parts)
+
+
+def _copy_dto(dto: Dict[str, Any]) -> Dict[str, Any]:
+    copied = dict(dto)
+    kb = copied.get("extra_knowledge_bases")
+    if isinstance(kb, list):
+        copied["extra_knowledge_bases"] = list(kb)
+    return copied
+
+
 def _scan_handbag(path: Path, scope: str, owner: Optional[str]) -> Optional[Dict[str, Any]]:
     if not path.is_dir():
         return None
+    signature = _handbag_signature(path)
+    cache_key = (path, scope, owner)
+    with _dto_cache_lock:
+        cached = _dto_cache.get(cache_key)
+        if cached is not None and cached[0] == signature and signature:
+            return _copy_dto(cached[1])
+
     manifest: Dict[str, Any] = {}
     manifest_file = path / "handbag.yaml"
     if manifest_file.is_file() and yaml is not None:
@@ -311,6 +363,9 @@ def _scan_handbag(path: Path, scope: str, owner: Optional[str]) -> Optional[Dict
         "has_docs": (path / "docs").is_dir() and any((path / "docs").iterdir()),
         "has_skills": (path / "skills").is_dir() and any((path / "skills").iterdir()),
     }
+    if signature:
+        with _dto_cache_lock:
+            _dto_cache[cache_key] = (signature, dto)
     return dto
 
 

@@ -1907,6 +1907,30 @@ async function rasterizeElementToPngDataUrl(root) {
 }
 
 /**
+ * Resolve once the preview iframe holds a parsed document element (after any
+ * in-flight reload), waiting at most ~2 s. Returns the root element or null.
+ */
+async function waitForPreviewDocument(host) {
+    const deadline = Date.now() + 2000;
+    // Give the browser a chance to swap in a freshly-reloaded document.
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    await sleep(120);
+    while (Date.now() < deadline) {
+        const doc = host?.contentDocument;
+        const root = doc?.documentElement;
+        const ready = doc && (doc.readyState === 'complete' || doc.readyState === 'interactive');
+        if (root && ready) {
+            // One more frame so layout/paint of the parsed document is done.
+            await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+            return root;
+        }
+        await sleep(100);
+    }
+    const doc = host?.contentDocument;
+    return doc?.documentElement || null;
+}
+
+/**
  * Handle the companion's screenshot request: rasterize the live preview and
  * POST the PNG to the server, which unblocks the waiting tool call.
  */
@@ -1920,8 +1944,11 @@ async function onPreviewScreenshotRequest(event) {
     let payload = { png_base64: '', width: 0, height: 0, error: '' };
     try {
         const host = previewFrame.value;
-        const doc = host?.contentDocument;
-        const root = doc?.documentElement;
+        // The companion usually asks for a reload and a screenshot back to back.
+        // Rasterizing the instant the request arrives catches the iframe mid-reload
+        // (blank/about:blank document) and the capture is reported as FAILED.
+        // Wait briefly until the document is parsed and painted, then rasterize.
+        const root = await waitForPreviewDocument(host);
         if (!root) {
             payload.error = 'The app preview is not available.';
         } else {

@@ -32,8 +32,9 @@ class TestSessionExpirationSecurity:
         mock_db = MagicMock()
         mock_db.query.return_value.filter.return_value.first.return_value = mock_user
 
+        # ``get_current_db_user_from_token`` is a synchronous FastAPI dependency.
         with pytest.raises(HTTPException) as exc_info:
-            await get_current_db_user_from_token(token=token, db=mock_db)
+            get_current_db_user_from_token(token=token, db=mock_db)
 
         assert exc_info.value.status_code == 401
 
@@ -57,5 +58,5 @@ class TestSessionExpirationSecurity:
         mock_db = MagicMock()
         mock_db.query.return_value.filter.return_value.first.return_value = mock_user
 
-        user = await get_current_db_user_from_token(token=token, db=mock_db)
+        user = get_current_db_user_from_token(token=token, db=mock_db)
         assert user.username == "alice"

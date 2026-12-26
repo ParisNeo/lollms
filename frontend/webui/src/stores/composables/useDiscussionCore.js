@@ -142,54 +142,29 @@ export function useDiscussionCore(state, stores, getActions) {
                 return;
             }
 
-            await fetchParticipants(discussionId);
+            // OPENING A DISCUSSION MUST FEEL INSTANT.
+            //
+            // This used to await a 5-way Promise.all (messages + generation
+            // status + data zones + context status + artefacts), with the
+            // full-screen `isLoadingMessages` spinner up for the whole batch.
+            // `context_status` re-tokenises every zone (and may probe the
+            // active binding for its window), and `data_zones` ships every
+            // base64 discussion image — on a saturated single-worker server
+            // those two made a discussion take many seconds to open.
+            //
+            // Now: fetch the MESSAGE LIST only (plus the cheap in-memory
+            // generation_status), reveal the conversation as soon as it
+            // lands, and hydrate everything else in the background.
+            // `selectedDiscussionId` guards against a late response from a
+            // previous selection polluting the view after the user switched.
+            const selectedDiscussionId = discussionId;
 
             try {
-                // Parallel fetch for faster loading and generation status detection
                 const [msgResponse, genStatusRes] = await Promise.all([
                     apiClient.get(`/api/discussions/${discussionId}`, { params: { branch_id: branchId } }),
-                    apiClient.get(`/api/discussions/${discussionId}/generation_status`).catch(() => ({ data: { is_generating: false } })),
-                    getActions().fetchDataZones(discussionId),
-                    getActions().fetchContextStatus(discussionId),
-                    getActions().fetchArtefacts(discussionId)
+                    apiClient.get(`/api/discussions/${discussionId}/generation_status`)
+                        .catch(() => ({ data: { is_generating: false } })),
                 ]);
-
-                // `/api/discussions/{id}` returns the MESSAGE LIST (an array), not
-                // the discussion metadata object. Metadata (rag_datastore_ids,
-                // active_tools, ...) lives on the entry already provided by the
-                // `/api/discussions` list endpoint; studio discussions are absent
-                // from that list, so hydrate them from the focused endpoint or
-                // their RAG selection would be forgotten on every open.
-                if (discussions.value[discussionId]) {
-                    if (needsMetadataHydration) {
-                        try {
-                            const metaRes = await apiClient.get(
-                                `/api/discussions/${discussionId}/rag_datastore`
-                            );
-                            const entry = discussions.value[discussionId];
-                            entry.rag_datastore_ids = Array.isArray(metaRes.data?.rag_datastore_ids)
-                                ? metaRes.data.rag_datastore_ids
-                                : [];
-                            entry.active_tools = Array.isArray(metaRes.data?.active_tools)
-                                ? metaRes.data.active_tools
-                                : [];
-                            // Flag it so `loadDiscussions()` keeps this hidden
-                            // studio entry instead of dropping it from the map.
-                            entry._studioProject = true;
-                        } catch (hydrateError) {
-                            console.warn(
-                                '[discussions] could not hydrate studio discussion metadata:',
-                                hydrateError
-                            );
-                        }
-                    }
-                    if (!Array.isArray(discussions.value[discussionId].rag_datastore_ids)) {
-                        discussions.value[discussionId].rag_datastore_ids = [];
-                    }
-                    if (!Array.isArray(discussions.value[discussionId].active_tools)) {
-                        discussions.value[discussionId].active_tools = [];
-                    }
-                }
 
                 // Sync generation state with server
                 if (genStatusRes?.data?.is_generating) {
@@ -200,6 +175,57 @@ export function useDiscussionCore(state, stores, getActions) {
                 }
 
                 messages.value = processMessages(msgResponse.data);
+                isLoadingMessages.value = false;
+                state.emit('discussion:refreshed');
+
+                // Background hydration — never blocks the conversation render.
+                const stillSelected = () => currentDiscussionId.value === selectedDiscussionId;
+
+                void fetchParticipants(selectedDiscussionId);
+
+                void Promise.allSettled([
+                    getActions().fetchDataZones(selectedDiscussionId),
+                    getActions().fetchContextStatus(selectedDiscussionId),
+                    getActions().fetchArtefacts(selectedDiscussionId),
+                ]).then(() => {
+                    if (!stillSelected()) return;
+                    state.emit('discussion:refreshed');
+                });
+
+                // `/api/discussions/{id}` returns the MESSAGE LIST (an array), not
+                // the discussion metadata object. Studio discussions are hidden
+                // from `/api/discussions`, so hydrate their metadata from the
+                // focused endpoint (non-blocking, same as the other zones).
+                if (needsMetadataHydration && discussions.value[discussionId]) {
+                    void apiClient.get(`/api/discussions/${discussionId}/rag_datastore`)
+                        .then((metaRes) => {
+                            if (!stillSelected()) return;
+                            const entry = discussions.value[selectedDiscussionId];
+                            if (!entry) return;
+                            entry.rag_datastore_ids = Array.isArray(metaRes.data?.rag_datastore_ids)
+                                ? metaRes.data.rag_datastore_ids
+                                : [];
+                            entry.active_tools = Array.isArray(metaRes.data?.active_tools)
+                                ? metaRes.data.active_tools
+                                : [];
+                            // Flag it so `loadDiscussions()` keeps this hidden
+                            // studio entry instead of dropping it from the map.
+                            entry._studioProject = true;
+                        })
+                        .catch((hydrateError) => {
+                            console.warn(
+                                '[discussions] could not hydrate studio discussion metadata:',
+                                hydrateError
+                            );
+                        });
+                } else if (discussions.value[discussionId]) {
+                    if (!Array.isArray(discussions.value[discussionId].rag_datastore_ids)) {
+                        discussions.value[discussionId].rag_datastore_ids = [];
+                    }
+                    if (!Array.isArray(discussions.value[discussionId].active_tools)) {
+                        discussions.value[discussionId].active_tools = [];
+                    }
+                }
             } catch (error) {
                 uiStore.addNotification('Could not load the selected discussion.', 'error');
                 messages.value = [];

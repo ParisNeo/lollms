@@ -38,6 +38,7 @@ from ascii_colors import trace_exception
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.config import APPS_ZOO_ROOT_PATH
@@ -1032,20 +1033,75 @@ def _prune_stale_files(root: Path, keep: Set[Path], keep_folders: Optional[Set[P
 # Project discovery
 # --------------------------------------------------------------------------- #
 def _iter_metadata_by_id(dm) -> Dict[str, Dict[str, Any]]:
-    """Read raw discussion metadata in a single roundtrip (list_discussions omits it)."""
+    """Read the app-relevant part of every discussion's row.
+
+    Reading the whole ``discussion_metadata`` column and JSON-decoding it is
+    prohibitively expensive: the column carries the complete ``_artefacts``
+    payload (up to ~15 MB for a single discussion, ~133 MB for the admin
+    account), and ``dm.list_discussions()`` ALSO JSON-decodes that column for
+    every row — together that made the studio's app list take ~2.4 s before it
+    could answer. Only ``app_project_kind`` / ``app_project_settings`` / title
+    matter here, so they are projected with SQL ``json_extract`` (JSON1),
+    together with the two timestamps the caller needs. When JSON1 is
+    unavailable the old full read is kept as a fallback.
+    """
     result: Dict[str, Dict[str, Any]] = {}
     try:
         with dm.get_session() as s_meta:
-            for d_id, raw_meta in s_meta.query(
-                dm.DiscussionModel.id,
-                dm.DiscussionModel.discussion_metadata,
+            model = dm.DiscussionModel
+            cols = model.__table__.c
+            try:
+                rows = s_meta.query(
+                    cols.id,
+                    cols.created_at,
+                    cols.updated_at,
+                    func.json_extract(
+                        cols.discussion_metadata,
+                        "$." + PROJECT_KIND_KEY,
+                    ).label("kind"),
+                    func.json_extract(
+                        cols.discussion_metadata,
+                        "$.title",
+                    ).label("title"),
+                    func.json_extract(
+                        cols.discussion_metadata,
+                        "$." + PROJECT_SETTINGS_KEY,
+                    ).label("settings"),
+                ).all()
+                for d_id, created, updated, kind, title, settings in rows:
+                    parsed = {}
+                    if isinstance(settings, str):
+                        try:
+                            parsed = json.loads(settings)
+                        except Exception:
+                            parsed = {}
+                    result[d_id] = {
+                        PROJECT_KIND_KEY: kind,
+                        "title": title,
+                        PROJECT_SETTINGS_KEY: parsed if isinstance(parsed, dict) else {},
+                        "created_at": created,
+                        "updated_at": updated,
+                    }
+                return result
+            except Exception:
+                # JSON1 unavailable (or the column is not valid JSON everywhere):
+                # fall back to the full in-Python decode.
+                result = {}
+            for d_id, created, updated, raw_meta in s_meta.query(
+                cols.id,
+                cols.created_at,
+                cols.updated_at,
+                cols.discussion_metadata,
             ).all():
                 if isinstance(raw_meta, str):
                     try:
                         raw_meta = json.loads(raw_meta)
                     except Exception:
                         raw_meta = {}
-                result[d_id] = raw_meta if isinstance(raw_meta, dict) else {}
+                entry = raw_meta if isinstance(raw_meta, dict) else {}
+                entry["created_at"] = created
+                entry["updated_at"] = updated
+                result[d_id] = entry
     except Exception as exc:
         trace_exception(exc)
     return result
@@ -1057,21 +1113,19 @@ def _list_user_projects(username: str) -> List[Dict[str, Any]]:
     try:
         dm = get_user_discussion_manager(username)
         metadata_by_id = _iter_metadata_by_id(dm)
-        for row in dm.list_discussions() or []:
-            if not isinstance(row, dict):
-                continue
-            discussion_id = row.get("id")
-            meta = metadata_by_id.get(discussion_id)
+        for discussion_id, meta in metadata_by_id.items():
             if not isinstance(meta, dict) or meta.get(PROJECT_KIND_KEY) != "app":
                 continue
             settings = _normalize_settings(meta.get(PROJECT_SETTINGS_KEY))
             if not settings["title"]:
                 settings["title"] = meta.get("title") or f"App {str(discussion_id)[:8]}"
+            created = meta.get("created_at")
+            updated = meta.get("updated_at")
             projects.append({
                 "id": discussion_id,
                 "settings": settings,
-                "created_at": str(row.get("created_at")) if row.get("created_at") else None,
-                "updated_at": str(row.get("updated_at")) if row.get("updated_at") else None,
+                "created_at": str(created) if created else None,
+                "updated_at": str(updated) if updated else None,
             })
     except Exception as exc:
         trace_exception(exc)
@@ -1260,6 +1314,27 @@ def _asset_bytes_available(owner: str, discussion, asset: str) -> bool:
         return False
 
 
+def _content_hash(art: Dict[str, Any]) -> str:
+    """Short stable digest of an artefact's *served text*.
+
+    The app preview only needs to reload when the bytes it serves actually
+    change.  ``version`` is bumped by metadata-only edits too (e.g. unlocking a
+    file for context), which used to force a pointless iframe reload at the end
+    of every turn.  Hashing the content keeps that signal honest.
+    """
+    import hashlib
+    text = art.get("logical_content")
+    if text is None:
+        text = art.get("content")
+    if text is None:
+        text = ""
+    if not isinstance(text, (str, bytes)):
+        text = str(text)
+    if isinstance(text, str):
+        text = text.encode("utf-8", "replace")
+    return hashlib.sha1(text).hexdigest()[:16]
+
+
 def _bundle(discussion, owner: str) -> Dict[str, Any]:
     settings = _read_settings(discussion)
     artefacts = _list_file_artefacts(discussion)
@@ -1267,6 +1342,7 @@ def _bundle(discussion, owner: str) -> Dict[str, Any]:
         {
             "path": path,
             "version": art.get("version"),
+            "content_hash": _content_hash(art),
             "artefact_type": art.get("artefact_type", "document"),
             "binary": False,
             # Visibility tier the companion/workspace can edit, so the file list

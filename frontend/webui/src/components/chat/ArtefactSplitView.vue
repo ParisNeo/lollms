@@ -110,10 +110,10 @@ const artefactGroup = computed(() => {
     if (!title.value) return null;
     const isSaved = discussionsStore.currentDiscussionId === 'saved';
     const all = isSaved ? (discussionsStore.allUserArtefacts || []) : (discussionsStore.activeDiscussionArtefacts || []);
-    console.log('[ArtefactSplitView] Checking artefacts for title:', title.value, 'isSaved:', isSaved, 'available:', all.map(a => `${a.title}(v${a.version})`));
+
     // Sort versions DESC (newest first)
     const versions = all.filter(a => a.title === title.value).sort((a,b) => b.version - a.version);
-    console.log('[ArtefactSplitView] Found versions:', versions.length, versions.map(v => ({v: v.version, is_loaded: v.is_loaded, size: v.content_size})));
+
     return versions.length > 0 ? { title: title.value, versions } : null;
 });
 const activeLoadedRagStores = computed(() => {
@@ -155,7 +155,7 @@ onMounted(() => {
     
     // Force reload on mount if we have a title but no content yet
     if (title.value && !dbContent.value && artefactGroup.value) {
-        console.log('[ArtefactSplitView] Force loading on mount');
+      
         const latestVersion = artefactGroup.value.versions[0]?.version;
         if (latestVersion) {
             loadVersion(latestVersion);

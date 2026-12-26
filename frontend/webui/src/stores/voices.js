@@ -526,6 +526,60 @@ export const useVoicesStore = defineStore('voices', () => {
         }
     }
 
+    async function setEngineVoice(voice, profile = null) {
+        try {
+            const payload = { voice };
+            if (profile) payload.profile = profile;
+            const response = await apiClient.post('/api/voices-studio/engine/voice', payload);
+            if (response.data?.status === false) {
+                uiStore.addNotification(response.data?.message || 'The engine rejected the voice selection.', 'warning');
+            }
+            return response.data;
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Failed to set the engine voice.';
+            uiStore.addNotification(msg, 'error');
+            return null;
+        }
+    }
+
+    async function uploadEngineVoice(formData) {
+        try {
+            const response = await apiClient.post('/api/voices-studio/engine/voices/upload', formData, {
+                headers: { 'Content-Type': 'multipart/form-data' }
+            });
+            if (response.data?.ok) uiStore.addNotification('Voice registered with the TTS engine.', 'success');
+            return response.data;
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Failed to register the voice with the engine.';
+            uiStore.addNotification(msg, 'error');
+            throw error;
+        }
+    }
+
+    async function deleteEngineVoice(name) {
+        try {
+            const response = await apiClient.delete(`/api/voices-studio/engine/voices/${encodeURIComponent(name)}`);
+            if (response.data?.ok) uiStore.addNotification('Voice removed from the TTS engine.', 'success');
+            return response.data;
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Failed to remove the voice from the engine.';
+            uiStore.addNotification(msg, 'error');
+            throw error;
+        }
+    }
+
+    async function unloadEngineModel(modelName = null) {
+        try {
+            const response = await apiClient.post('/api/voices-studio/engine/unload', modelName ? { model: modelName } : {});
+            if (response.data?.ok) uiStore.addNotification('Model unloaded from memory.', 'success');
+            return response.data;
+        } catch (error) {
+            const msg = error.response?.data?.detail || 'Failed to unload the model.';
+            uiStore.addNotification(msg, 'error');
+            throw error;
+        }
+    }
+
     async function cloneVoiceWithEngine(payload) {
         try {
             const response = await apiClient.post('/api/voices-studio/engine/clone', payload || {});
@@ -579,6 +633,10 @@ export const useVoicesStore = defineStore('voices', () => {
         setEngineDevice,
         startEngineDaemon,
         stopEngineDaemon,
+        setEngineVoice,
+        uploadEngineVoice,
+        deleteEngineVoice,
+        unloadEngineModel,
         cloneVoiceWithEngine,
     };
 });

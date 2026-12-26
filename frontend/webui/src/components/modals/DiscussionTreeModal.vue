@@ -33,7 +33,7 @@ async function loadTreeData(id) {
         const flatMessages = await discussionsStore.fetchDiscussionTree(id);
         
         // Log the received messages for debugging
-        console.log("Messages received for tree:", flatMessages); 
+       
 
         // Add a defensive check to ensure flatMessages is an array
         if (!Array.isArray(flatMessages)) {

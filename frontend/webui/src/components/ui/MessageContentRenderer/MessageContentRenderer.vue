@@ -35,6 +35,10 @@ import IconMaximize from '../../../assets/icons/IconMaximize.vue';
 import IconCopy from '../../../assets/icons/IconCopy.vue';
 import IconTrash from '../../../assets/icons/IconTrash.vue';
 import IconSparkles from '../../../assets/icons/IconSparkles.vue';
+import IconSpeakerWave from '../../../assets/icons/IconSpeakerWave.vue';
+import IconVideoCamera from '../../../assets/icons/IconVideoCamera.vue';
+import IconMusicalNote from '../../../assets/icons/IconMusicalNote.vue';
+import IconScissors from '../../../assets/icons/IconScissors.vue';
 
 import { useTasksStore } from '../../../stores/tasks';
 import { useDiscussionsStore } from '../../../stores/discussions';
@@ -842,6 +846,32 @@ const parseSpecialBlock = (rawBlock, match = null) => {
         return { type: 'image_tool', mode: 'street_view', prompt: location, raw: rawBlock };
     }
 
+    // 6b. Media generation (speech / video / music). ``generate_speech`` is the
+    // alias models emit for the canonical ``synthesize_speech``; both render as
+    // a media block instead of leaking raw markup into the transcript.
+    const MEDIA_TAG_RE = /^\s*<(synthesize_speech|generate_speech|generate_video|edit_video|generate_music|edit_music)\b([^>]*)>([\s\S]*?)(?:<\/(?:synthesize_speech|generate_speech|generate_video|edit_video|generate_music|edit_music)>|(?=\n[ \t]*<[A-Za-z][\w:-]*\b)|$)/i;
+    const mediaMatch = rawBlock.includes('<processing') ? null : rawBlock.match(MEDIA_TAG_RE);
+    if (mediaMatch) {
+        const tag = mediaMatch[1].toLowerCase();
+        const attrsStr = mediaMatch[2] || '';
+        const body = (mediaMatch[3] || '').trim();
+        const attrs = {};
+        for (const m of attrsStr.matchAll(/([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g)) {
+            attrs[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? '';
+        }
+        const isEdit = tag === 'edit_video' || tag === 'edit_music';
+        const kind = /speech/.test(tag) ? 'speech' : /video/.test(tag) ? 'video' : 'music';
+        return {
+            type: 'media_tool',
+            kind,
+            mode: isEdit ? 'edit' : 'generate',
+            fileName: attrs.name || attrs.filename || attrs.file || '',
+            voice: attrs.voice || attrs.language || '',
+            prompt: body,
+            raw: rawBlock,
+        };
+    }
+
     // 7. Scheduler, notes, skills
     if (rawBlock.includes('<schedule_task')) {
         const promptContent = rawBlock.replace(/<schedule_task[^>]*>|<\/schedule_task>/g, '').trim();
@@ -1295,6 +1325,13 @@ const messageParts = computed(() => {
                 { type: 'tool', regex: /(?:\n|^)[ \t]*(<generate_image[^>]*>([\s\S]*?)(?:<\/generate_image>|$))/gi },
                 { type: 'tool', regex: /(?:\n|^)[ \t]*(<edit_image[^>]*>([\s\S]*?)(?:<\/edit_image>|$))/gi },
                 { type: 'tool', regex: /(?:\n|^)[ \t]*(<generate_slides[^>]*>([\s\S]*?)(?:<\/generate_slides>|$))/gi },
+                // Media generation tags (speech / video / music). ``generate_speech``
+                // is the alias models keep reaching for instead of the canonical
+                // ``synthesize_speech`` — both are rendered as a media block so the
+                // raw markup never leaks into the transcript.
+                { type: 'tool', regex: /(?:\n|^)[ \t]*(<(?:synthesize_speech|generate_speech)[^>]*>([\s\S]*?)(?:<\/(?:synthesize_speech|generate_speech)>|(?=\n[ \t]*<[A-Za-z][\w:-]*\b)|$))/gi },
+                { type: 'tool', regex: /(?:\n|^)[ \t]*(<(?:generate_video|edit_video)[^>]*>([\s\S]*?)(?:<\/(?:generate_video|edit_video)>|(?=\n[ \t]*<[A-Za-z][\w:-]*\b)|$))/gi },
+                { type: 'tool', regex: /(?:\n|^)[ \t]*(<(?:generate_music|edit_music)[^>]*>([\s\S]*?)(?:<\/(?:generate_music|edit_music)>|(?=\n[ \t]*<[A-Za-z][\w:-]*\b)|$))/gi },
                 { type: 'tool', regex: /(?:\n|^)[ \t]*(<street_view>([\s\S]*?)(?:<\/street_view>|$))/gi },
                 { type: 'tool', regex: /(?:\n|^)[ \t]*(<schedule_task[^>]*>([\s\S]*?)(?:<\/schedule_task>|$))/gi },
                 { type: 'tool', regex: /(?:\n|^)[ \t]*(<note[^>]*>([\s\S]*?)(?:<\/note>|$))/gi },
@@ -2237,6 +2274,30 @@ function onMermaidReady({ svg }, partIndex) {
                         "{{ part.prompt }}"
                     </div>
                  </template>
+             </div>
+          </div>
+
+          <!-- Media generation block (speech / video / music) -->
+          <div v-else-if="part.type === 'media_tool'" class="my-4 card p-4" style="background-color: var(--brand-bg-card); border: 1px solid var(--brand-border-main);">
+             <div class="flex items-center gap-3">
+                 <div class="p-2 rounded-lg shrink-0" style="background-color: var(--brand-bg-elevated); color: var(--brand-accent);">
+                     <IconScissors v-if="part.mode === 'edit'" class="w-5 h-5" />
+                     <IconVideoCamera v-else-if="part.kind === 'video'" class="w-5 h-5" />
+                     <IconMusicalNote v-else-if="part.kind === 'music'" class="w-5 h-5" />
+                     <IconSpeakerWave v-else class="w-5 h-5" />
+                 </div>
+                 <div class="flex flex-col min-w-0">
+                     <span class="text-[10px] font-black uppercase tracking-widest" style="color: var(--brand-text-dim);">
+                         <template v-if="part.kind === 'speech'">{{ part.mode === 'edit' ? 'Speech Edit' : 'Speech Synthesis' }}</template>
+                         <template v-else-if="part.kind === 'video'">{{ part.mode === 'edit' ? 'Video Edit' : 'Video Generation' }}</template>
+                         <template v-else>{{ part.mode === 'edit' ? 'Music Edit' : 'Music Generation' }}</template>
+                     </span>
+                     <span class="text-sm font-bold truncate" style="color: var(--brand-text-main);">{{ part.fileName || 'Media Request' }}</span>
+                 </div>
+                 <span v-if="part.voice" class="ml-auto text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0" style="background-color: var(--bg-hover); color: var(--brand-text-dim);">{{ part.voice }}</span>
+             </div>
+             <div v-if="part.prompt" class="mt-3 p-2 rounded text-sm font-medium italic" style="background-color: var(--brand-bg-subtle); border: 1px dashed var(--brand-border-main); color: var(--brand-text-main);">
+                 {{ part.prompt }}
              </div>
           </div>
 

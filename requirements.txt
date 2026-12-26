@@ -85,3 +85,8 @@ google-api-python-client==2.184.0
 wikipedia==1.4.0
 wikipedia-api>=0.6.0
 youtube-transcript-api>=0.6.2
+
+# --- Testing ---
+# The security suite registers an asyncio marker (backend/tests/conftest.py)
+# and runs async tests; pytest-asyncio is required or those tests error.
+pytest-asyncio==1.5.0

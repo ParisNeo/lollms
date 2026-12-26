@@ -22,6 +22,7 @@ The filename (without ``.md``) is the document slug.
 """
 from __future__ import annotations
 
+import os
 import re
 import threading
 from dataclasses import dataclass, field
@@ -81,6 +82,9 @@ SLUG_ALIASES: Dict[str, str] = {
 _FRONT_MATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 _HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*#*\s*$", re.MULTILINE)
 _SECTION_RE = re.compile(r"\n(?=#{1,3}\s)")
+_SECTION_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
+_WHITESPACE_RE = re.compile(r"\s+")
+_MARKUP_CHARS_RE = re.compile(r"[#*`>|_-]+")
 
 
 def slugify(text: str) -> str:
@@ -105,6 +109,12 @@ class TopicMeta:
     hidden: bool = False
     path: Optional[Path] = None
     toc: List[Dict[str, object]] = field(default_factory=list)
+    # Snapshot of the file stat taken when the index was built, plus the
+    # lower-cased title/summary used by the search ranking hot loop.
+    mtime: float = 0.0
+    size: int = 0
+    title_l: str = ""
+    summary_l: str = ""
 
 
 @dataclass
@@ -116,17 +126,88 @@ class HelpIndex:
 
 _cache_lock = threading.Lock()
 _cached_index: Optional[HelpIndex] = None
+# Parsed markdown bodies keyed by file path ->
+#     (mtime, size, stripped body, lower-cased body, split sections)
+# Search reads every topic on each query, so this removes the per-search disk
+# reads and re-parsing/re-splitting while keeping edits visible through the
+# same mtime/size invalidation used by the index.
+_markdown_cache: Dict[Path, Tuple[float, int, str, str, List[str]]] = {}
+
+
+def _cached_markdown(meta: TopicMeta) -> Optional[Tuple[str, str, List[str]]]:
+    """Return ``(body, body_lower, sections)`` for a topic, cached by file stat.
+
+    The expected mtime/size come from the index snapshot (``meta.mtime`` /
+    ``meta.size``) when available so a search issues no per-document ``stat``
+    syscall; a manually built ``TopicMeta`` (mtime 0) falls back to ``stat``.
+    """
+    path = meta.path
+    if path is None:
+        return None
+    expected_mtime, expected_size = meta.mtime, meta.size
+    if not expected_mtime and not expected_size:
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        expected_mtime, expected_size = stat.st_mtime, stat.st_size
+
+    cached = _markdown_cache.get(path)
+    if cached is not None and cached[0] == expected_mtime and cached[1] == expected_size:
+        return cached[2], cached[3], cached[4]
+
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    _, body = _parse_front_matter(raw)
+    body = body.strip()
+    body_lower = body.lower()
+    sections = _build_section_cache(body)
+    _markdown_cache[path] = (expected_mtime, expected_size, body, body_lower, sections)
+    return body, body_lower, sections
+
+
+def _build_section_cache(body: str) -> List[Tuple[str, str, str, str, str, str, str]]:
+    """Pre-compute per-section search data (heading, anchor, flattened text).
+
+    Every search scans all sections of every document, so resolving the
+    heading, anchor slug and snippet-ready flattened text once per document
+    avoids re-running regexes and ``slugify`` on every query.
+    """
+    entries: List[Tuple[str, str, str, str, str, str, str]] = []
+    for section in _SECTION_RE.split(body):
+        heading_match = _SECTION_HEADING_RE.match(section)
+        heading_text = heading_match.group(2).strip() if heading_match else ""
+        anchor = slugify(heading_text) if heading_match else "top"
+        flat = _flatten_text(section)
+        entries.append((
+            section,
+            section.lower(),
+            heading_text,
+            heading_text.lower(),
+            anchor,
+            flat,
+            flat.lower(),
+        ))
+    return entries
 
 
 def _directory_signature(help_dir: Path) -> Tuple[Tuple[str, float, int], ...]:
+    # A single ``scandir`` pass costs one syscall per entry instead of the three
+    # (glob + stat + is_file) a ``Path.glob`` comprehension triggers. The index
+    # is rebuilt whenever the signature changes, so this is called on every
+    # request and the saved syscalls add up quickly.
     try:
-        entries = [
-            (p.name, p.stat().st_mtime, p.stat().st_size)
-            for p in sorted(help_dir.glob("*.md"))
-            if p.is_file()
-        ]
+        with os.scandir(help_dir) as it:
+            entries = [
+                (entry.name, entry.stat().st_mtime, entry.stat().st_size)
+                for entry in it
+                if entry.name.endswith(".md") and entry.is_file()
+            ]
     except OSError:
         entries = []
+    entries.sort()
     return tuple(entries)
 
 
@@ -210,10 +291,18 @@ def _parse_doc(help_dir: Path, path: Path) -> Optional[TopicMeta]:
         if legacy and legacy != slug and legacy not in aliases:
             aliases.append(legacy)
 
+    try:
+        stat = path.stat()
+        mtime, size = stat.st_mtime, stat.st_size
+    except OSError:
+        mtime, size = 0.0, 0
+
+    summary = meta.get("summary", "")
+
     return TopicMeta(
         slug=slug,
         title=title,
-        summary=meta.get("summary", ""),
+        summary=summary,
         group=group,
         order=order,
         audience=meta.get("audience", "beginner"),
@@ -224,6 +313,10 @@ def _parse_doc(help_dir: Path, path: Path) -> Optional[TopicMeta]:
         hidden=hidden,
         path=path,
         toc=extract_toc(body),
+        mtime=mtime,
+        size=size,
+        title_l=title.lower(),
+        summary_l=summary.lower(),
     )
 
 
@@ -263,14 +356,8 @@ def resolve_slug(help_dir: Path, slug: str) -> Optional[str]:
 
 
 def load_markdown(meta: TopicMeta) -> str:
-    if meta.path is None or not meta.path.is_file():
-        return ""
-    try:
-        raw = meta.path.read_text(encoding="utf-8-sig")
-    except OSError:
-        return ""
-    _, body = _parse_front_matter(raw)
-    return body.strip()
+    entry = _cached_markdown(meta)
+    return entry[0] if entry is not None else ""
 
 
 def _ordered_topics(help_dir: Path, include_admin: bool) -> List[TopicMeta]:
@@ -359,12 +446,16 @@ def build_document(help_dir: Path, slug: str, include_admin: bool = False) -> Op
     }
 
 
-def _snippet(text: str, needle: str, radius: int = 120) -> str:
-    """Extract a snippet centred on the first occurrence of ``needle``."""
-    flat = re.sub(r"\s+", " ", re.sub(r"[#*`>|_-]+", " ", text)).strip()
+def _flatten_text(text: str) -> str:
+    """Strip markdown markup and collapse whitespace for snippet extraction."""
+    return _WHITESPACE_RE.sub(" ", _MARKUP_CHARS_RE.sub(" ", text)).strip()
+
+
+def _snippet_flat(flat: str, flat_lower: str, needle: str, radius: int = 120) -> str:
+    """Build a snippet from text already flattened (and lowered) by the caller."""
     if not flat:
         return ""
-    pos = flat.lower().find(needle.lower())
+    pos = flat_lower.find(needle.lower())
     if pos < 0:
         pos = 0
     start = max(0, pos - radius)
@@ -377,40 +468,46 @@ def _snippet(text: str, needle: str, radius: int = 120) -> str:
     return piece
 
 
+def _snippet(text: str, needle: str, radius: int = 120) -> str:
+    """Extract a snippet centred on the first occurrence of ``needle``."""
+    flat = _flatten_text(text)
+    return _snippet_flat(flat, flat.lower(), needle, radius)
+
+
 def search_help(help_dir: Path, query: str, include_admin: bool = False, limit: int = 40) -> Dict[str, object]:
     """Ranked full-text search over every help document."""
-    terms = [t for t in re.split(r"\s+", query.strip().lower()) if len(t) >= 2]
+    terms = [t for t in _WHITESPACE_RE.split(query.strip().lower()) if len(t) >= 2]
     if not terms:
         return {"query": query, "hits": [], "total": 0}
 
     hits: List[Dict[str, object]] = []
 
     for meta in _ordered_topics(help_dir, include_admin):
-        body = load_markdown(meta)
-        haystack = body.lower()
-        title_l = meta.title.lower()
-        summary_l = meta.summary.lower()
+        entry = _cached_markdown(meta)
+        if entry is None:
+            continue
+        body, haystack, sections = entry
+        title_l = meta.title_l or meta.title.lower()
+        summary_l = meta.summary_l or meta.summary.lower()
 
         # A topic only qualifies when every term appears somewhere in it.
         if not all(term in haystack or term in title_l or term in summary_l for term in terms):
             continue
 
-        sections = _SECTION_RE.split(body)
         matched_section = False
 
-        for section in sections:
-            section_l = section.lower()
+        for section, section_l, heading_text, heading_l, anchor, flat, flat_l in sections:
             if not any(term in section_l for term in terms):
                 continue
             matched_section = True
 
-            heading_match = re.match(r"^(#{1,3})\s+(.+?)\s*$", section)
-            heading_text = heading_match.group(2).strip() if heading_match else meta.title
-            anchor = slugify(heading_text) if heading_match else "top"
+            if not heading_text:
+                heading_text = meta.title
+                heading_l = title_l
 
             score = 0
-            if heading_text.lower() != meta.title.lower():
-                score += sum(4 for term in terms if term in heading_text.lower())
+            if heading_l != title_l:
+                score += sum(4 for term in terms if term in heading_l)
             score += sum(min(section_l.count(term), 8) for term in terms)
             if all(term in section_l for term in terms):
                 score += 3
@@ -422,7 +519,7 @@ def search_help(help_dir: Path, query: str, include_admin: bool = False, limit: 
                 "group": _GROUPS_BY_ID.get(meta.group, {}).get("title", ""),
                 "section": heading_text,
                 "anchor": anchor,
-                "snippet": _snippet(section, first_term),
+                "snippet": _snippet_flat(flat, flat_l, first_term),
                 "score": score,
             })
 

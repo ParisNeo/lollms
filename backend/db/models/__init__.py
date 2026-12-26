@@ -28,6 +28,7 @@ from .db_task import DBTask
 from .email_marketing import EmailProposal, EmailTopic, EmailHistory
 
 from .prompt import SavedPrompt
+from .skill import Skill
 # Flow Studio Integration
 from .saved_artefact import SavedArtefact, SharedArtefactLink
 from .flow import Flow, FlowNodeDefinition

@@ -577,6 +577,34 @@ export const useAuthStore = defineStore('auth', () => {
         }
     }
 
+    /**
+     * Bounds how long the splash screen may wait on any single bootstrap stage.
+     *
+     * On a single-worker server (Windows caps uvicorn to 1 worker) the bootstrap
+     * fires ~25 requests at once (16 in `loadAllInitialData` alone). A slow or
+     * stuck response used to pin the splash until the browser's own timeout —
+     * the user saw "Preparing interface… 95%" for minutes. Racing each stage
+     * against this deadline guarantees the workspace is revealed, and the late
+     * response still lands in its store when it arrives.
+     */
+    const BOOTSTRAP_STAGE_TIMEOUT_MS = 8000;
+
+    function withStageTimeout(promise, label, timeoutMs = BOOTSTRAP_STAGE_TIMEOUT_MS) {
+        let timer;
+        const timeout = new Promise((resolve) => {
+            timer = setTimeout(() => {
+                console.warn(`[auth] Bootstrap stage "${label}" exceeded ${timeoutMs}ms — continuing without waiting.`);
+                resolve();
+            }, timeoutMs);
+        });
+        return Promise.race([
+            Promise.resolve(promise).catch((e) => {
+                console.warn(`[auth] Bootstrap stage "${label}" failed:`, e);
+            }),
+            timeout,
+        ]).finally(() => clearTimeout(timer));
+    }
+
     async function fetchUserAndInitialData() {
         try {
             loadingProgress.value = 10;
@@ -602,71 +630,84 @@ export const useAuthStore = defineStore('auth', () => {
 
             loadingProgress.value = 30;
             loadingMessage.value = 'Syncing your conversations...';
-            await Promise.all([
+            await withStageTimeout(Promise.allSettled([
                 discussionsStore.loadDiscussions(),
                 discussionsStore.fetchSharedWithMe(),
                 discussionsStore.fetchDiscussionGroups()
-            ]);
+            ]), 'discussions');
 
             loadingProgress.value = 50;
             loadingMessage.value = 'Loading AI Models & Personalities...';
-            await dataStore.loadAllInitialData();
+            await withStageTimeout(dataStore.loadAllInitialData(), 'initial data');
 
             loadingProgress.value = 75;
             loadingMessage.value = 'Restoring long-term memory...';
-            await memoriesStore.fetchMemories();
+            await withStageTimeout(memoriesStore.fetchMemories(), 'memories');
 
             loadingProgress.value = 85;
             loadingMessage.value = 'Connecting with friends...';
-            await Promise.allSettled([
+            await withStageTimeout(Promise.allSettled([
                 socialStore.fetchFriends(),
                 socialStore.fetchConversations(),
                 socialStore.fetchUnreadNotificationCount(),
-            ]);
+            ]), 'social');
 
             loadingProgress.value = 95;
             loadingMessage.value = 'Preparing interface...';
+
+            // Everything that follows is *content* hydration, not app bootstrapping.
+            // Awaiting it here held the splash at 95% for the whole duration of the
+            // last-discussion fetch (a 5-way Promise.all of messages / generation
+            // status / data zones / context status / artefacts, plus a studio RAG
+            // metadata hydration) — seconds on a single-worker (Windows) server, and
+            // indefinitely if any one of those requests stalled. The UI shell is
+            // ready now, so reveal it and let the conversation fill in behind it.
+            loadingProgress.value = 100;
+            loadingMessage.value = 'Done!';
 
             if (user.value) {
                 const uiStore = useUiStore();
                 const currentPath = window.location.pathname;
 
-                if (currentPath === '/' || currentPath === '') {
-                    let targetView = user.value.first_page;
-                    // Studio landing pages (notes, image, flow, ...) navigate
-                    // straight to their route; the chat/feed family is handled
-                    // by setMainView below.
-                    const studioRoute = landingRouteFor(targetView);
-                    if (studioRoute) {
-                        const { default: router } = await import('../router');
-                        await router.push(studioRoute);
-                        loadingProgress.value = 100;
-                        loadingMessage.value = 'Done!';
-                        return true;
-                    }
-                    uiStore.setMainView(targetView === 'feed' ? 'feed' : 'chat');
+                // Fire-and-forget: errors are surfaced by the individual stores
+                // (selectDiscussion notifies on failure), so a rejected promise
+                // must not become an unhandled rejection.
+                void (async () => {
+                    if (currentPath === '/' || currentPath === '') {
+                        let targetView = user.value.first_page;
+                        // Studio landing pages (notes, image, flow, ...) navigate
+                        // straight to their route; the chat/feed family is handled
+                        // by setMainView below.
+                        const studioRoute = landingRouteFor(targetView);
+                        if (studioRoute) {
+                            const { default: router } = await import('../router');
+                            await router.push(studioRoute);
+                            return;
+                        }
+                        uiStore.setMainView(targetView === 'feed' ? 'feed' : 'chat');
 
-                    if (targetView === 'last_discussion') {
-                        const lastId = user.value.last_discussion_id;
-                        if (lastId && discussionsStore.sortedDiscussions.some(d => d.id === lastId)) {
-                            await discussionsStore.selectDiscussion(lastId, null, true);
-                        } else if (discussionsStore.sortedDiscussions.length > 0) {
-                            await discussionsStore.selectDiscussion(discussionsStore.sortedDiscussions[0].id, null, true);
-                        } else {
+                        if (targetView === 'last_discussion') {
+                            const lastId = user.value.last_discussion_id;
+                            if (lastId && discussionsStore.sortedDiscussions.some(d => d.id === lastId)) {
+                                await discussionsStore.selectDiscussion(lastId, null, true);
+                            } else if (discussionsStore.sortedDiscussions.length > 0) {
+                                await discussionsStore.selectDiscussion(discussionsStore.sortedDiscussions[0].id, null, true);
+                            } else {
+                                await discussionsStore.createNewDiscussion();
+                            }
+                        } else if (targetView === 'new_discussion') {
                             await discussionsStore.createNewDiscussion();
                         }
-                    } else if (targetView === 'new_discussion') {
-                        await discussionsStore.createNewDiscussion();
+                    } else {
+                        const lastId = user.value.last_discussion_id;
+                        if (lastId && discussionsStore.discussions[lastId]) {
+                            discussionsStore.currentDiscussionId = lastId;
+                        }
                     }
-                } else {
-                    const lastId = user.value.last_discussion_id;
-                    if (lastId && discussionsStore.discussions[lastId]) {
-                        discussionsStore.currentDiscussionId = lastId;
-                    }
-                }
+                })().catch((hydrationError) => {
+                    console.warn('[auth] Deferred workspace hydration failed:', hydrationError);
+                });
             }
-            loadingProgress.value = 100;
-            loadingMessage.value = 'Done!';
             return true;
         } catch (error) {
             clearAuthData();
@@ -697,7 +738,12 @@ export const useAuthStore = defineStore('auth', () => {
         loadingProgress.value = 0;
         loadingMessage.value = 'Waking up the hamsters...';
 
-        await Promise.all([fetchWelcomeInfo(), fetchSsoClientConfig()]);
+        // Welcome text/logo and the SSO button are cosmetic: their values are
+        // only read by the splash/welcome screen and the SSO button. Awaiting
+        // them held the boot at 0% for up to 4s whenever the single-worker
+        // server was busy, so they are now fired and abandoned - the reactive
+        // refs fill in whenever the responses land.
+        Promise.allSettled([fetchWelcomeInfo(), fetchSsoClientConfig()]).catch(() => {});
 
         loadingProgress.value = 10;
         loadingMessage.value = 'Checking credentials...';

@@ -6,6 +6,7 @@ import { useUiStore } from '../../stores/ui';
 import apiClient from '../../services/api';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 import { groupLandingPages } from '../../utils/landingPages';
+import { capabilityGroups } from '../../utils/capabilityRegistry';
 
 const uiStore = useUiStore();
 
@@ -37,110 +38,48 @@ const modelsByKey = ref({});
 
 const landingGroups = groupLandingPages();
 
-// Boolean capability flags we surface as an editable grid, grouped for clarity.
-const CAPABILITY_GROUPS = [
+// Capability grid derived from the shared registry so the admin user editor
+// stays in lock-step with the chat composer and the Apps Studio companion.
+// The non-chat toggles (profile / reasoning / web / personality-editor flags)
+// are appended as two extra groups because they live outside the chat()
+// capability flag set.
+const ADMIN_EXTRA_GROUPS = [
     {
-        label: 'Chat & Workspace',
-        fields: [
+        label: 'Profile & Reasoning',
+        items: [
             { key: 'chat_active', label: 'Chat Active' },
             { key: 'auto_title', label: 'Auto Title' },
-            { key: 'artefacts_enabled', label: 'Workspace Artefacts' },
-            { key: 'auto_activate_artefacts', label: 'Auto-Activate Files' },
-            { key: 'note_generation_enabled', label: 'AI Notes' },
-            { key: 'inline_widgets_enabled', label: 'Inline Widgets' },
-            { key: 'form_building_enabled', label: 'Interactive Forms' },
-            { key: 'enable_books', label: 'Book Building' },
             { key: 'show_token_counter', label: 'Show Token Counter' },
-            { key: 'compact_workspace_tree', label: 'Compact Workspace Tree' },
-            { key: 'enable_in_message_status', label: 'In-Message Status' },
-        ],
-    },
-    {
-        label: 'Reasoning & Generation',
-        fields: [
             { key: 'reasoning_activation', label: 'Reasoning Activation' },
             { key: 'reasoning_summary', label: 'Reasoning Summary' },
             { key: 'put_thoughts_in_context', label: 'Thoughts in Context' },
             { key: 'fun_mode', label: 'Fun Mode' },
-            { key: 'clean_reasoning_at_save', label: 'Clean Reasoning' },
-            { key: 'verbose', label: 'Verbose Telemetry' },
-            { key: 'debug', label: 'Debug Toolset' },
-            { key: 'debug_export', label: 'Debug Export' },
-            { key: 'herd_mode_enabled', label: 'Herd Mode' },
-            { key: 'orchestrator_mode', label: 'Orchestrator Mode' },
-            { key: 'dynamic_effort', label: 'Dynamic Effort' },
-            { key: 'list_available_models', label: 'Model Discovery' },
-            { key: 'forward_artefact_chunks', label: 'Stream Artefact Chunks' },
-        ],
-    },
-    {
-        label: 'Media',
-        fields: [
-            { key: 'image_generation_enabled', label: 'Image Generation' },
-            { key: 'image_editing_enabled', label: 'Image Editing' },
             { key: 'image_annotation_enabled', label: 'Image Annotation' },
             { key: 'activate_generated_images', label: 'Activate Generated Images' },
-            { key: 'suppress_images', label: 'Suppress Vision' },
-            { key: 'enable_vlm_query', label: 'VLM Query Fallback' },
-            { key: 'enable_generate_video', label: 'Video Generation' },
-            { key: 'enable_edit_video', label: 'Video Editing' },
-            { key: 'enable_generate_music', label: 'Music Generation' },
-            { key: 'enable_edit_music', label: 'Music Editing' },
-            { key: 'enable_synthesize_speech', label: 'Text-to-Speech' },
-        ],
-    },
-    {
-        label: 'Office & Documents',
-        fields: [
             { key: 'office_tools_enabled', label: 'Office Tools' },
-            { key: 'powerpoint_enabled', label: 'PowerPoint' },
-            { key: 'word_enabled', label: 'Word' },
-            { key: 'excel_enabled', label: 'Excel' },
-            { key: 'enable_pdf', label: 'PDF Tools' },
-            { key: 'enable_powerbi', label: 'Power BI' },
-            { key: 'enable_outlook', label: 'Outlook' },
         ],
     },
     {
-        label: 'Memory & RAG',
-        fields: [
-            { key: 'memory_enabled', label: 'Long-Term Memory' },
-            { key: 'auto_memory_enabled', label: 'Auto-Dream Cycle' },
-            { key: 'enable_episodic_memory', label: 'Episodic Memory' },
-            { key: 'enable_deep_memory_pulling', label: 'Deep Memory Pull' },
-            { key: 'prehydrate_rag', label: 'Pre-Hydrate RAG' },
-            { key: 'enable_data_tools', label: 'Data Tools' },
-        ],
-    },
-    {
-        label: 'Skills & Tools',
-        fields: [
-            { key: 'skills_library_enabled', label: 'Skill Auto-Search' },
-            { key: 'skills_building_enabled', label: 'Skill Building' },
-            { key: 'enable_skill_editing', label: 'Skill Editing' },
-            { key: 'enable_skillmaker', label: 'Skill Maker' },
-            { key: 'enable_toolset_editing', label: 'Toolset Editing' },
-            { key: 'enable_toolsmith', label: 'Toolsmith' },
-            { key: 'allow_dynamic_tools', label: 'Dynamic Tools' },
-            { key: 'enable_code_execution', label: 'Code Execution' },
-            { key: 'auto_approve_python', label: 'Auto-Approve Python' },
-            { key: 'enable_computer_use', label: 'Computer Use' },
-            { key: 'personality_skills_editable', label: 'Personality Skills Editable' },
-            { key: 'personality_tools_editable', label: 'Personality Tools Editable' },
-        ],
-    },
-    {
-        label: 'Web & Scheduler',
-        fields: [
+        label: 'Web, Scheduler & Personality Studio',
+        items: [
             { key: 'web_search_enabled', label: 'Web Search' },
             { key: 'web_search_deep_analysis', label: 'Deep Web Analysis' },
             { key: 'street_view_enabled', label: 'Street View' },
             { key: 'google_drive_enabled', label: 'Google Drive' },
             { key: 'google_calendar_enabled', label: 'Google Calendar' },
             { key: 'google_gmail_enabled', label: 'Gmail' },
-            { key: 'scheduler_enabled', label: 'Task Scheduler' },
+            { key: 'personality_skills_editable', label: 'Personality Skills Editable' },
+            { key: 'personality_tools_editable', label: 'Personality Tools Editable' },
         ],
     },
+];
+
+const CAPABILITY_GROUPS = [
+    ...capabilityGroups.map((g) => ({
+        label: g.label,
+        fields: g.items.map((item) => ({ key: item.key, label: item.label })),
+    })),
+    ...ADMIN_EXTRA_GROUPS.map((g) => ({ label: g.label, fields: g.items })),
 ];
 
 // ── Password management state ───────────────────────────────────────────────

@@ -2,7 +2,7 @@
 import json
 import shutil
 from datetime import datetime, timedelta, timezone
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from sqlalchemy.orm import Session, joinedload, aliased, Query as SQLAlchemyQuery
 from sqlalchemy import func, case, literal_column, exists, select
@@ -278,15 +278,12 @@ async def admin_get_all_users(
     filter_online: Optional[bool] = Query(None),
     filter_has_keys: Optional[bool] = Query(None),
     status_filter: Optional[str] = Query(None, description="Filter by user status"),
-    sort_by: str = Query(
-        'username',
-        enum=[
-            'username', 'email', 'last_activity_at', 'created_at',
-            'task_count', 'api_key_count', 'connection_count', 'status',
-            'total_tokens', 'generation_count',
-        ],
-    ),
-    sort_order: str = Query('asc', enum=['asc', 'desc']),
+    sort_by: Literal[
+        'username', 'email', 'last_activity_at', 'created_at',
+        'task_count', 'api_key_count', 'connection_count', 'status',
+        'total_tokens', 'generation_count',
+    ] = Query('username'),
+    sort_order: Literal['asc', 'desc'] = Query('asc'),
     db: Session = Depends(get_db)
 ):
     from backend.db.models.generation_metric import (

@@ -203,22 +203,33 @@ export function useDiscussionExports(state, stores, getActions) {
         }
 
         try {
-            const response = await apiClient.get(`/api/discussions/${idToUse}/export_context`);
+            // Use the dedicated Markdown exporter: `/export_context` returns the
+            // whole rendered system prompt (artefacts, workspace tree, token
+            // annotations - ~340 KB on a long chat), not the conversation the
+            // user expects to paste.
+            const response = await apiClient.get(`/api/discussions/${idToUse}/export_markdown`);
             let markdownContent = response.data;
+            if (markdownContent && typeof markdownContent === 'object') {
+                markdownContent = markdownContent.markdown ?? '';
+            }
             if (typeof markdownContent !== 'string') {
                 markdownContent = JSON.stringify(markdownContent, null, 2);
             }
             if (!markdownContent || !markdownContent.trim()) {
-                throw new Error("Empty context returned from backend");
+                throw new Error("Empty markdown returned from backend");
             }
             await uiStore.copyToClipboard(markdownContent, 'Full discussion copied as Markdown!');
         } catch (error) {
             console.warn("Falling back to active messages for Markdown copy:", error);
             const activeMsgs = messages.value || [];
             if (activeMsgs.length > 0) {
+                const scrubImages = (text) => String(text || '')
+                    .replace(/!\[([^\]]*)\]\(\s*data:image\/[^)\s]+\s*\)/g, (_, alt) => `![${alt || 'image'}](image)`)
+                    .replace(/data:image\/[^\s)"']+/g, '[image]')
+                    .replace(/<img\b[^>]*>/gi, '[image]');
                 const mdParts = activeMsgs
                     .filter(m => m.content && m.sender_type !== 'system')
-                    .map(m => `### ${m.sender_type === 'user' ? (m.sender || 'User') : (m.sender || 'Assistant')}\n\n${m.content}`);
+                    .map(m => `### ${m.sender_type === 'user' ? (m.sender || 'User') : (m.sender || 'Assistant')}\n\n${scrubImages(m.content)}`);
                 const fullMd = mdParts.join('\n\n---\n\n');
                 await uiStore.copyToClipboard(fullMd, 'Full discussion copied as Markdown!');
             } else {

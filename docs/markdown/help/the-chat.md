@@ -31,6 +31,14 @@ You can drop files straight into the composer:
 
 If the selected model has no vision support, the image is attached to the message so you can switch to a vision model and retry.
 
+### AI capabilities
+
+The tune button in the composer opens **Generation Controls**, where the **AI Capabilities** section lets you switch individual engine features on or off for your account — workspace artefacts, memory, RAG pre-hydration, image/video/music/speech generation, Office toolsets, code execution, diagnostics and more.
+
+Capabilities are the *same* list everywhere they appear: the composer, the Apps Studio companion and the administrator's per-user editor all read one shared registry. A capability your administrator locked or pinned appears disabled with an explanatory tooltip.
+
+See **[AI capabilities](/help?topic=capabilities)** for the full flag reference.
+
 ## Message actions
 
 Hover over a message (or tap it on mobile) to reveal its actions:

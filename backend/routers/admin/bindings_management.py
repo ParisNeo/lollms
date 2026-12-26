@@ -3,6 +3,10 @@ import json
 import io
 import base64
 import inspect
+import time
+import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any, Optional, Tuple
 from PIL import Image
 from pydantic import BaseModel
@@ -57,6 +61,31 @@ from backend.session import (
 )
 
 
+# --- Binding-probe hardening ------------------------------------------------
+#
+# `list_binding_models` is a SYNCHRONOUS lollms_client helper that performs
+# network I/O with no timeout of its own (remote Ollama / LM Studio / llama.cpp
+# servers). `asyncio.wait_for` only abandons the await — the worker thread keeps
+# blocking. With 6 `/api/config/*-models` requests arriving at boot and several
+# bindings each, the shared default executor filled up with stuck probes and
+# **no thread was left for FastAPI's sync dependencies** (auth / DB), so every
+# other endpoint hung until the browser's 60 s timeout. See the boot logs where
+# the OPTIONS preflights answer 200 and the GETs never do.
+#
+# Fix: probes run on their own small executor, results are cached for a few
+# seconds, and concurrent callers share one in-flight future.
+_PROBE_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="binding-probe")
+_PROBE_CACHE_TTL_S = 20.0
+_probe_cache: Dict[Tuple[str, str, str], Tuple[float, List[Any]]] = {}
+_probe_inflight: Dict[Tuple[str, str, str], Any] = {}
+_probe_lock = threading.Lock()
+
+
+def _clear_probe_cache() -> None:
+    with _probe_lock:
+        _probe_cache.clear()
+
+
 def invalidate_model_cache(db: Session) -> None:
     """Invalidate the cached list of available models.
 
@@ -84,6 +113,9 @@ def invalidate_model_cache(db: Session) -> None:
         invalidate_capabilities_cache(db)
     except Exception as e:
         trace_exception(e)
+
+    # Model lists are about to change; drop the live probe cache too.
+    _clear_probe_cache()
 
 
 def _purge_user_client_caches(db: Session) -> None:
@@ -1186,38 +1218,84 @@ async def _probe_binding_model_list_safe(binding, mod: str):
     """
     Return the raw live model list for ``binding`` on modality ``mod``.
 
-    Runs the synchronous lollms_client ``list_binding_models`` helper in a
-    worker thread guarded by ``asyncio.wait_for`` so network I/O can never block
-    the event loop. Any failure/timeout degrades to an empty list.
+    Hardened against the event-loop/executor starvation described in the
+    ``_PROBE_EXECUTOR`` comment above:
+
+    * the synchronous ``list_binding_models`` helper runs on a **dedicated**
+      executor (not the shared default pool FastAPI uses for sync dependencies),
+    * the result is cached for ``_PROBE_CACHE_TTL_S``,
+    * concurrent callers for the same binding share a single in-flight future.
+
+    Any failure/timeout still degrades to an empty list (never raises).
     """
     if binding.name == "smart_router" or binding.alias == "smart_router":
         return []
-    try:
-        from lollms_client.lollms_llm_binding import list_binding_models as list_llm_binding_models
 
-        config = binding.config or {}
-        loop = asyncio.get_running_loop()
+    key = (mod, str(getattr(binding, "name", "")), str(getattr(binding, "alias", "")))
+    now = time.monotonic()
+    inflight = None
+    with _probe_lock:
+        cached = _probe_cache.get(key)
+        if cached and cached[0] > now:
+            return list(cached[1])
+        inflight = _probe_inflight.get(key)
+    # Never `await` while holding `_probe_lock`: the lock lives on the event-loop
+    # thread and _run_probe's `finally` needs it — awaiting inside the lock
+    # deadlocks the whole loop (server stops answering every request).
+    if inflight is not None:
+        return await inflight
 
-        if mod == "llm":
-            fn = lambda: list_llm_binding_models(llm_binding_name=binding.name, llm_binding_config=config)
-        elif mod == "tti":
-            from lollms_client.lollms_tti_binding import list_binding_models as list_tti_binding_models
-            fn = lambda: list_tti_binding_models(tti_binding_name=binding.name, tti_binding_config=config)
-        elif mod == "tts":
-            from lollms_client.lollms_tts_binding import list_binding_models as list_tts_binding_models
-            fn = lambda: list_tts_binding_models(tts_binding_name=binding.name, tts_binding_config=config)
-        elif mod == "stt":
-            from lollms_client.lollms_stt_binding import list_binding_models as list_stt_binding_models
-            fn = lambda: list_stt_binding_models(stt_binding_name=binding.name, stt_binding_config=config)
-        else:
+    async def _run_probe() -> List[Any]:
+        try:
+            from lollms_client.lollms_llm_binding import list_binding_models as list_llm_binding_models
+
+            config = binding.config or {}
+            loop = asyncio.get_running_loop()
+
+            if mod == "llm":
+                fn = lambda: list_llm_binding_models(llm_binding_name=binding.name, llm_binding_config=config)
+            elif mod == "tti":
+                from lollms_client.lollms_tti_binding import list_binding_models as list_tti_binding_models
+                fn = lambda: list_tti_binding_models(tti_binding_name=binding.name, tti_binding_config=config)
+            elif mod == "tts":
+                from lollms_client.lollms_tts_binding import list_binding_models as list_tts_binding_models
+                fn = lambda: list_tts_binding_models(tts_binding_name=binding.name, tts_binding_config=config)
+            elif mod == "stt":
+                from lollms_client.lollms_stt_binding import list_binding_models as list_stt_binding_models
+                fn = lambda: list_stt_binding_models(stt_binding_name=binding.name, stt_binding_config=config)
+            else:
+                return []
+
+            raw = await asyncio.wait_for(
+                loop.run_in_executor(_PROBE_EXECUTOR, fn),
+                timeout=_MODEL_PROBE_TIMEOUT_S,
+            )
+            result = raw if isinstance(raw, list) else []
+            with _probe_lock:
+                _probe_cache[key] = (time.monotonic() + _PROBE_CACHE_TTL_S, list(result))
+            return result
+        except Exception:
+            # Cache the empty result briefly too: a dead binding should not be
+            # re-probed by every concurrent request / every page reload.
+            with _probe_lock:
+                _probe_cache[key] = (time.monotonic() + _PROBE_CACHE_TTL_S, [])
             return []
+        finally:
+            with _probe_lock:
+                if _probe_inflight.get(key) is asyncio.current_task():
+                    _probe_inflight.pop(key, None)
 
-        raw = await asyncio.wait_for(
-            loop.run_in_executor(None, fn), timeout=_MODEL_PROBE_TIMEOUT_S
-        )
-        return raw if isinstance(raw, list) else []
-    except Exception:
-        return []
+    probe_task = asyncio.ensure_future(_run_probe())
+    existing = None
+    with _probe_lock:
+        # A concurrent caller may have registered one between our check and now.
+        existing = _probe_inflight.get(key)
+        if existing is None:
+            _probe_inflight[key] = probe_task
+    if existing is not None:
+        probe_task.cancel()
+        return await existing
+    return await probe_task
 
 
 @bindings_management_router.get("/universal-profiles", response_model=Dict[str, Any])
@@ -1276,7 +1354,7 @@ async def get_all_universal_profiles(
                             if service and hasattr(service, 'list_models'):
                                 return service.list_models() or []
                             return []
-                        raw_list = await asyncio.wait_for(loop.run_in_executor(None, _probe_models), timeout=3.0)
+                        raw_list = await asyncio.wait_for(loop.run_in_executor(_PROBE_EXECUTOR, _probe_models), timeout=3.0)
                         for r in raw_list:
                             mid = r if isinstance(r, str) else (r.get("name") or r.get("id") or r.get("model_name"))
                             if mid: raw_models.append(str(mid))
@@ -1878,6 +1956,11 @@ async def get_binding_model_profile_schema(
         desc = {}
 
     fields = _normalize_model_profile_fields(desc) if desc else []
+    # Declared binding/profile commands (normalized by ``binding_command_schema``)
+    # travel with the profile schema so the admin profile editor can offer the
+    # binding's own actions (e.g. ``pull_model``) without hard-coding anything.
+    commands = desc.get("commands", []) if isinstance(desc, dict) else []
+    profile_commands = desc.get("profile_commands", []) if isinstance(desc, dict) else []
     return {
         "binding_id": binding.id,
         "binding_name": binding.name,
@@ -1885,6 +1968,8 @@ async def get_binding_model_profile_schema(
         "modality": mod,
         "fields": fields,
         "count": len(fields),
+        "commands": commands,
+        "profile_commands": profile_commands,
     }
 
 @bindings_management_router.put("/bindings/{binding_id}/alias", response_model=LLMBindingPublicAdmin)

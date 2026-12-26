@@ -1,25 +1,26 @@
 
 <script setup>
-import { ref, computed, onUnmounted, watch } from 'vue';
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useDiscussionsStore } from '../../stores/discussions';
 import { useVoicesStore } from '../../stores/voices';
 import { useUiStore } from '../../stores/ui';
 import { useVoiceTranscription } from '../../composables/useVoiceTranscription';
 import apiClient from '../../services/api';
+import WaitingIndicator from '../chat/WaitingIndicator.vue';
+import VisualizerCompanion from './VisualizerCompanion.vue';
+import WorkspaceFilesPanel from './WorkspaceFilesPanel.vue';
+import { useVisualizerPlayer } from '../../composables/useVisualizerPlayer';
 
 import IconMicrophone from '../../assets/icons/IconMicrophone.vue';
 import IconStopCircle from '../../assets/icons/IconStopCircle.vue';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 import IconArrowUpTray from '../../assets/icons/IconArrowUpTray.vue';
-import IconDocumentText from '../../assets/icons/IconDocumentText.vue';
-import IconArrowDownTray from '../../assets/icons/IconArrowDownTray.vue';
+
 import IconSparkles from '../../assets/icons/IconSparkles.vue';
 import IconPencil from '../../assets/icons/IconPencil.vue';
 import IconCheckCircle from '../../assets/icons/IconCheckCircle.vue';
 import IconCode from '../../assets/icons/IconCode.vue';
-import IconFolder from '../../assets/icons/IconFolder.vue';
-import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconPlayCircle from '../../assets/icons/IconPlayCircle.vue';
 import IconPlus from '../../assets/icons/IconPlus.vue';
 import IconWeb from '../../assets/icons/ui/IconWeb.vue';
@@ -35,12 +36,12 @@ const emit = defineEmits(['project-created']);
 const discussionsStore = useDiscussionsStore();
 const voicesStore = useVoicesStore();
 const uiStore = useUiStore();
-const { activeDiscussionArtefacts, generationInProgress } = storeToRefs(discussionsStore);
+const { activeDiscussionArtefacts, generationInProgress, messages } = storeToRefs(discussionsStore);
 
 // Voice projects are dedicated spaces via /api/voices-studio/projects tagged
 // kind='visualizer'. The LIST is rendered by the studio sidebar; this component
 // only resolves the active project from the prop it is handed.
-const { voiceProjects: projects } = storeToRefs(voicesStore);
+const { voiceProjects: projects, voices } = storeToRefs(voicesStore);
 const activeProjectId = computed(() => props.projectId || null);
 
 const activeProject = computed(() =>
@@ -82,6 +83,19 @@ const syncFocus = ref('Highlight key words in large kinetic typography that pop 
 // initial build brief above) so users can iterate on an existing HTML output.
 const updatePrompt = ref('');
 
+// AI text helper: create text from a prompt (empty) or rewrite existing text.
+const aiTextOpen = ref(false);
+const aiTextInstruction = ref('');
+const aiTextBusy = ref(false);
+const aiTextHadExisting = ref(false);
+const AI_REWRITE_PLACEHOLDER = 'e.g. Make it more dramatic and shorter, keep every key point.';
+const AI_CREATE_PLACEHOLDER = 'e.g. A short story about two chip-making agents who fall in love and train a new model for their wedding.';
+
+// Text-to-speech: synthesize the transcript text with a chosen voice and use
+// the resulting audio as the workflow's source audio.
+const synthVoiceId = ref('');
+const synthBusy = ref(false);
+
 // Conversation / artefact state
 const isSending = ref(false);
 const vizDiscussionId = ref(null);
@@ -89,6 +103,18 @@ const vizDiscussionId = ref(null);
 // Live preview
 const showPreview = ref(false);
 const previewNonce = ref(Date.now());
+const playerIframe = ref(null);
+const { playerOpen, playerUrl, exportBusy, openPlayer, closePlayer, recordVideo, downloadBlob } =
+    useVisualizerPlayer();
+
+// Companion side panel (mirrors the Apps Studio companion overlay).
+const companionOpen = ref(true);
+// Two-step workspace: 'source' (audio import / text→audio) vs. 'workspace'
+// (design brief, preview, refine, material, files).
+const workspaceTab = ref('source');
+// When the user plays a specific HTML file from the workspace list, this title
+// overrides the auto-detected latest HTML artefact for the preview iframe.
+const previewOverrideTitle = ref('');
 
 const VIZ_LANGUAGES = [
     { code: 'auto', name: 'Auto-detect' },
@@ -164,9 +190,7 @@ const latestHtmlArtefact = computed(() => {
     return htmls.sort((a, b) => new Date(b.updated_at || 0) - new Date(a.updated_at || 0));
 });
 
-const previewArtefact = computed(() =>
-    Array.isArray(latestHtmlArtefact.value) ? latestHtmlArtefact.value[0] || null : null
-);
+
 
 // Every artefact in the project (deduped to latest version, newest first).
 const allProjectArtefacts = computed(() => {
@@ -191,6 +215,15 @@ const hasTranscript = computed(() => {
 const hasSource = computed(() => {
     if (sourceMode.value === 'text') return manualText.value.trim().length > 0;
     return !!recordedAudioBlob.value || transcript.value.trim().length > 0 || timedSegments.value.length > 0;
+});
+
+const previewArtefact = computed(() => {
+    if (previewOverrideTitle.value) {
+        const list = Array.isArray(latestHtmlArtefact.value) ? latestHtmlArtefact.value : [];
+        const match = list.find(a => a && a.title === previewOverrideTitle.value);
+        if (match) return match;
+    }
+    return Array.isArray(latestHtmlArtefact.value) ? latestHtmlArtefact.value[0] || null : null;
 });
 
 const previewUrl = computed(() => {
@@ -348,6 +381,57 @@ watch([sourceMode, manualText, visualStyle, library, syncFocus, vizLanguage], sc
 
 // --- Stop an in-flight visualizer build/update ---
 const isGenerating = computed(() => isSending.value || generationInProgress.value);
+
+// Live "the agent is working" feedback. Reuses the chat WaitingIndicator so the
+// visualizer studio reads exactly like the chat when the assistant is building
+// or patching the HTML. Phase/detail are derived from the last assistant
+// message's streamed events when available, else from a generic build detail.
+const ARTEFACT_EVENT_RE = /artefact|document|file/i;
+function classifyPendingOp(evt) {
+    const kind = String(
+        evt?.artefact_op?.kind ?? evt?.artefactOp?.kind ?? evt?.op?.kind ?? evt?.kind ?? ''
+    ).toLowerCase();
+    if (kind.includes('patch') || kind.includes('edit') || kind.includes('update')) return 'patch';
+    if (kind.includes('rewrite') || kind.includes('replace')) return 'rewrite';
+    return 'build';
+}
+const generatingActivity = computed(() => {
+    const list = Array.isArray(messages.value) ? messages.value : [];
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+        const m = list[i];
+        if (!m || m.role === 'user') continue;
+        const events = Array.isArray(m.events) ? m.events : [];
+        for (let j = events.length - 1; j >= 0; j -= 1) {
+            const evt = events[j];
+            const type = String(evt?.type || '').toLowerCase();
+            if (!type) continue;
+            if (type === 'step_end' || type === 'tool_output') continue;
+            if (type === 'tool_call') {
+                const name = evt?.tool_name || evt?.name || '';
+                return { phase: 'tool', detail: name ? `Executing tool: ${name}` : 'Executing a tool…' };
+            }
+            if (type === 'search') return { phase: 'search', detail: 'Searching the web…' };
+            if (type === 'code_exec') return { phase: 'code', detail: 'Running code…' };
+            if (type === 'step_start') {
+                const name = evt?.summary || evt?.name || '';
+                return { phase: 'step', detail: name ? `Working: ${name}` : 'Working on the next step…' };
+            }
+            if (ARTEFACT_EVENT_RE.test(type)) {
+                const op = classifyPendingOp(evt);
+                const title = evt?.artefact_title || evt?.title || evt?.tool_name || '';
+                const suffix = title ? `: ${title}` : '';
+                if (op === 'patch') return { phase: 'patch', detail: `Patching artefact${suffix}` };
+                if (op === 'rewrite') return { phase: 'rewrite', detail: `Rewriting artefact${suffix}` };
+                return { phase: 'build', detail: `Writing artefact${suffix}` };
+            }
+        }
+        // No granular events yet: infer from the streamed content.
+        const raw = String(m.content || '');
+        if (/<artefact\b/i.test(raw)) return { phase: 'build', detail: 'Forging the HTML artefact…' };
+        if (m.isStreaming) return { phase: '', detail: '' };
+    }
+    return { phase: '', detail: '' };
+});
 
 function stopVisualizerGeneration() {
     if (!isGenerating.value) return;
@@ -550,6 +634,9 @@ async function runTranscription() {
     if (timedSegments.value.length > 0) {
         await persistVizArtefacts();
     }
+    if (hasSource.value) {
+        workspaceTab.value = 'workspace';
+    }
     if (transcript.value && timedSegments.value.length <= 1 && transcript.value.length > 40) {
         uiStore.addNotification(
             'The STT engine returned a single un-timed segment. The visualizer will pace the animation from the text instead of exact timestamps.',
@@ -671,8 +758,9 @@ async function sendVisualizerRequest(userInstruction) {
         }
         previewNonce.value = Date.now();
         showPreview.value = hasHtml();
+        workspaceTab.value = 'workspace';
         if (!showPreview.value) {
-            uiStore.addNotification('The visualizer HTML is still generating - check Generated Files shortly.', 'info');
+            uiStore.addNotification('The visualizer HTML is still generating - check Workspace Files shortly.', 'info');
         }
     } catch (e) {
         console.error(e);
@@ -696,6 +784,127 @@ function updateVisualizer() {
     sendVisualizerRequest(`Revise/upgrade the EXISTING HTML visualizer in place per this feedback: "${instruction}". Keep the audio in sync, preserve the current overall look unless the feedback says otherwise, and return the updated single HTML file.`);
 }
 
+function openAiTextModal() {
+    aiTextHadExisting.value = manualText.value.trim().length > 0;
+    aiTextInstruction.value = '';
+    aiTextOpen.value = true;
+}
+
+function closeAiTextModal() {
+    if (aiTextBusy.value) return;
+    aiTextOpen.value = false;
+}
+
+async function runAiText() {
+    const instruction = aiTextInstruction.value.trim();
+    if (!aiTextHadExisting.value && !instruction) {
+        uiStore.addNotification('Describe what text you want to create.', 'warning');
+        return;
+    }
+    if (aiTextBusy.value) return;
+    aiTextBusy.value = true;
+    try {
+        const { data } = await apiClient.post('/api/voices-studio/generate-text', {
+            text: aiTextHadExisting.value ? manualText.value : '',
+            instruction
+        });
+        const result = (data && typeof data.text === 'string') ? data.text.trim() : '';
+        if (!result) {
+            uiStore.addNotification('The model returned no text.', 'warning');
+            return;
+        }
+        manualText.value = result;
+        aiTextOpen.value = false;
+        uiStore.addNotification(
+            aiTextHadExisting.value ? 'Text rewritten by AI.' : 'Text created by AI.',
+            'success'
+        );
+    } catch (e) {
+        console.error('AI text generation failed:', e);
+        const detail = e?.response?.data?.detail;
+        uiStore.addNotification(
+            typeof detail === 'string' && detail ? detail : 'Could not generate text with AI.',
+            'error'
+        );
+    } finally {
+        aiTextBusy.value = false;
+    }
+}
+
+function base64ToBlob(b64, mime = 'audio/wav') {
+    const binary = atob(b64);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
+}
+
+function resolveSynthText() {
+    if (sourceMode.value === 'text') return manualText.value.trim();
+    return (transcript.value || manualText.value || '').trim();
+}
+
+async function synthesizeVoiceAsSource() {
+    if (!activeProjectId.value) {
+        uiStore.addNotification('Create or select a voice project first.', 'warning');
+        return;
+    }
+    const text = resolveSynthText();
+    if (!text) {
+        uiStore.addNotification('Add some text (paste text or transcribe) before synthesizing a voice.', 'warning');
+        return;
+    }
+    if (synthBusy.value) return;
+    synthBusy.value = true;
+    try {
+        const data = await voicesStore.synthesizeSpeech({
+            text,
+            voice_id: synthVoiceId.value || '',
+            language: vizLanguage.value && vizLanguage.value !== 'auto' ? vizLanguage.value : 'en'
+        });
+        const audioB64 = data && data.audio_b64;
+        if (!audioB64) {
+            uiStore.addNotification('Voice synthesis returned no audio.', 'warning');
+            return;
+        }
+        const blob = base64ToBlob(audioB64, 'audio/wav');
+        const file = new File([blob], `${AUDIO_ASSET_BASENAME}.wav`, { type: 'audio/wav' });
+        _handleFileUpload(file);
+        sourceMode.value = 'audio';
+        // Seed the transcript with the exact text that was spoken so the visualizer
+        // has it immediately, then transcribe the synthesized audio to derive the
+        // timing waypoints (start/end per segment) the animation syncs to.
+        transcript.value = text;
+        timedSegments.value = [];
+        uiStore.addNotification('Voice synthesized. Transcribing to get the timing waypoints…', 'info');
+        await runTranscription();
+        uiStore.addNotification('Audio ready - it is now the source for the project.', 'success');
+    } catch (e) {
+        console.error('Voice synthesis failed:', e);
+        const detail = e?.response?.data?.detail;
+        uiStore.addNotification(
+            typeof detail === 'string' && detail ? detail : 'Could not synthesize the voice.',
+            'error'
+        );
+    } finally {
+        synthBusy.value = false;
+    }
+}
+
+/**
+ * Build the serve_html URL for an artefact title/version. The JWT travels as a
+ * query token because iframe + child asset requests cannot send headers.
+ */
+function serveHtmlUrl(title, version = null) {
+    if (!vizDiscussionId.value || !title) return null;
+    const params = new URLSearchParams();
+    params.set('v', String(Date.now()));
+    if (version) params.set('version', String(version));
+    const token = localStorage.getItem('lollms-token');
+    if (token) params.set('token', token);
+    return `/api/discussions/${vizDiscussionId.value}/artefacts/${encodeURIComponent(title)}/serve_html?${params.toString()}`;
+}
+
 function openPreview() {
     if (!previewArtefact.value) {
         uiStore.addNotification('Build the visualizer first.', 'warning');
@@ -703,56 +912,51 @@ function openPreview() {
     }
     previewNonce.value = Date.now();
     showPreview.value = true;
+    // The modal player is how Play reaches the user regardless of which
+    // companion tab is open (the inline preview lives inside a tab).
+    openPlayer(previewUrl.value);
 }
 
-async function downloadArtefact(art) {
-    const discId = vizDiscussionId.value;
-    if (!discId) return;
-    const encoded = encodeURIComponent(art.title);
-    try {
-        const response = await apiClient.get(
-            `/api/discussions/${discId}/artefacts/${encoded}/download`,
-            { responseType: 'blob' }
-        );
-        const blobUrl = URL.createObjectURL(response.data);
-        const link = document.createElement('a');
-        link.href = blobUrl;
-        link.download = art.title;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        URL.revokeObjectURL(blobUrl);
-    } catch (error) {
-        console.error('Artefact download failed:', error);
-        uiStore.addNotification('Failed to download the artefact.', 'error');
+/**
+ * Play a specific HTML file picked from the workspace file list: mark it as the
+ * preview artefact by title and open it in the player modal.
+ */
+function playHtmlFromWorkspace(title) {
+    if (!title || !vizDiscussionId.value) return;
+    previewOverrideTitle.value = title;
+    previewNonce.value = Date.now();
+    showPreview.value = true;
+    openPlayer(serveHtmlUrl(title));
+}
+
+const exportingVideo = ref(false);
+
+/**
+ * Record the running visualizer (canvas + audio) into a downloadable video.
+ * The page keeps driving its own animation clock, so the two stay in sync
+ * without any play button in the exported file.
+ */
+async function exportVideoFromPlayer() {
+    if (exportingVideo.value || exportBusy.value) return;
+    const iframe = playerIframe.value;
+    if (!iframe) {
+        uiStore.addNotification('Open the visualizer first.', 'warning');
+        return;
     }
-}
-
-async function deleteArtefact(art) {
-    const discId = vizDiscussionId.value;
-    if (!discId || !art || !art.title) return;
-    const confirmed = await uiStore.showConfirmation({
-        title: `Delete "${art.title}"?`,
-        message: 'This permanently removes the generated file from the project workspace.',
-        confirmText: 'Delete',
-        danger: true
-    });
-    if (!confirmed?.confirmed && confirmed !== true) return;
-    const encoded = encodeURIComponent(art.title);
+    exportingVideo.value = true;
     try {
-        await apiClient.delete(`/api/discussions/${discId}/artefacts/${encoded}/delete`);
-        if (typeof discussionsStore.fetchArtefacts === 'function') {
-            await discussionsStore.fetchArtefacts(discId);
-        }
-        if (previewArtefact.value && previewArtefact.value.title === art.title) {
-            showPreview.value = false;
-        }
-        uiStore.addNotification(`Deleted "${art.title}".`, 'success');
+        const blob = await recordVideo(iframe);
+        const base = (previewArtefact.value?.title || 'visualizer').replace(/\.[A-Za-z0-9]+$/, '');
+        const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
+        downloadBlob(blob, `${base}.${ext}`);
+        uiStore.addNotification('Video exported.', 'success');
     } catch (e) {
-        console.error('Failed to delete artefact:', e);
-        uiStore.addNotification('Failed to delete the file.', 'error');
+        uiStore.addNotification(e?.message || 'Could not export the video.', 'error');
+    } finally {
+        exportingVideo.value = false;
     }
 }
+
 
 function collectBundlePaths() {
     const paths = [];
@@ -789,6 +993,12 @@ async function downloadBundle() {
 }
 
 
+onMounted(() => {
+    if (Array.isArray(voices.value) && voices.value.length === 0) {
+        voicesStore.fetchVoices();
+    }
+});
+
 onUnmounted(() => {
     if (recordedAudioUrl.value) {
         try { URL.revokeObjectURL(recordedAudioUrl.value); } catch (_) { /* noop */ }
@@ -805,9 +1015,11 @@ watch(() => previewArtefact.value?.updated_at, () => {
 </script>
 
 <template>
-    <div class="p-6 h-full w-full overflow-y-auto custom-scrollbar">
-        <div class="w-full max-w-6xl mx-auto">
-            <div class="w-full space-y-6">
+    <div class="h-full w-full flex min-h-0 bg-gray-50 dark:bg-gray-950">
+        <!-- Left: artefact workspace (Apps Studio split layout) -->
+        <div class="flex-1 min-w-0 p-5 sm:p-6 overflow-y-auto custom-scrollbar">
+            <div class="w-full max-w-6xl mx-auto">
+                <div class="w-full space-y-6">
                     <!-- No project selected -->
                     <div v-if="!activeProject" class="text-center py-10 text-sm text-gray-400 italic">
                         Select or create a voice project in the sidebar to begin.
@@ -815,7 +1027,147 @@ watch(() => previewArtefact.value?.updated_at, () => {
 
                     <!-- ACTIVE PROJECT -->
                     <template v-else>
-                        <div class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-4">
+                        <!-- Studio bar: project title + companion toggle (Apps Studio layout) -->
+                        <div class="flex items-center justify-between gap-3">
+                            <div class="min-w-0">
+                                <h2 class="text-base font-bold text-gray-900 dark:text-white truncate">
+                                    {{ activeProject.title }}
+                                </h2>
+                                <p class="text-[11px] text-gray-500 truncate">Text Visualizer workspace</p>
+                            </div>
+                            <button
+                                type="button"
+                                class="btn btn-secondary btn-xs flex items-center gap-1.5 shrink-0"
+                                :class="companionOpen ? 'ring-2 ring-indigo-400' : ''"
+                                :title="companionOpen ? 'Hide the companion' : 'Show the companion'"
+                                @click="companionOpen = !companionOpen"
+                            >
+                                <IconChatBubbleLeftRight class="w-3.5 h-3.5 text-indigo-500" />
+                                <span>Companion</span>
+                            </button>
+                        </div>
+
+                        <!-- Main area: the artefacts workspace (list + editor/preview) -->
+                        <WorkspaceFilesPanel
+                            :discussion-id="vizDiscussionId"
+                            :files="allProjectArtefacts"
+                            @download-bundle="downloadBundle"
+                            @play-html="playHtmlFromWorkspace"
+                        />
+                        <!-- Visualizer player modal (Play + Export video) -->
+                        <div
+                            v-if="playerOpen"
+                            class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+                            @click.self="closePlayer"
+                        >
+                            <div class="w-full max-w-5xl max-h-[92vh] flex flex-col rounded-2xl overflow-hidden bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 shadow-2xl">
+                                <div class="flex items-center justify-between gap-3 px-4 py-3 border-b border-gray-200 dark:border-gray-800">
+                                    <div class="min-w-0">
+                                        <h3 class="text-sm font-bold text-gray-900 dark:text-white truncate">
+                                            {{ previewArtefact?.title || 'Visualizer' }}
+                                        </h3>
+                                        <p class="text-[11px] text-gray-500">Playing with its synced audio</p>
+                                    </div>
+                                    <div class="flex items-center gap-2 shrink-0">
+                                        <button
+                                            type="button"
+                                            class="btn btn-secondary btn-xs flex items-center gap-1.5"
+                                            @click="playerUrl = serveHtmlUrl(previewArtefact?.title, previewArtefact?.version)"
+                                            title="Restart from the beginning"
+                                        >
+                                            <IconPlayCircle class="w-3.5 h-3.5" /> Restart
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="btn btn-primary btn-xs flex items-center gap-1.5"
+                                            :disabled="exportingVideo || exportBusy"
+                                            @click="exportVideoFromPlayer"
+                                            title="Record the animation with its audio into a video file"
+                                        >
+                                            <IconAnimateSpin v-if="exportingVideo || exportBusy" class="w-3.5 h-3.5 animate-spin" />
+                                            <IconArrowDownTray v-else class="w-3.5 h-3.5" />
+                                            <span>{{ exportingVideo || exportBusy ? 'Recording…' : 'Export Video' }}</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800"
+                                            title="Close player"
+                                            @click="closePlayer"
+                                        ><IconStopCircle class="w-5 h-5" /></button>
+                                    </div>
+                                </div>
+                                <iframe
+                                    v-if="playerUrl"
+                                    ref="playerIframe"
+                                    :key="playerUrl"
+                                    :src="playerUrl"
+                                    class="w-full flex-1 bg-black"
+                                    style="min-height: 560px; border: 0;"
+                                    title="Visualizer player"
+                                    allow="autoplay; fullscreen"
+                                ></iframe>
+                            </div>
+                        </div>
+
+                        <!-- AI text create/rewrite modal -->
+                        <div v-if="aiTextOpen" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" @click.self="closeAiTextModal">
+                            <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-2xl border border-gray-200 dark:border-gray-700 w-full max-w-lg p-6 space-y-4">
+                                <div class="flex items-start justify-between gap-3">
+                                    <div>
+                                        <h3 class="text-base font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                                            <IconSparkles class="w-5 h-5 text-indigo-500" />
+                                            {{ aiTextHadExisting ? 'Rewrite Text with AI' : 'Write Text with AI' }}
+                                        </h3>
+                                        <p class="text-xs text-gray-500 mt-1">
+                                            {{ aiTextHadExisting
+                                                ? 'Describe how you want the existing text changed. It will be replaced with the AI result.'
+                                                : 'Describe what the text should be about. The AI will write it for you.' }}
+                                        </p>
+                                    </div>
+                                    <button @click="closeAiTextModal" type="button" class="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700" title="Close">
+                                        <IconStopCircle class="w-5 h-5" />
+                                    </button>
+                                </div>
+                                <textarea
+                                    v-model="aiTextInstruction"
+                                    rows="4"
+                                    class="w-full p-3 bg-gray-50 dark:bg-gray-900 rounded-xl border dark:border-gray-700 text-sm resize-y"
+                                    :placeholder="aiTextHadExisting ? AI_REWRITE_PLACEHOLDER : AI_CREATE_PLACEHOLDER"
+                                    @keydown.enter.exact.prevent="runAiText"
+                                ></textarea>
+                                <div class="flex justify-end gap-2">
+                                    <button @click="closeAiTextModal" type="button" class="btn btn-secondary px-4 py-2 rounded-xl" :disabled="aiTextBusy">Cancel</button>
+                                    <button
+                                        @click="runAiText"
+                                        type="button"
+                                        class="btn btn-primary px-5 py-2 rounded-xl shadow-lg flex items-center gap-2"
+                                        :disabled="aiTextBusy || (!aiTextHadExisting && !aiTextInstruction.trim())"
+                                    >
+                                        <IconAnimateSpin v-if="aiTextBusy" class="w-4 h-4 animate-spin" />
+                                        <IconSparkles v-else class="w-4 h-4" />
+                                        <span>{{ aiTextBusy ? 'Generating…' : (aiTextHadExisting ? 'Rewrite' : 'Create') }}</span>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </template>
+                </div>
+            </div>
+        </div>
+
+        <!-- Right: docked companion column (same layout as Apps Studio) -->
+        <div
+            v-if="activeProject && companionOpen"
+            class="w-[440px] shrink-0 h-full min-h-0"
+        >
+            <VisualizerCompanion
+                :open="companionOpen"
+                :discussion-id="vizDiscussionId"
+                :project-title="activeProject?.title || ''"
+                @update:open="companionOpen = $event"
+            >
+                            <template #tab-build>
+                        <div class="bg-white dark:bg-gray-800 p-4 rounded-2xl border border-gray-200 dark:border-gray-700 space-y-4">
                             <div class="flex items-center justify-between border-b dark:border-gray-700 pb-3 gap-4 flex-wrap">
                                 <div class="flex items-center gap-2">
                                     <span class="text-[10px] font-black uppercase tracking-widest text-indigo-500">Project</span>
@@ -826,6 +1178,7 @@ watch(() => previewArtefact.value?.updated_at, () => {
                                     <select v-model="vizLanguage" class="input-field !text-xs max-w-[170px]">
                                         <option v-for="lang in VIZ_LANGUAGES" :key="lang.code" :value="lang.code">{{ lang.name }}</option>
                                     </select>
+
                                 </div>
                             </div>
 
@@ -854,6 +1207,31 @@ watch(() => previewArtefact.value?.updated_at, () => {
                                             <input type="file" @change="handleFileUpload" class="hidden" accept="audio/*,.wav,.mp3,.ogg,.m4a">
                                         </label>
                                     </div>
+                                </div>
+
+                                <!-- Synthesize a voice from text and use it as the source audio -->
+                                <div class="p-4 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700 space-y-2">
+                                    <span class="text-xs font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5">
+                                        <IconSparkles class="w-3.5 h-3.5 text-indigo-500" /> Synthesize Voice
+                                    </span>
+                                    <div class="flex flex-col sm:flex-row gap-2">
+                                        <select v-model="synthVoiceId" class="input-field !text-xs flex-1 min-w-0" :disabled="synthBusy">
+                                            <option value="">Active voice (default)</option>
+                                            <option v-for="v in voices" :key="v.id" :value="v.id">{{ v.alias }}</option>
+                                        </select>
+                                        <button
+                                            @click="synthesizeVoiceAsSource"
+                                            type="button"
+                                            class="btn btn-primary btn-sm py-2.5 px-4 flex items-center justify-center gap-2 shrink-0"
+                                            :disabled="synthBusy || isTranscribing || !resolveSynthText()"
+                                            title="Synthesize the current text with the chosen voice and use it as the source audio"
+                                        >
+                                            <IconAnimateSpin v-if="synthBusy" class="w-4 h-4 animate-spin" />
+                                            <IconSparkles v-else class="w-4 h-4" />
+                                            <span>{{ synthBusy ? 'Synthesizing…' : 'Synthesize Audio' }}</span>
+                                        </button>
+                                    </div>
+                                    <p class="text-[10px] text-gray-400">Uses the text above (paste text or transcribed) and the selected voice. The synthesized audio becomes the project's source audio for the rest of the workflow.</p>
                                 </div>
 
                                 <div v-if="recordedAudioUrl" class="p-3 bg-gray-50 dark:bg-gray-900/50 rounded-xl border dark:border-gray-700 space-y-1">
@@ -905,28 +1283,46 @@ watch(() => previewArtefact.value?.updated_at, () => {
 
                             <!-- Text input -->
                             <div v-else class="space-y-2">
-                                <label class="text-xs font-black uppercase tracking-widest text-gray-400">Text to Visualize</label>
+                                <div class="flex items-center justify-between gap-2">
+                                    <label class="text-xs font-black uppercase tracking-widest text-gray-400">Text to Visualize</label>
+                                    <button
+                                        @click="openAiTextModal"
+                                        type="button"
+                                        class="btn btn-secondary btn-xs flex items-center gap-1.5"
+                                        title="Rewrite this text with AI, or create text from a prompt if empty"
+                                    >
+                                        <IconSparkles class="w-3.5 h-3.5 text-indigo-500" />
+                                        <span>{{ manualText.trim() ? 'Rewrite with AI' : 'Write with AI' }}</span>
+                                    </button>
+                                </div>
                                 <textarea v-model="manualText" rows="8" class="w-full p-4 bg-gray-50 dark:bg-gray-900 rounded-xl border dark:border-gray-700 text-sm leading-relaxed resize-y" placeholder="Paste the text you want to visualize. Without timestamps the animation will be paced evenly across the text."></textarea>
+
+                                <!-- Generate audio from the pasted text (TTS), then transcribe for waypoints -->
+                                <div class="p-4 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700 space-y-2">
+                                    <span class="text-xs font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5">
+                                        <IconSparkles class="w-3.5 h-3.5 text-indigo-500" /> Generate Audio from Text
+                                    </span>
+                                    <div class="flex flex-col sm:flex-row gap-2">
+                                        <select v-model="synthVoiceId" class="input-field !text-xs flex-1 min-w-0" :disabled="synthBusy || isTranscribing">
+                                            <option value="">Active voice (default)</option>
+                                            <option v-for="v in voices" :key="v.id" :value="v.id">{{ v.alias }}</option>
+                                        </select>
+                                        <button
+                                            @click="synthesizeVoiceAsSource"
+                                            type="button"
+                                            class="btn btn-primary btn-sm py-2.5 px-4 flex items-center justify-center gap-2 shrink-0"
+                                            :disabled="synthBusy || isTranscribing || !manualText.trim()"
+                                            title="Synthesize this text with the chosen voice, then transcribe it to get the timing waypoints"
+                                        >
+                                            <IconAnimateSpin v-if="synthBusy || isTranscribing" class="w-4 h-4 animate-spin" />
+                                            <IconSparkles v-else class="w-4 h-4" />
+                                            <span>{{ synthBusy ? 'Synthesizing…' : (isTranscribing ? 'Transcribing…' : 'Generate Audio from Text') }}</span>
+                                        </button>
+                                    </div>
+                                    <p class="text-[10px] text-gray-400">An audio track is required for this studio: the text is spoken with the selected voice, then transcribed to obtain per-word timing waypoints. The synthesized audio becomes the project's source audio.</p>
+                                </div>
                             </div>
                         </div>
-
-                        <!-- Timed transcript -->
-                        <div v-if="sourceMode === 'audio' && hasSource" class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-3">
-                            <div class="flex items-center justify-between">
-                                <span class="text-xs font-black uppercase tracking-widest text-primary flex items-center gap-2">
-                                    <IconPencil class="w-4 h-4" /> Timed Transcript
-                                </span>
-                                <span class="text-[10px] text-gray-400">{{ timedSegments.length }} segment(s) · editable</span>
-                            </div>
-                            <textarea v-model="transcript" rows="10" class="w-full p-4 bg-gray-50 dark:bg-gray-900 rounded-xl border dark:border-gray-700 text-sm leading-relaxed resize-y" placeholder="Editable transcript…"></textarea>
-                            <details v-if="timedSegments.length" class="text-[11px]">
-                                <summary class="cursor-pointer font-bold text-gray-500">Show timing segments</summary>
-                                <ul class="mt-2 space-y-0.5 font-mono text-gray-600 dark:text-gray-400 max-h-40 overflow-y-auto custom-scrollbar">
-                                    <li v-for="(seg, i) in timedSegments" :key="i">[{{ formatTimestamp(seg.start) }} - {{ seg.end != null ? formatTimestamp(seg.end) : '…' }}] {{ seg.text }}</li>
-                                </ul>
-                            </details>
-                        </div>
-
                         <!-- Design brief & generation -->
                         <div v-if="hasSource" class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-4">
                             <div class="border-b dark:border-gray-700 pb-3">
@@ -954,6 +1350,12 @@ watch(() => previewArtefact.value?.updated_at, () => {
                                 <textarea v-model="syncFocus" rows="2" class="input-field w-full text-xs resize-none" placeholder="e.g. Each spoken word scales up and fades as said; a waveform pulses to the beat."></textarea>
                             </div>
 
+                            <WaitingIndicator
+                                v-if="isGenerating"
+                                :detail="generatingActivity.detail"
+                                :phase="generatingActivity.phase"
+                            />
+
                             <div class="flex justify-end gap-2">
                                 <button
                                     v-if="isGenerating"
@@ -970,17 +1372,48 @@ watch(() => previewArtefact.value?.updated_at, () => {
                                 </button>
                             </div>
                         </div>
+                        <!-- Timed transcript -->
+                        <div v-if="sourceMode === 'audio' && hasSource" class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-3">
+                            <div class="flex items-center justify-between">
+                                <span class="text-xs font-black uppercase tracking-widest text-primary flex items-center gap-2">
+                                    <IconPencil class="w-4 h-4" /> Timed Transcript
+                                </span>
+                                <span class="text-[10px] text-gray-400">{{ timedSegments.length }} segment(s) · editable</span>
+                            </div>
+                            <textarea v-model="transcript" rows="10" class="w-full p-4 bg-gray-50 dark:bg-gray-900 rounded-xl border dark:border-gray-700 text-sm leading-relaxed resize-y" placeholder="Editable transcript…"></textarea>
+                            <details v-if="timedSegments.length" class="text-[11px]">
+                                <summary class="cursor-pointer font-bold text-gray-500">Show timing segments</summary>
+                                <ul class="mt-2 space-y-0.5 font-mono text-gray-600 dark:text-gray-400 max-h-40 overflow-y-auto custom-scrollbar">
+                                    <li v-for="(seg, i) in timedSegments" :key="i">[{{ formatTimestamp(seg.start) }} - {{ seg.end != null ? formatTimestamp(seg.end) : '…' }}] {{ seg.text }}</li>
+                                </ul>
+                            </details>
+                        </div>
+                            </template>
 
+                            <template #tab-preview>
                         <!-- Live preview player -->
                         <div v-if="previewArtefact" class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-3">
                             <div class="flex items-center justify-between">
                                 <span class="text-xs font-black uppercase tracking-widest text-gray-400 flex items-center gap-2">
                                     <IconPlayCircle class="w-4 h-4 text-emerald-500" /> Live Preview
                                 </span>
-                                <button @click="openPreview" class="btn btn-primary btn-xs flex items-center gap-1.5">
-                                    <IconPlayCircle class="w-3.5 h-3.5" />
-                                    <span>{{ showPreview ? 'Reload Preview' : 'Play Visualizer' }}</span>
-                                </button>
+                                <div class="flex items-center gap-1.5">
+                                    <button
+                                        v-if="previewArtefact"
+                                        @click="openPlayer(previewUrl)"
+                                        class="btn btn-secondary btn-xs flex items-center gap-1.5"
+                                        :disabled="exportingVideo || exportBusy"
+                                        title="Record the animation and its audio into a video file"
+                                    >
+                                        <IconAnimateSpin v-if="exportingVideo || exportBusy" class="w-3.5 h-3.5 animate-spin" />
+                                        <IconArrowDownTray v-else class="w-3.5 h-3.5" />
+                                        <span>{{ exportingVideo || exportBusy ? 'Recording…' : 'Export Video' }}</span>
+                                    </button>
+                                    <button @click="openPreview" class="btn btn-primary btn-xs flex items-center gap-1.5">
+                                        <IconPlayCircle class="w-3.5 h-3.5" />
+                                        <span>Play Visualizer</span>
+                                    </button>
+                                </div>
                             </div>
                             <div v-if="showPreview && previewUrl" class="rounded-2xl overflow-hidden border dark:border-gray-700 bg-black">
                                 <iframe
@@ -996,7 +1429,6 @@ watch(() => previewArtefact.value?.updated_at, () => {
                                 Click <strong>Play Visualizer</strong> to run the generated HTML with its synced audio in place.
                             </p>
                         </div>
-
                         <!-- Refine / update the existing visualizer -->
                         <div v-if="previewArtefact" class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-3">
                             <div class="border-b dark:border-gray-700 pb-3">
@@ -1005,6 +1437,12 @@ watch(() => previewArtefact.value?.updated_at, () => {
                                 </h3>
                                 <p class="text-xs text-gray-500">Describe what to change in the generated visualizer. The assistant updates the existing HTML in place, keeping the audio in sync.</p>
                             </div>
+                            <WaitingIndicator
+                                v-if="isGenerating"
+                                :detail="generatingActivity.detail || 'Updating the visualizer…'"
+                                :phase="generatingActivity.phase"
+                            />
+
                             <div class="flex items-end gap-2">
                                 <textarea
                                     v-model="updatePrompt"
@@ -1033,7 +1471,9 @@ watch(() => previewArtefact.value?.updated_at, () => {
                                 </button>
                             </div>
                         </div>
+                            </template>
 
+                            <template #tab-material>
                         <!-- Add more material to the backing discussion -->
                         <div class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-3">
                             <div class="border-b dark:border-gray-700 pb-3">
@@ -1059,34 +1499,8 @@ watch(() => previewArtefact.value?.updated_at, () => {
                             </div>
                             <input ref="materialFileInput" type="file" multiple class="hidden" @change="handleMaterialFiles" accept=".pdf,.docx,.doc,.txt,.md,.csv,.json,.html,.xml,.py,.js,.ts,.css,image/*">
                         </div>
-
-                        <!-- Generated artefacts + downloads -->
-                        <div v-if="allProjectArtefacts.length" class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-3">
-                            <div class="flex items-center justify-between">
-                                <span class="text-xs font-black uppercase tracking-widest text-gray-400">Generated Files</span>
-                                <button @click="downloadBundle" class="btn btn-primary btn-xs flex items-center gap-1.5">
-                                    <IconFolder class="w-3.5 h-3.5" /> Download Bundle (.lab)
-                                </button>
-                            </div>
-                            <ul class="divide-y dark:divide-gray-700">
-                                <li v-for="art in allProjectArtefacts" :key="art.title + art.version" class="py-2 flex items-center justify-between gap-3">
-                                    <span class="text-xs font-mono text-gray-700 dark:text-gray-300 truncate flex items-center gap-2">
-                                        <IconDocumentText class="w-4 h-4 text-emerald-500 shrink-0" />
-                                        {{ art.title }}
-                                    </span>
-                                    <div class="flex items-center gap-1.5 shrink-0">
-                                        <button @click="downloadArtefact(art)" class="btn btn-secondary btn-xs flex items-center gap-1.5">
-                                            <IconArrowDownTray class="w-3.5 h-3.5" /> Download
-                                        </button>
-                                        <button @click="deleteArtefact(art)" class="p-1.5 rounded-lg text-red-500 hover:bg-red-100 dark:hover:bg-red-900/50" title="Delete this file">
-                                            <IconTrash class="w-3.5 h-3.5" />
-                                        </button>
-                                    </div>
-                                </li>
-                            </ul>
-                        </div>
-                    </template>
-            </div><!-- /work area -->
-        </div>
+                            </template>
+                        </VisualizerCompanion>
+        </div><!-- /docked companion -->
     </div>
 </template>

@@ -94,6 +94,12 @@ const MEDIA_TONES = {
     schedule_task: 'plan',
     youtube: 'widget',
     youtube_video: 'widget',
+    synthesize_speech: 'audio',
+    generate_speech: 'audio',
+    generate_video: 'video',
+    edit_video: 'video',
+    generate_music: 'audio',
+    edit_music: 'audio',
 };
 
 /**
@@ -339,7 +345,9 @@ const BLOCK_DEFINITIONS = [
     },
     {
         // Media / task / embed tags that carry an inline payload.
-        pattern: /<(annotate|generate_image|edit_image|generate_slides|street_view|schedule_task|youtube|youtube_video)\b([^>]*)>([\s\S]*?)(?:<\/\1>|$)/i,
+        // `generate_speech` is the alias models emit for the canonical
+        // `synthesize_speech`; both collapse into one media card.
+        pattern: /<(annotate|generate_image|edit_image|generate_slides|street_view|schedule_task|youtube|youtube_video|synthesize_speech|generate_speech|generate_video|edit_video|generate_music|edit_music)\b([^>]*)>([\s\S]*?)(?:<\/\1>|$)/i,
         build: (match) => {
             const tagName = String(match[1]).toLowerCase();
             const attrs = parseTagAttributes(match[2]);

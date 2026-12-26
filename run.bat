@@ -164,8 +164,18 @@ set PYTHONPATH=.
 set PYTHONUNBUFFERED=1
 
 python main.py %*
+set EXIT_CODE=%ERRORLEVEL%
 
-echo [INFO] Application exited. Restarting in 2 seconds...
+:: Exit code 3 = main.py detected another live instance on the port and exited
+:: on purpose. Do NOT respawn (that would spin a "Restarting in 2 seconds..."
+:: loop forever). Tell the user and stop.
+if "%EXIT_CODE%"=="3" (
+    echo [INFO] Another LoLLMs instance is already running. This launcher will stop.
+    pause
+    exit /b 0
+)
+
+echo [INFO] Application exited ^(code %EXIT_CODE%^). Restarting in 2 seconds...
 timeout /t 2 /nobreak >nul
 goto MainLoop
 

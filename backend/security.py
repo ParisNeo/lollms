@@ -228,6 +228,21 @@ def safe_requests_get(
 
         return resp
 
+_SCRIPT_BLOCK_RE = re.compile(r'<script[^>]*>.*?</script>', flags=re.DOTALL | re.IGNORECASE)
+_DANGEROUS_HREF_RE = re.compile(r'href\s*=\s*["\']?\s*(?:javascript|vbscript|data):[^"\'>\s]*', flags=re.IGNORECASE)
+_DANGEROUS_MD_LINK_RE = re.compile(r'\[(.*?)\]\(\s*(?:javascript|vbscript|data):[^\)]*\)', flags=re.IGNORECASE)
+
+# Reusable cleaner: `bleach.clean` builds a fresh Cleaner (and html5lib parser
+# configuration) on every call, which dominates the cost when sanitizing many
+# feed/DM messages. The configuration here mirrors the previous call exactly.
+_CONTENT_CLEANER = bleach.Cleaner(
+    tags=ALLOWED_TAGS,
+    attributes=ALLOWED_ATTRS,
+    protocols=['http', 'https', 'mailto'],
+    strip=True,
+)
+
+
 def sanitize_content(content: str) -> str:
     """
     Sanitizes user input to prevent XSS while allowing basic formatting.
@@ -237,15 +252,15 @@ def sanitize_content(content: str) -> str:
         return content
 
     # Remove script blocks entirely including their content
-    content = re.sub(r'<script[^>]*>.*?</script>', '', content, flags=re.DOTALL | re.IGNORECASE)
+    content = _SCRIPT_BLOCK_RE.sub('', content)
 
     # Neutralize dangerous javascript: and pseudo-protocols in links/markdown
-    content = re.sub(r'href\s*=\s*["\']?\s*(?:javascript|vbscript|data):[^"\'>\s]*', 'href="#"', content, flags=re.IGNORECASE)
-    content = re.sub(r'\[(.*?)\]\(\s*(?:javascript|vbscript|data):[^\)]*\)', r'[\1](#)', content, flags=re.IGNORECASE)
+    content = _DANGEROUS_HREF_RE.sub('href="#"', content)
+    content = _DANGEROUS_MD_LINK_RE.sub(r'[\1](#)', content)
 
     # bleach.clean will strip or escape tags not in ALLOWED_TAGS
     # and strip attributes not in ALLOWED_ATTRS.
-    return bleach.clean(content, tags=ALLOWED_TAGS, attributes=ALLOWED_ATTRS, protocols=['http', 'https', 'mailto'], strip=True)
+    return _CONTENT_CLEANER.clean(content)
 
 def verify_custom_node_code(code: str, lollms_client: Optional[Any] = None) -> Tuple[bool, str]:
     """

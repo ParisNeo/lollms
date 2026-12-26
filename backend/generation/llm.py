@@ -1550,6 +1550,7 @@ def build_llm_generation_router(router: APIRouter):
         # the running console at all — turning it off removes the tools instead
         # of merely hiding them from the prompt.
         _app_companion_caps = {}
+        _is_voice_project = (discussion_obj.metadata or {}).get('voice_project_kind') in ('visualizer', 'meeting')
         if (discussion_obj.metadata or {}).get('app_project_kind') == 'app':
             try:
                 from backend.routers.apps_studio_templates import read_companion as _read_companion_caps
@@ -1562,31 +1563,32 @@ def build_llm_generation_router(router: APIRouter):
             # the same way the composer controls a normal discussion. Applied on
             # the in-memory user object (never committed) so a companion setting
             # can never leak into the user's other chats.
-            _COMPANION_FLAG_OVERRIDES = {
-                "artefacts_enabled", "auto_activate_artefacts", "note_generation_enabled",
-                "inline_widgets_enabled", "form_building_enabled", "enable_books",
-                "skills_building_enabled", "skills_library_enabled", "enable_skill_editing",
-                "enable_skillmaker", "memory_enabled", "auto_memory_enabled",
-                "enable_episodic_memory", "enable_deep_memory_pulling", "prehydrate_rag",
-                "enable_data_tools", "image_generation_enabled", "image_editing_enabled",
-                "powerpoint_enabled", "word_enabled", "excel_enabled", "enable_pdf",
-                "enable_powerbi", "enable_outlook", "enable_generate_video",
-                "enable_edit_video", "enable_generate_music", "enable_edit_music",
-                "enable_synthesize_speech", "suppress_images", "enable_vlm_query",
-                "enable_computer_use", "enable_code_execution", "auto_approve_python",
-                "allow_dynamic_tools", "enable_toolset_editing", "enable_toolsmith",
-                "compact_workspace_tree", "orchestrator_mode", "dynamic_effort",
-                "list_available_models", "forward_artefact_chunks",
-                "enable_in_message_status", "clean_reasoning_at_save", "verbose",
-                "debug", "debug_export", "herd_mode_enabled", "scheduler_enabled",
-                "street_view_enabled",
-            }
+            # Derive the override set from the single-source capability registry
+            # (backend/capability_registry.py) so the companion overrides exactly
+            # the flags the chat composer and admin surfaces expose.
+            from backend.capability_registry import CAPABILITY_FLAGS as _CAP_FLAGS
+            _COMPANION_FLAG_OVERRIDES = {flag["key"] for flag in _CAP_FLAGS}
             for _flag_key in _COMPANION_FLAG_OVERRIDES:
                 if _flag_key in _app_companion_caps:
                     try:
                         setattr(owner_db_user, _flag_key, bool(_app_companion_caps[_flag_key]))
                     except Exception:
                         pass
+
+        # Voice Studio companions are spoken-first: their audio capabilities stay
+        # ON for every voice-project turn, regardless of the user's global flags
+        # (the voice workspace cannot work without speech synthesis/transcription).
+        if _is_voice_project:
+            try:
+                from backend.routers.voices_studio import VOICE_COMPANION_AUDIO_CAPABILITIES
+
+                for _flag_key in VOICE_COMPANION_AUDIO_CAPABILITIES:
+                    try:
+                        setattr(owner_db_user, _flag_key, True)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
 
         if (discussion_obj.metadata or {}).get('app_project_kind') == 'app':
             from backend.routers.apps_studio_console import describe_for_agent
@@ -1867,6 +1869,11 @@ def build_llm_generation_router(router: APIRouter):
                     except (TypeError, ValueError):
                         delay = 0.0
                     delay = max(0.0, min(delay, 15.0))
+                    # When we just asked the preview to reload, always give the
+                    # browser a moment to re-fetch and paint the document — a zero
+                    # delay raced the reload and produced a blank capture (FAILED).
+                    if reload_preview and delay < 0.8:
+                        delay = 0.8
                     if delay:
                         import time as _time
                         _time.sleep(delay)
@@ -3746,6 +3753,16 @@ def build_llm_generation_router(router: APIRouter):
                         chat_extra_kwargs["chat_template_kwargs"] = {"thinking": False}
                         chat_extra_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
 
+                    # Admin-only model-profile management tools: let an administrator
+                    # drive profiles and run declared binding commands from chat.
+                    # The factory returns {} for non-admins, so this is a no-op there.
+                    try:
+                        from backend.generation.model_profile_tools import build_model_profile_tools
+
+                        agentic_tools.update(build_model_profile_tools(db, owner_db_user))
+                    except Exception as _mp_err:
+                        ASCIIColors.warning(f"[model_profile_tools] unavailable: {_mp_err}")
+
                     result = {}
                     try:
                         result = discussion_obj.chat(
@@ -3764,7 +3781,7 @@ def build_llm_generation_router(router: APIRouter):
 
                             max_nb_rounds=effective_max_rounds,
                             add_user_message=False,
-                            tools=agentic_tools,
+
                             enable_image_generation=owner_db_user.image_generation_enabled,
                             enable_image_editing=owner_db_user.image_editing_enabled,
                             auto_activate_artefacts=owner_db_user.auto_activate_artefacts,
@@ -3780,6 +3797,7 @@ def build_llm_generation_router(router: APIRouter):
                             enable_powerpoint=owner_db_user.powerpoint_enabled,
                             enable_word=owner_db_user.word_enabled,
                             enable_excel=owner_db_user.excel_enabled,
+                            enable_pptx_builder=owner_db_user.enable_pptx_builder,
                             enable_powerbi=owner_db_user.enable_powerbi,
                             enable_outlook=owner_db_user.enable_outlook,
                             
@@ -3801,7 +3819,6 @@ def build_llm_generation_router(router: APIRouter):
 
                             # Code / tools (security-sensitive — gated with confirm handler where relevant)
                             enable_code_execution=owner_db_user.enable_code_execution,
-                            auto_approve_python=owner_db_user.auto_approve_python,
                             allow_dynamic_tools=owner_db_user.allow_dynamic_tools,
                             enable_vlm_query=owner_db_user.enable_vlm_query,
                             enable_computer_use=owner_db_user.enable_computer_use,
@@ -3817,6 +3834,7 @@ def build_llm_generation_router(router: APIRouter):
                             enable_generate_music=owner_db_user.enable_generate_music,
                             enable_edit_music=owner_db_user.enable_edit_music,
                             enable_synthesize_speech=owner_db_user.enable_synthesize_speech,
+                            enable_stt=owner_db_user.enable_stt,
 
                             # Vision. `suppress_images` is the user's preference for
                             # CONVERSATION images; on an app project it must not

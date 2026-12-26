@@ -37,6 +37,7 @@ export const capabilityFlags = [
     { key: 'powerpoint_enabled',         label: 'PowerPoint',           emoji: '📊', group: 'office', description: 'Generate .pptx presentation slides when needed.' },
     { key: 'word_enabled',               label: 'Word',                 emoji: '📄', group: 'office', description: 'Generate .docx Word documents when needed.' },
     { key: 'excel_enabled',              label: 'Excel',                emoji: '📈', group: 'office', description: 'Generate .xlsx Excel spreadsheets when needed.' },
+    { key: 'enable_pptx_builder',        label: 'PPTX Builder',         emoji: '📽️', group: 'office', description: 'Mount the pptx_builder toolset (build/edit/read decks via sandboxed recipe code).' },
     { key: 'enable_pdf',                 label: 'PDF Tools',            emoji: '📕', group: 'office', description: 'Read/inspect/annotate PDFs (auto-mounts if a PDF is present).' },
     { key: 'enable_powerbi',             label: 'Power BI',             emoji: '📉', group: 'office', description: 'Build/edit/read Power BI semantic models (.bim/.tmdl/.pbip) with DAX measures (auto-mounts if such a file is present).' },
     { key: 'enable_outlook',             label: 'Outlook',              emoji: '✉️', group: 'office', description: 'Compose/read Outlook items — .eml emails, .ics invites, .vcf contacts (auto-mounts if such a file is present).' },
@@ -47,6 +48,7 @@ export const capabilityFlags = [
     { key: 'enable_generate_music',      label: 'Music Generation',     emoji: '🎵', group: 'media', description: '<generate_music> via TTM binding.' },
     { key: 'enable_edit_music',          label: 'Music Editing',        emoji: '🎼', group: 'media', description: '<edit_music> via TTM binding.' },
     { key: 'enable_synthesize_speech',   label: 'Text-to-Speech',       emoji: '🔊', group: 'media', description: '<synthesize_speech> via TTS binding.' },
+    { key: 'enable_stt',                 label: 'Speech-to-Text',       emoji: '🎤', group: 'media', description: '<speech_to_text> via STT binding (transcribe / diarize audio).' },
 
     // Vision
     { key: 'suppress_images',            label: 'Suppress Vision',      emoji: '🙈', group: 'vision', description: 'Withhold ALL image pixels from model context this turn (negative polarity).' },
@@ -55,7 +57,6 @@ export const capabilityFlags = [
 
     // Code & Tools
     { key: 'enable_code_execution',      label: 'Code Execution',       emoji: '🐍', group: 'tools', description: 'Python execution toolset (workspace CWD). Security-sensitive.' },
-    { key: 'auto_approve_python',        label: 'Auto-Approve Python',  emoji: '✅', group: 'tools', description: 'Run Python without confirmation prompts. ONLY in trusted sandboxes.' },
     { key: 'allow_dynamic_tools',        label: 'Dynamic Tools',        emoji: '🧰', group: 'tools', description: 'Register model-authored .py artefacts as executable LCP tools. Security-sensitive.' },
     { key: 'enable_toolset_editing',     label: 'Toolset Editing',      emoji: '🧷', group: 'tools', description: 'AI can stage/patch/test LCP toolsets in-place (requires LCP binding).' },
     { key: 'enable_toolsmith',           label: 'Toolsmith (RSI)',      emoji: '🛠️', group: 'tools', description: 'Enables the heavy child-agent + auto-commit cycle for tool creation.' },

@@ -42,6 +42,7 @@ from backend.routers.apps_studio_template_presets import (
     normalize_feature_ids,
     preset_seed,
 )
+from backend.capability_registry import CAPABILITY_FLAGS
 
 DESIGN_KEY = "app_design"
 COMPANION_KEY = "companion_config"
@@ -59,60 +60,10 @@ CAPABILITY_KEYS = {
     "assets": "Generate and inspect art assets (TTI textures, 3D models)",
     "multiplayer": "Real-time multiplayer via platform WebSocket rooms",
 
-    # Full chat capability flag set (mirrors capabilityRegistry.js). Each key is
-    # a `users.*` column; when set here it OVERRIDES the user's own flag for the
-    # companion's turns, so the settings panel controls the app build the same
-    # way the composer controls a normal discussion.
-    "artefacts_enabled": "Workspace artefacts",
-    "auto_activate_artefacts": "Auto-activate new files",
-    "note_generation_enabled": "AI notes",
-    "inline_widgets_enabled": "Inline widgets",
-    "form_building_enabled": "Interactive forms",
-    "enable_books": "Book building",
-    "skills_building_enabled": "Skill building",
-    "skills_library_enabled": "Skill auto-search",
-    "enable_skill_editing": "Skill editing",
-    "enable_skillmaker": "Skill maker (RSI)",
-    "memory_enabled": "Long-term memory",
-    "auto_memory_enabled": "Auto-dream cycle",
-    "enable_episodic_memory": "Episodic memory",
-    "enable_deep_memory_pulling": "Deep memory pull",
-    "prehydrate_rag": "Pre-hydrate RAG",
-    "enable_data_tools": "Data tools",
-    "image_generation_enabled": "Image generation",
-    "image_editing_enabled": "Image editing",
-    "powerpoint_enabled": "PowerPoint",
-    "word_enabled": "Word",
-    "excel_enabled": "Excel",
-    "enable_pdf": "PDF tools",
-    "enable_powerbi": "Power BI",
-    "enable_outlook": "Outlook",
-    "enable_generate_video": "Video generation",
-    "enable_edit_video": "Video editing",
-    "enable_generate_music": "Music generation",
-    "enable_edit_music": "Music editing",
-    "enable_synthesize_speech": "Text-to-speech",
-    "suppress_images": "Suppress vision",
-    "enable_vlm_query": "VLM query fallback",
-    "enable_computer_use": "Computer use",
-    "enable_code_execution": "Code execution",
-    "auto_approve_python": "Auto-approve Python",
-    "allow_dynamic_tools": "Dynamic tools",
-    "enable_toolset_editing": "Toolset editing",
-    "enable_toolsmith": "Toolsmith (RSI)",
-    "compact_workspace_tree": "Compact workspace tree",
-    "orchestrator_mode": "Orchestrator mode",
-    "dynamic_effort": "Dynamic effort",
-    "list_available_models": "Model discovery",
-    "forward_artefact_chunks": "Stream artefact chunks",
-    "enable_in_message_status": "In-message status",
-    "clean_reasoning_at_save": "Clean reasoning",
-    "verbose": "Verbose telemetry",
-    "debug": "Debug toolset",
-    "debug_export": "Debug export",
-    "herd_mode_enabled": "Herd mode",
-    "scheduler_enabled": "Task scheduler",
-    "street_view_enabled": "Street view",
+    # Full chat capability flag set — DERIVED from the shared registry
+    # (``backend/capability_registry.py``) so the companion can never drift from
+    # the chat composer, the admin user editor and the settings-policy matrix.
+    **{flag["key"]: str(flag["label"]) for flag in CAPABILITY_FLAGS},
 }
 
 # Effort ladder mirrors the chat composer so the two behave identically.

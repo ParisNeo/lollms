@@ -2,6 +2,7 @@
 # backend/routers/discussion/context.py
 import json
 import shutil
+import time
 import uuid
 import threading
 import asyncio
@@ -9,7 +10,7 @@ import base64
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import AsyncGenerator, Dict, List, Optional, Any
+from typing import AsyncGenerator, Dict, List, Optional, Any, Tuple
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, status
 from fastapi.responses import PlainTextResponse
@@ -32,6 +33,57 @@ from lollms_client import MSG_TYPE, LollmsPersonality
 from backend.routers.discussion.helpers import get_discussion_and_owner_for_request
 
 CONTEXT_STATUS_FALLBACK_SIZE = 32000
+
+# Short-TTL cache for `get_context_status()`.
+#
+# Computing the status tokenises every zone (discussion + user + personality +
+# memory + artefacts) AND mirrors the prompt chat() would assemble (personality
+# base prompt + skills context + tool grammar). That is tens of milliseconds of
+# pure CPU per call, and the UI calls this endpoint **every time a discussion is
+# opened/re-selected**. The answer only changes when the discussion state
+# changes, so cache it and validate with a cheap signature.
+_CONTEXT_STATUS_CACHE_TTL_S = 20.0
+_context_status_cache: Dict[str, Tuple[float, tuple, Dict[str, Any]]] = {}
+
+
+def _context_status_signature(discussion: Any, model_profile: Optional[str], personality_id: Any) -> tuple:
+    """Cheap fingerprint of everything get_context_status() reads."""
+    zone = getattr(discussion, "discussion_data_zone", None) or ""
+    personality_zone = getattr(discussion, "personality_data_zone", None) or ""
+    memory = getattr(discussion, "memory", None) or ""
+    messages = getattr(discussion, "messages", None) or []
+    # (id, length) pairs: cheap to compute and detect message creation/edits.
+    msg_fp = tuple((getattr(m, "id", None), len(getattr(m, "content", "") or "")) for m in messages)
+    # `discussion.artefacts` is an ArtefactManager (not an iterable); use its
+    # `list_artefacts()` accessor, which returns a list of dicts.
+    art_fp = ()
+    try:
+        art_manager = getattr(discussion, "artefacts", None)
+        if art_manager is not None:
+            if hasattr(art_manager, "list_artefacts"):
+                artefacts = art_manager.list_artefacts() or []
+            elif isinstance(art_manager, (list, tuple)):
+                artefacts = art_manager
+            else:
+                artefacts = []
+            art_fp = tuple(
+                (
+                    a.get("title") if isinstance(a, dict) else getattr(a, "title", None),
+                    a.get("version") if isinstance(a, dict) else getattr(a, "version", None),
+                )
+                for a in artefacts
+            )
+    except Exception:
+        art_fp = ()
+    return (
+        model_profile,
+        personality_id,
+        len(zone),
+        len(personality_zone),
+        len(memory),
+        msg_fp,
+        art_fp,
+    )
 
 
 def _resolve_active_model_profile(lc: Any, discussion: Any) -> Optional[str]:
@@ -108,10 +160,28 @@ def build_context_router(router: APIRouter):
             model_profile = _resolve_active_model_profile(lc, discussion)
             personality = _resolve_active_personality(discussion, db)
 
+            signature = _context_status_signature(
+                discussion, model_profile, getattr(discussion, "personality_id", None)
+            )
+            now = time.monotonic()
+            cached = _context_status_cache.get(discussion_id)
+            if cached and cached[0] > now and cached[1] == signature:
+                return cached[2]
+
             status = discussion.get_context_status(
                 model=model_profile,
                 personality=personality,
             )
+            if isinstance(status, dict):
+                _context_status_cache[discussion_id] = (
+                    now + _CONTEXT_STATUS_CACHE_TTL_S,
+                    signature,
+                    status,
+                )
+                # Bound the cache so it cannot grow without limit.
+                if len(_context_status_cache) > 256:
+                    _context_status_cache.clear()
+
 
             # get_context_status always resolves a real window (profile
             # forced_context_size -> binding probe -> default). Only guard

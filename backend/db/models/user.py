@@ -129,6 +129,7 @@ class User(Base):
     allow_dynamic_tools = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_vlm_query = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_computer_use = Column(Boolean, default=False, nullable=False, server_default='0')
+    enable_pptx_builder = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_pdf = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_powerbi = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_outlook = Column(Boolean, default=False, nullable=False, server_default='0')
@@ -142,6 +143,7 @@ class User(Base):
     enable_generate_music = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_edit_music = Column(Boolean, default=False, nullable=False, server_default='0')
     enable_synthesize_speech = Column(Boolean, default=False, nullable=False, server_default='0')
+    enable_stt = Column(Boolean, default=False, nullable=False, server_default='0')
     # Vision
     suppress_images = Column(Boolean, default=False, nullable=False, server_default='0')
     # Orchestration / advanced

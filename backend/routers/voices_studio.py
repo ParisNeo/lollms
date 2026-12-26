@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Union
 
+from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status, Form, Response
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
@@ -54,6 +55,14 @@ class SynthesizeTTSRequest(TestTTSRequest):
     reference_text: Optional[str] = None
     task: Optional[str] = None
     instruct: Optional[str] = None
+    # Extra synthesis controls exposed by the binding contract
+    # (voxtral/xtts `response_format`, FishSpeech `temperature`/`top_p`,
+    # vllm_omni `instructions`, streaming `stream`).
+    instructions: Optional[str] = None
+    response_format: Optional[str] = None
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    stream: Optional[bool] = None
 
 
 def get_user_voices_path(username: str) -> Path:
@@ -399,6 +408,11 @@ async def test_voice(
             task=request.task,
             speed=request.speed,
             instruct=request.instruct,
+            instructions=request.instructions,
+            response_format=request.response_format,
+            temperature=request.temperature,
+            top_p=request.top_p,
+            stream=request.stream,
         )
 
         return {"audio_b64": result["audio_b64"]}
@@ -588,6 +602,17 @@ async def duplicate_voice(
 
 VOICE_PROJECT_KINDS = {"visualizer", "meeting"}
 
+# Capability flags a voice-project companion always runs with. Voice Studio is
+# spoken-first: the companion synthesises speech (TTS) and its transcripts feed
+# the STT pipeline, so those capabilities are on regardless of the user's global
+# chat flags. Kept in one place so the seeding + the per-turn force stay in
+# lock-step with ``backend/capability_registry.py``.
+VOICE_COMPANION_AUDIO_CAPABILITIES = (
+    "enable_synthesize_speech",   # text-to-speech (TTS) synthesis
+    "enable_generate_music",      # audio/music generation in the voice workspace
+    "enable_edit_music",          # audio/music editing
+)
+
 
 def _voice_project_public(discussion) -> Dict[str, Any]:
     """Serialize a voice-project discussion into the light view model the
@@ -692,6 +717,21 @@ async def create_voice_project(
     clean_title = (title or "Voice Project").strip() or "Voice Project"
     discussion.set_metadata_item("title", clean_title)
     discussion.set_metadata_item("voice_project_kind", clean_kind)
+    # Voice projects are spoken-first: their companion ALWAYS owns the audio
+    # capabilities (text-to-speech synthesis, and the matching STT pipeline the
+    # voice studio drives), independent of the user's global chat flags. Seeded
+    # here so the companion settings panel shows them on from the start; the
+    # generator also force-enables them per turn (see generation/llm.py).
+    try:
+        from backend.routers.apps_studio_templates import read_companion, write_companion
+
+        seed = read_companion(discussion)
+        seed_caps = dict(seed.get("capabilities") or {})
+        seed_caps.update({key: True for key in VOICE_COMPANION_AUDIO_CAPABILITIES})
+        seed["capabilities"] = seed_caps
+        write_companion(discussion, seed)
+    except Exception:
+        pass
     try:
         discussion.commit()
     except Exception:
@@ -1149,11 +1189,76 @@ async def get_tts_engine_models(
 @voices_studio_router.get("/engine/voices", response_model=Dict[str, Any])
 async def get_tts_engine_voices(
     model: Optional[str] = None,
+    profile_alias: Optional[str] = None,
     current_user: UserAuthDetails = Depends(get_current_active_user),
 ):
-    """Return the preset voices of the active (or requested) TTS model."""
+    """Return the preset voices of the active (or requested) TTS model.
+
+    Uses the profile-aware hook ``list_voices_for_profile(profile)`` when a
+    profile alias is supplied (docs §1.2), falling back to ``list_voices``.
+    """
     engine = _load_tts_engine(current_user)
-    return tts_engine.list_voices(engine, model=model)
+    profile = {"alias": profile_alias} if profile_alias else None
+    return tts_engine.list_voices(engine, model=model, profile=profile)
+
+
+@voices_studio_router.post("/engine/voice", response_model=Dict[str, Any])
+async def set_tts_engine_voice(
+    payload: Dict[str, Any],
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Select the default voice (binding ``set_voice(voice, profile)``)."""
+    engine = _load_tts_engine(current_user)
+    voice = (payload or {}).get("voice")
+    profile = (payload or {}).get("profile")
+    if profile is not None and not isinstance(profile, dict):
+        profile = {"alias": str(profile)}
+    return tts_engine.set_voice(engine, voice, profile=profile)
+
+
+@voices_studio_router.post("/engine/voices/upload", response_model=Dict[str, Any])
+async def upload_tts_engine_voice(
+    name: str = Form(...),
+    file: UploadFile = File(...),
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Register a custom/cloned voice with the binding itself (XTTS, voxtral…)."""
+    engine = _load_tts_engine(current_user)
+    if engine is None:
+        raise HTTPException(status_code=400, detail="Text-to-Speech (TTS) service is not configured or active.")
+    clean_name = name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Voice name cannot be empty.")
+    user_voices_path = get_user_voices_path(current_user.username)
+    suffix = Path(file.filename or "reference.wav").suffix or ".wav"
+    temp_path = user_voices_path / f"engine_upload_{uuid.uuid4().hex}{suffix}"
+    try:
+        with open(temp_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        return tts_engine.upload_voice(engine, str(temp_path.resolve()), name=clean_name)
+    finally:
+        file.file.close()
+        temp_path.unlink(missing_ok=True)
+
+
+@voices_studio_router.delete("/engine/voices/{name}", response_model=Dict[str, Any])
+async def delete_tts_engine_voice(
+    name: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Remove a custom voice registered with the binding."""
+    engine = _load_tts_engine(current_user)
+    return tts_engine.delete_voice(engine, name)
+
+
+@voices_studio_router.post("/engine/unload", response_model=Dict[str, Any])
+async def unload_tts_engine_model(
+    payload: Optional[Dict[str, Any]] = None,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Free the loaded model's memory (binding resource contract, docs §1.3)."""
+    engine = _load_tts_engine(current_user)
+    return tts_engine.unload_model(engine, (payload or {}).get("model"))
 
 
 @voices_studio_router.get("/engine/devices", response_model=Dict[str, Any])
@@ -1300,3 +1405,64 @@ async def clone_voice_with_engine(
     except Exception as e:
         trace_exception(e)
         raise HTTPException(status_code=500, detail=f"Voice cloning failed: {e}")
+
+
+class GenerateTextRequest(BaseModel):
+    text: Optional[str] = None
+    instruction: Optional[str] = None
+
+
+@voices_studio_router.post("/generate-text")
+def generate_visualizer_text(
+    payload: GenerateTextRequest,
+    current_user: UserAuthDetails = Depends(get_current_active_user)
+):
+    """Create or rewrite plain text destined to be visualized.
+
+    - Empty ``text`` -> create new text guided by ``instruction`` (a topic/prompt).
+    - Non-empty ``text`` -> rewrite/edit the existing text guided by ``instruction``.
+    Returns the resulting plain text only.
+    """
+    existing = (payload.text or "").strip()
+    instruction = (payload.instruction or "").strip()
+
+    if not existing and not instruction:
+        raise HTTPException(status_code=400, detail="Provide a prompt/instruction to create text, or existing text to rewrite.")
+
+    lc_llm = build_lollms_client_from_params(username=current_user.username, load_llm=True)
+    if not getattr(lc_llm, "llm", None):
+        raise HTTPException(status_code=400, detail="Language model service is not configured.")
+
+    system_prompt = (
+        "You are a skilled writer preparing plain text that will be used as the script for an audio-synced "
+        "animated visualizer. The text is shown on screen in short lines, so keep it vivid, concise and well paced "
+        "(one idea per line, no markdown, no headings, no bullet characters). Output ONLY the final text without commentary or quotes."
+    )
+
+    if existing:
+        user_prompt = (
+            "Rewrite the following text according to this instruction.\n"
+            f"Instruction: {instruction or 'Improve, tighten and make it more engaging while keeping the meaning.'}\n\n"
+            f"Original text:\n{existing}\n\n"
+            "Return only the rewritten text."
+        )
+    else:
+        user_prompt = (
+            f"Create a short, engaging text to visualize from this prompt:\n{instruction}\n\n"
+            "Return only the text, one idea per line, no extra commentary."
+        )
+
+    try:
+        generated = lc_llm.generate_text(user_prompt, system_prompt=system_prompt, max_new_tokens=1024)
+        generated = (generated or "").strip()
+        # Strip a surrounding code fence if the model wrapped the answer.
+        if generated.startswith("```") and generated.endswith("```"):
+            generated = generated.strip("`").strip()
+    except Exception as e:
+        trace_exception(e)
+        raise HTTPException(status_code=500, detail=f"Text generation failed: {e}")
+
+    if not generated:
+        raise HTTPException(status_code=500, detail="The language model returned an empty response.")
+
+    return {"text": generated}

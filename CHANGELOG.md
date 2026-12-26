@@ -2,6 +2,9 @@
 
 All notable changes to the LoLLMs Platform will be documented in this file.
 
+- feat(capabilities): single-source capability registry across chat composer, Apps companion, admin user editor and settings policy; add `enable_pptx_builder`; retire `auto_approve_python`
+- docs(help): new "AI capabilities" article + cross-links in chat, settings, admin and Apps Studio guides
+
 #
 - feat: overhaul UI assets and enhance backend configuration# [Unreleased]
 
@@ -41,6 +44,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 - feat: prune obsolete UI asset bundles and update index.html# [Unreleased]
 
 - feat(notebook): add tab support and extend creation schema
+
+## [2026-12-26 04:02]
+
+- feat: add capability registry, model profile tools, voice workspace components, and UI quality docs
 
 ## [2026-12-24 01:48]
 

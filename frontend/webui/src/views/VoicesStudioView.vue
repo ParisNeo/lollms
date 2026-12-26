@@ -111,6 +111,15 @@ const engineBusy = ref(false);           // any daemon/runtime/model action in f
 const enginePanelOpen = ref(false);      // show the collapsible engine panel
 const engineModelsInfo = ref({ models: [], installed: [], zoo: [] });
 const engineDeviceSelection = ref({ backend: '', device: '', threads: null });
+// Active model reported by the binding + extra synthesis controls exposed by
+// the binding contract (voxtral/vllm_omni `instructions`, `response_format`).
+const engineActiveModel = ref('');
+const synthInstructions = ref('');
+const synthResponseFormat = ref('');
+const engineVoiceUploadName = ref('');
+const engineVoiceUploadFile = ref(null);
+const engineVoiceUploadInput = ref(null);
+const engineSetVoiceBusy = ref(false);
 
 const engineSupportsCloning = computed(() => {
     const caps = engineStatus.value?.capabilities || {};
@@ -118,12 +127,19 @@ const engineSupportsCloning = computed(() => {
 });
 const engineDaemon = computed(() => engineStatus.value?.daemon || { supported: false });
 const engineIsAudioCpp = computed(() => !!engineStatus.value?.is_audio_cpp);
+const engineCapabilities = computed(() => engineStatus.value?.capabilities || {});
+const engineSupportsBindingVoices = computed(() => !!(engineCapabilities.value.upload_voice || engineCapabilities.value.delete_voice));
+const engineInstalledModels = computed(() => {
+    const installed = engineModelsInfo.value.installed || [];
+    const models = engineModelsInfo.value.models || [];
+    return Array.from(new Set([...(installed || []), ...(models || [])]));
+});
 
 async function refreshEngineInfo() {
     if (!isTtsActive.value) return;
     const [status, voicesInfo] = await Promise.all([
         voicesStore.getEngineStatus(),
-        voicesStore.getEngineVoices(),
+        voicesStore.getEngineVoices(engineActiveModel.value || null),
     ]);
     engineStatus.value = status;
     engineVoices.value = voicesInfo?.voices || [];
@@ -132,10 +148,15 @@ async function refreshEngineInfo() {
     if (!engineVoices.value.includes(enginePresetVoice.value)) {
         enginePresetVoice.value = '';
     }
+    // Adopt the binding's currently loaded model when we have none selected.
+    if (!engineActiveModel.value) {
+        const loaded = status?.loaded_models || [];
+        if (loaded.length) engineActiveModel.value = loaded[0];
+    }
 }
 
 async function refreshEnginePanelDetails() {
-    if (!engineIsAudioCpp.value) return;
+    if (!engineStatus.value?.available) return;
     engineBusy.value = true;
     try {
         const [models, devices] = await Promise.all([
@@ -144,6 +165,8 @@ async function refreshEnginePanelDetails() {
         ]);
         engineModelsInfo.value = models || { models: [], installed: [], zoo: [] };
         engineDevices.value = devices || { supported: false, devices: {} };
+        // Refresh preset voices scoped to the adopted active model.
+        await refreshEngineInfo();
     } finally {
         engineBusy.value = false;
     }
@@ -224,6 +247,86 @@ async function handleEngineApplyDevice() {
             threads: engineDeviceSelection.value.threads === null || engineDeviceSelection.value.threads === ''
                 ? null : Number(engineDeviceSelection.value.threads),
         });
+        await refreshEngineInfo();
+    } catch (_) { /* store shows the notification */ } finally {
+        engineBusy.value = false;
+    }
+}
+
+// --- Binding-contract controls (docs §1.2/§1.3) ---------------------------
+async function handleEngineSetVoice() {
+    if (!enginePresetVoice.value) {
+        uiStore.addNotification('Choose a preset voice first.', 'warning');
+        return;
+    }
+    engineSetVoiceBusy.value = true;
+    try {
+        const result = await voicesStore.setEngineVoice(enginePresetVoice.value);
+        // The set_voice command can refresh the catalogue via its outputs block.
+        const optionsBlock = Array.isArray(result?.outputs)
+            ? result.outputs.find(o => o && o.type === 'options' && Array.isArray(o.options))
+            : null;
+        if (optionsBlock) {
+            const values = optionsBlock.options.map(o => o.value).filter(Boolean);
+            if (values.length) engineVoices.value = values;
+            enginePresetVoice.value = optionsBlock.selected || enginePresetVoice.value;
+        }
+        if (result?.status !== false) {
+            uiStore.addNotification(`Default engine voice set to "${enginePresetVoice.value}".`, 'success');
+        }
+    } finally {
+        engineSetVoiceBusy.value = false;
+    }
+}
+
+function triggerEngineVoiceUpload() {
+    engineVoiceUploadInput.value?.click();
+}
+
+function handleEngineVoiceFileChange(event) {
+    const file = event.target.files?.[0] || null;
+    engineVoiceUploadFile.value = file;
+    if (file && !engineVoiceUploadName.value.trim()) {
+        engineVoiceUploadName.value = file.name.replace(/\.[^.]+$/, '');
+    }
+    event.target.value = '';
+}
+
+async function handleEngineUploadVoice() {
+    const name = engineVoiceUploadName.value.trim();
+    if (!name || !engineVoiceUploadFile.value) {
+        uiStore.addNotification('Provide a voice name and a reference clip.', 'warning');
+        return;
+    }
+    engineBusy.value = true;
+    try {
+        const formData = new FormData();
+        formData.append('name', name);
+        formData.append('file', engineVoiceUploadFile.value);
+        await voicesStore.uploadEngineVoice(formData);
+        engineVoiceUploadName.value = '';
+        engineVoiceUploadFile.value = null;
+        await refreshEngineInfo();
+    } catch (_) { /* store shows the notification */ } finally {
+        engineBusy.value = false;
+    }
+}
+
+async function handleEngineDeleteVoice(name) {
+    if (!name) return;
+    engineBusy.value = true;
+    try {
+        await voicesStore.deleteEngineVoice(name);
+        await refreshEngineInfo();
+    } catch (_) { /* store shows the notification */ } finally {
+        engineBusy.value = false;
+    }
+}
+
+async function handleEngineUnloadModel() {
+    engineBusy.value = true;
+    try {
+        await voicesStore.unloadEngineModel(engineActiveModel.value || null);
         await refreshEngineInfo();
     } catch (_) { /* store shows the notification */ } finally {
         engineBusy.value = false;
@@ -328,8 +431,11 @@ async function handleGenerateSpeech() {
             preset_voice: (!useCloning && enginePresetVoice.value) ? enginePresetVoice.value : null,
             use_reference: useCloning ? true : null,
             reference_text: useCloning && engineReferenceText.value.trim() ? engineReferenceText.value.trim() : null,
+            model: engineActiveModel.value || null,
             language: synthLanguage.value || 'en',
-            speed: synthSpeed.value
+            speed: synthSpeed.value,
+            instructions: synthInstructions.value.trim() || null,
+            response_format: synthResponseFormat.value || null,
         };
 
         const result = await voicesStore.synthesizeSpeech(payload);
@@ -638,7 +744,7 @@ onUnmounted(() => {
                             <div class="flex items-center gap-2">
                                 <span class="text-xs font-bold text-gray-400 font-mono">Engine: {{ user?.tts_binding_model_name || 'Active Binding' }}</span>
                                 <button
-                                    v-if="engineIsAudioCpp"
+                                    v-if="engineStatus?.available"
                                     @click="toggleEnginePanel"
                                     class="btn btn-secondary btn-xs"
                                     :title="enginePanelOpen ? 'Hide engine panel' : 'Show engine capabilities'"
@@ -648,8 +754,8 @@ onUnmounted(() => {
                             </div>
                         </div>
 
-                        <!-- Collapsible Engine Capabilities Panel (audio.cpp shared daemon) -->
-                        <div v-if="engineIsAudioCpp" class="border border-gray-200 dark:border-gray-700 rounded-2xl overflow-hidden">
+                        <!-- Collapsible Engine Capabilities Panel -->
+                        <div v-if="engineStatus?.available" class="border border-gray-200 dark:border-gray-700 rounded-2xl overflow-hidden">
                             <button @click="toggleEnginePanel" class="w-full flex items-center justify-between px-4 py-3 bg-gray-50 dark:bg-gray-900/40 text-left">
                                 <span class="text-xs font-black uppercase tracking-wider text-gray-600 dark:text-gray-300 flex items-center gap-2">
                                     <span>{{ engineStatus?.binding || 'Audio Engine' }}</span>
@@ -661,13 +767,27 @@ onUnmounted(() => {
                             </button>
 
                             <div v-if="enginePanelOpen" class="p-4 space-y-4 border-t dark:border-gray-700 animate-in fade-in">
-                                <!-- Shared daemon controls -->
-                                <div v-if="engineDaemon.supported" class="flex flex-wrap items-center gap-2">
-                                    <button @click="handleEngineStartDaemon" :disabled="engineBusy" class="btn btn-secondary btn-xs">Attach / Start Daemon</button>
-                                    <button @click="handleEngineStopDaemon" :disabled="engineBusy" class="btn btn-secondary btn-xs">Unload Resident Model</button>
-                                    <button @click="handleEngineCheckRuntime" :disabled="engineBusy" class="btn btn-secondary btn-xs">Check Runtime</button>
-                                    <button @click="handleEngineInstallRuntime" :disabled="engineBusy" class="btn btn-secondary btn-xs">Install Runtime</button>
+                                <!-- Resource contract: loaded models, unload, runtime -->
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <template v-if="engineDaemon.supported">
+                                        <button @click="handleEngineStartDaemon" :disabled="engineBusy" class="btn btn-secondary btn-xs">Attach / Start Daemon</button>
+                                        <button @click="handleEngineStopDaemon" :disabled="engineBusy" class="btn btn-secondary btn-xs">Stop Daemon</button>
+                                    </template>
+                                    <button
+                                        v-if="(engineStatus?.capabilities?.unload_model || engineStatus?.capabilities?.release_resources) && (engineStatus?.has_active_resources || engineStatus?.model_loaded)"
+                                        @click="handleEngineUnloadModel"
+                                        :disabled="engineBusy"
+                                        class="btn btn-secondary btn-xs"
+                                        title="Free the loaded model's memory (binding resource contract)"
+                                    >Unload Model</button>
+                                    <template v-if="engineCapabilities.check_installation">
+                                        <button @click="handleEngineCheckRuntime" :disabled="engineBusy" class="btn btn-secondary btn-xs">Check Runtime</button>
+                                        <button @click="handleEngineInstallRuntime" :disabled="engineBusy" class="btn btn-secondary btn-xs">Install Runtime</button>
+                                    </template>
                                     <router-link to="/settings" class="btn btn-secondary btn-xs">Configure Binding</router-link>
+                                </div>
+                                <div v-if="(engineStatus?.loaded_models || []).length" class="text-[10px] text-gray-500 font-mono">
+                                    Loaded: {{ engineStatus.loaded_models.join(', ') }}
                                 </div>
 
                                 <!-- Device pinning -->
@@ -685,6 +805,37 @@ onUnmounted(() => {
                                         <input v-model="engineDeviceSelection.threads" type="number" placeholder="auto" class="input-field text-xs w-full">
                                     </div>
                                     <button @click="handleEngineApplyDevice" :disabled="engineBusy" class="btn btn-secondary btn-xs h-[34px]">Apply Device</button>
+                                </div>
+
+                                <!-- Engine voice selection (binding set_voice, profile-aware) -->
+                                <div v-if="engineVoices.length" class="flex flex-wrap items-end gap-2">
+                                    <div class="min-w-[200px]">
+                                        <label class="block text-[10px] font-bold uppercase text-gray-500 mb-1">Engine default voice</label>
+                                        <select v-model="enginePresetVoice" class="input-field text-xs w-full">
+                                            <option value="">Model default</option>
+                                            <option v-for="voice in engineVoices" :key="voice" :value="voice">{{ voice }}</option>
+                                        </select>
+                                    </div>
+                                    <button @click="handleEngineSetVoice" :disabled="engineSetVoiceBusy || !enginePresetVoice" class="btn btn-secondary btn-xs h-[34px]">
+                                        Set as default
+                                    </button>
+                                </div>
+
+                                <!-- Binding-registered (custom/cloned) voices -->
+                                <div v-if="engineSupportsBindingVoices" class="space-y-2">
+                                    <span class="block text-[10px] font-bold uppercase text-gray-500">Engine registered voices</span>
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <input v-model="engineVoiceUploadName" type="text" placeholder="voice name" class="input-field text-xs flex-1 min-w-[140px]">
+                                        <input ref="engineVoiceUploadInput" type="file" accept="audio/*,.wav,.mp3,.flac,.ogg" class="hidden" @change="handleEngineVoiceFileChange">
+                                        <button @click="triggerEngineVoiceUpload" class="btn btn-secondary btn-xs">{{ engineVoiceUploadFile ? engineVoiceUploadFile.name : 'Choose clip' }}</button>
+                                        <button v-if="engineCapabilities.upload_voice" @click="handleEngineUploadVoice" :disabled="engineBusy || !engineVoiceUploadName.trim() || !engineVoiceUploadFile" class="btn btn-primary btn-xs">Register voice</button>
+                                    </div>
+                                    <div v-if="engineVoices.length" class="flex flex-wrap gap-1.5">
+                                        <span v-for="voice in engineVoices" :key="'reg-' + voice" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-[10px] font-mono text-gray-700 dark:text-gray-200">
+                                            {{ voice }}
+                                            <button v-if="engineCapabilities.delete_voice" @click="handleEngineDeleteVoice(voice)" :disabled="engineBusy" class="text-red-500 hover:text-red-700" title="Remove from engine">✕</button>
+                                        </span>
+                                    </div>
                                 </div>
 
                                 <!-- Model zoo install -->
@@ -746,6 +897,30 @@ onUnmounted(() => {
                                     <span class="font-mono text-blue-500">{{ synthSpeed.toFixed(2) }}x</span>
                                 </div>
                                 <input type="range" v-model.number="synthSpeed" min="0.5" max="2.0" step="0.05" class="w-full h-1.5 bg-gray-200 dark:bg-gray-700 rounded-lg appearance-none cursor-pointer accent-blue-500">
+                            </div>
+
+                            <div v-if="engineInstalledModels.length">
+                                <label class="block text-xs font-bold uppercase text-gray-500 mb-1">Model</label>
+                                <select v-model="engineActiveModel" class="input-field text-xs w-full">
+                                    <option value="">Binding default</option>
+                                    <option v-for="m in engineInstalledModels" :key="m" :value="m">{{ m }}</option>
+                                </select>
+                            </div>
+
+                            <div v-if="engineCapabilities.stream || engineCapabilities.generate_audio" class="sm:col-span-2 lg:col-span-2">
+                                <label class="block text-xs font-bold uppercase text-gray-500 mb-1">Voice instructions (voice design / tone)</label>
+                                <input v-model="synthInstructions" type="text" class="input-field text-xs w-full" placeholder="e.g. Speak calmly with a warm, friendly tone">
+                            </div>
+
+                            <div>
+                                <label class="block text-xs font-bold uppercase text-gray-500 mb-1">Audio Format</label>
+                                <select v-model="synthResponseFormat" class="input-field text-xs w-full">
+                                    <option value="">Binding default</option>
+                                    <option value="wav">wav</option>
+                                    <option value="mp3">mp3</option>
+                                    <option value="opus">opus</option>
+                                    <option value="flac">flac</option>
+                                </select>
                             </div>
                         </div>
 

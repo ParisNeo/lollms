@@ -250,14 +250,15 @@ watch(message_font_size, (sz) => { if (sz) document.documentElement.style.setPro
                         </div>
 
                         <!-- Pin / Expand Button -->
-                        <button 
+                        <button
                             v-if="authStore.funFact"
-                            @click.stop="toggleFactHang()" 
-                            class="p-2.5 bg-gray-100/50 hover:bg-gray-200/50 dark:bg-gray-800/50 dark:hover:bg-gray-700/50 text-gray-500 hover:text-blue-500 rounded-xl transition-all duration-300 active:scale-95 flex items-center justify-center pointer-events-auto"
+                            @click.stop="toggleFactHang()"
+                            class="p-2.5 bg-gray-100/50 hover:bg-gray-200/50 dark:bg-gray-800/50 dark:hover:bg-gray-700/50 text-gray-500 hover:text-blue-500 rounded-xl transition-all duration-300 active:scale-95 flex items-center justify-center pointer-events-auto focus:outline-none focus:ring-2 focus:ring-primary/60"
                             title="Pin & Expand Fact"
+                            aria-label="Pin and expand the knowledge fact"
                         >
                             <!-- Sleek Pushpin Icon -->
-                            <svg xmlns="http://www.w.org/2000/svg" class="w-4.5 h-4.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="w-4.5 h-4.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
                                 <path stroke-linecap="round" stroke-linejoin="round" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a3 3 0 016 0v2M7 7h10" />
                             </svg>
                         </button>
@@ -307,8 +308,12 @@ watch(message_font_size, (sz) => { if (sz) document.documentElement.style.setPro
                             <span class="text-4xl">💡</span>
                             <span class="font-black text-xs uppercase tracking-[0.3em]" :style="{ color: funFactColor }">{{ funFactCategory || 'Fact Discovery' }}</span>
                         </div>
-                        <button @click.stop="toggleFactHang" class="p-3 bg-gray-100 dark:bg-gray-800 hover:bg-red-50 dark:hover:bg-red-950/30 text-red-500 rounded-full transition-all hover:rotate-90">
-                            <IconXMark class="w-8 h-8" />
+                        <button
+                            @click.stop="toggleFactHang"
+                            class="p-3 bg-gray-100 dark:bg-gray-800 hover:bg-red-50 dark:hover:bg-red-950/30 text-red-500 rounded-full transition-all hover:rotate-90 focus:outline-none focus:ring-2 focus:ring-red-400"
+                            aria-label="Close the expanded fact"
+                        >
+                            <IconXMark class="w-8 h-8" aria-hidden="true" />
                         </button>
                     </div>
                     <div class="max-h-[55vh] overflow-y-auto custom-scrollbar pr-6">
@@ -320,7 +325,7 @@ watch(message_font_size, (sz) => { if (sz) document.documentElement.style.setPro
                             Next Fact
                         </button>
                         <button @click.stop="toggleFactHang" class="btn btn-primary px-10 py-3 text-sm font-black uppercase tracking-widest rounded-2xl shadow-xl">
-                            Got it &rarr;
+                            Got it
                         </button>
                     </div>
                 </div>
@@ -369,9 +374,9 @@ watch(message_font_size, (sz) => { if (sz) document.documentElement.style.setPro
     <ImageViewerModal />
     <SlideshowModal />
     <CommandOutputModal />
-    <ArtefactImportWizardModal /> 
-    <ArtefactViewerModal />       
-    <NotificationPanel /><AudioPlayer />
+    <ArtefactImportWizardModal />
+    <ArtefactViewerModal />
+    <NotificationPanel />
   </div>
 </template>
 
@@ -391,7 +396,10 @@ watch(message_font_size, (sz) => { if (sz) document.documentElement.style.setPro
     display: flex !important;
     flex-direction: column !important;
     height: 100vh !important;
-    width: 100vw !important;
+    height: 100dvh !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    overflow-x: hidden;
 }
 
 @keyframes progress-animation { 0% { background-position: 1rem 0; } 100% { background-position: 0 0; } }

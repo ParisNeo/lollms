@@ -24,6 +24,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useAdminStore } from '../../../stores/admin';
 import { useUiStore } from '../../../stores/ui';
+import { useTasksStore } from '../../../stores/tasks';
 import {
     BINDING_TYPES,
     bindingActions,
@@ -51,6 +52,7 @@ const props = defineProps({
 
 const adminStore = useAdminStore();
 const uiStore = useUiStore();
+const tasksStore = useTasksStore();
 
 const cfg = computed(() => BINDING_TYPES[props.bindingType] || null);
 const actions = computed(() => bindingActions(props.bindingType));
@@ -270,6 +272,14 @@ async function buildProfilesForAllDetected() {
 const isEditorOpen = ref(false);
 const isNewProfile = ref(false);
 const editorError = ref('');
+// Active editor tab: 'config' (the profile itself) or 'commands' (the binding's
+// declared description.yaml commands — e.g. pull_model — runnable from here).
+const editorTab = ref('config');
+const EDITOR_TABS = [
+    { id: 'config', label: 'Configuration' },
+    { id: 'commands', label: 'Profile Commands' },
+    { id: 'binding_commands', label: 'Binding Commands' },
+];
 const editorForm = reactive({
     bindingId: null,
     bindingAlias: '',
@@ -354,6 +364,118 @@ async function loadEditorModels() {
 // select/list) become editable without hard-coding field names here.
 const editorSchemaFields = ref([]);
 const isLoadingSchema = ref(false);
+// Commands declared by the binding's description.yaml (e.g. pull_model). They
+// travel with the profile schema so the editor can offer the binding's own
+// actions without hard-coding anything per binding.
+const availableCommands = ref([]);        // profile-scoped commands (invoked with profile=<dict>)
+const bindingCommands = ref([]);          // binding-scoped commands (invoked on the binding)
+const cmdBuffers = ref({});
+const cmdResults = ref({});
+const cmdRunning = ref('');
+
+// Profile commands per binding id, so the profile cards can advertise them
+// without a request per card (populated lazily the first time the editor
+// touches a binding).
+const commandCountsByBinding = ref({});
+function bindingCommandCount(bindingId) {
+    if (!bindingId) return 0;
+    return commandCountsByBinding.value[bindingId] || 0;
+}
+
+/** The command list for the tab currently on screen. */
+const activeTabCommands = computed(() =>
+    editorTab.value === 'commands' ? availableCommands.value : bindingCommands.value
+);
+
+/** Build the parameter buffer for one declared command from its schema. */
+function ensureCommandBuffer(cmd) {
+    if (!cmdBuffers.value[cmd.name]) {
+        const buffer = {};
+        for (const param of (cmd.parameters || [])) {
+            buffer[param.name] = param.default !== undefined && param.default !== null ? param.default : '';
+        }
+        cmdBuffers.value[cmd.name] = buffer;
+    }
+    return cmdBuffers.value[cmd.name];
+}
+
+/** Coerce a command parameter to the type its declaration announces. */
+function coerceCommandParam(param, raw) {
+    if (param.type === 'bool') {
+        if (typeof raw === 'boolean') return raw;
+        return raw === 'true' || raw === '1' || raw === 1 || raw === 'on';
+    }
+    if (param.type === 'int') {
+        const n = parseInt(raw, 10);
+        return Number.isNaN(n) ? raw : n;
+    }
+    if (param.type === 'float') {
+        const n = parseFloat(raw);
+        return Number.isNaN(n) ? raw : n;
+    }
+    if (param.type === 'json' || param.type === 'list' || param.type === 'multiselect') {
+        if (typeof raw !== 'string') return raw;
+        try { return JSON.parse(raw); } catch { return raw; }
+    }
+    return raw;
+}
+
+/** Run one declared binding command against the editor's binding. */
+async function runCommand(cmd) {
+    if (!editorForm.bindingId || cmdRunning.value) return;
+    const buffer = ensureCommandBuffer(cmd);
+    const params = {};
+    for (const param of (cmd.parameters || [])) {
+        const value = buffer[param.name];
+        if (value === '' || value === undefined || value === null) continue;
+        params[param.name] = coerceCommandParam(param, value);
+    }
+    if (cmd.scope === 'profile') {
+        // Profile-scoped commands receive the profile being edited.
+        params.__profile = JSON.parse(JSON.stringify(editorForm.profile || {}));
+    }
+    const execFn = resolveBindingAction(adminStore, props.bindingType, 'executeCommand');
+    if (typeof execFn !== 'function') {
+        cmdResults.value[cmd.name] = { ok: false, text: 'Command execution is not supported for this modality.' };
+        return;
+    }
+    cmdRunning.value = cmd.name;
+    cmdResults.value[cmd.name] = { ok: true, text: 'Running...' };
+    try {
+        const profileAlias = (editorForm.profileName || '').trim() || null;
+        const task = await execFn(editorForm.bindingId, cmd.name, params, profileAlias, editorForm.profile || null);
+        const taskId = task?.id;
+        if (!taskId) {
+            cmdResults.value[cmd.name] = { ok: true, text: task?.output || 'Command submitted.' };
+            return;
+        }
+        // Poll the submitted task until it settles (the store exposes the task
+        // list via /api/tasks; there is no per-id fetch endpoint).
+        for (let i = 0; i < 120; i++) {
+            await new Promise((r) => setTimeout(r, 1500));
+            let info = null;
+            try {
+                await tasksStore.fetchTasks();
+                const list = tasksStore.tasks || [];
+                info = list.find((t) => t && (t.id === taskId || t.task_id === taskId)) || null;
+            } catch { break; }
+            if (!info) continue;
+            const status = String(info.status || '').toLowerCase();
+            if (['completed', 'done', 'success', 'finished'].includes(status)) {
+                cmdResults.value[cmd.name] = { ok: true, text: info.result || info.output || info.message || 'Command completed.' };
+                break;
+            }
+            if (['failed', 'error', 'cancelled', 'canceled'].includes(status)) {
+                cmdResults.value[cmd.name] = { ok: false, text: info.error || info.result || info.output || info.message || 'Command failed.' };
+                break;
+            }
+        }
+    } catch (e) {
+        cmdResults.value[cmd.name] = { ok: false, text: e?.response?.data?.detail || 'Command failed.' };
+    } finally {
+        cmdRunning.value = '';
+    }
+}
 
 async function loadEditorSchema() {
     const schemaFn = adminStore.fetchModelProfileSchema;
@@ -381,6 +503,19 @@ async function loadEditorSchema() {
         // older servers and bindings whose schema endpoint is more permissive.
         editorSchemaFields.value = (Array.isArray(data?.fields) ? data.fields : [])
             .filter((f) => f && f.name && f.group !== 'model' && !alreadyRendered.has(f.name));
+        // Declared commands travel with the schema payload; reset buffers/results
+        // so a binding switch never shows the previous binding's stale output.
+        // ``profile_commands`` are the ones this editor owns (invoked with the
+        // profile dict); ``commands`` operate on the binding itself (e.g.
+        // pull_model) and live in their own tab so the two never get mixed up.
+        const profileDecl = Array.isArray(data?.profile_commands) ? data.profile_commands : [];
+        const bindingDecl = Array.isArray(data?.commands) ? data.commands : [];
+        availableCommands.value = profileDecl;
+        bindingCommands.value = bindingDecl;
+        commandCountsByBinding.value = { ...commandCountsByBinding.value, [editorForm.bindingId]: profileDecl.length };
+        cmdBuffers.value = {};
+        cmdResults.value = {};
+        for (const cmd of [...profileDecl, ...bindingDecl]) ensureCommandBuffer(cmd);
         // Seed any missing profile values with the schema defaults so the form
         // starts from sane, binding-declared values (e.g. ctx_size, flash_attn).
         if (isEditorOpen.value) {
@@ -393,6 +528,8 @@ async function loadEditorSchema() {
         }
     } catch {
         editorSchemaFields.value = [];
+        availableCommands.value = [];
+        bindingCommands.value = [];
     } finally {
         isLoadingSchema.value = false;
     }
@@ -582,6 +719,7 @@ async function loadAllProfiles() {
 function openCreate() {
     isNewProfile.value = true;
     editorError.value = '';
+    editorTab.value = 'config';
     editorForm.bindingId = isScopedToBinding.value ? props.binding.id : (connections.value[0]?.id ?? null);
     editorForm.bindingAlias = isScopedToBinding.value
         ? props.binding.alias
@@ -600,6 +738,7 @@ function openCreate() {
 function openEdit(row) {
     isNewProfile.value = false;
     editorError.value = '';
+    editorTab.value = 'config';
     editorForm.bindingId = row.bindingId;
     editorForm.bindingAlias = row.bindingAlias;
     editorForm.originalModelName = row.modelName || row.originalModelName;
@@ -1224,6 +1363,13 @@ watch(
                     >
                         {{ p.bindingAlias }}
                     </span>
+                    <span
+                        v-if="bindingCommandCount(p.bindingId) > 0"
+                        class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300"
+                        :title="`${bindingCommandCount(p.bindingId)} command(s) declared by this binding`"
+                    >
+                        {{ bindingCommandCount(p.bindingId) }} cmd{{ bindingCommandCount(p.bindingId) === 1 ? '' : 's' }}
+                    </span>
                     <span class="ml-auto text-[10px] font-bold text-purple-500 opacity-0 group-hover:opacity-100 transition-opacity inline-flex items-center gap-1">
                         <IconPencil class="w-3 h-3" /> Edit
                     </span>
@@ -1231,26 +1377,68 @@ watch(
             </div>
         </div>
 
-        <!-- Editor drawer -->
+        <!-- Editor modal (full-width, tabbed) -->
         <Teleport to="body">
-            <div v-if="isEditorOpen" class="fixed inset-0 z-50 flex">
+            <div v-if="isEditorOpen" class="fixed inset-0 z-50 flex items-center justify-center p-4">
                 <div class="absolute inset-0 bg-black/50" @click="closeEditor"></div>
-                <div class="relative ml-auto w-full max-w-xl h-full bg-white dark:bg-gray-900 shadow-2xl flex flex-col">
-                    <div class="shrink-0 flex items-center justify-between px-6 py-4 border-b dark:border-gray-700">
+                <div class="relative w-[min(1180px,96vw)] max-h-[92vh] bg-white dark:bg-gray-900 shadow-2xl rounded-2xl border dark:border-gray-700 flex flex-col overflow-hidden">
+                    <div class="shrink-0 flex items-start justify-between gap-4 px-6 py-4 border-b dark:border-gray-700">
                         <div class="min-w-0">
                             <span class="text-[9px] font-black uppercase text-purple-500 tracking-widest">
                                 {{ isNewProfile ? 'New Profile' : 'Edit Profile' }}
                             </span>
-                            <h3 class="text-lg font-black text-gray-900 dark:text-white truncate">
-                                {{ editorForm.profileName || 'Model Profile' }}
-                            </h3>
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <h3 class="text-lg font-black text-gray-900 dark:text-white truncate">
+                                    {{ editorForm.profileName || 'Model Profile' }}
+                                </h3>
+                                <span
+                                    v-if="availableCommands.length > 0"
+                                    class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300"
+                                    :title="`${availableCommands.length} profile command(s) — runnable against this profile`"
+                                >
+                                    {{ availableCommands.length }} profile command{{ availableCommands.length === 1 ? '' : 's' }}
+                                </span>
+                            </div>
+                            <p v-if="availableCommands.length > 0" class="text-[10px] text-gray-500 mt-0.5">
+                                This profile exposes {{ availableCommands.length }} profile command{{ availableCommands.length === 1 ? '' : 's' }}
+                                (<span class="font-mono">{{ availableCommands.map(c => c.name).slice(0, 3).join(', ') }}</span>{{ availableCommands.length > 3 ? ', …' : '' }}) — run them from the <strong>Profile Commands</strong> tab.
+                            </p>
+                            <p v-else-if="bindingCommands.length > 0" class="text-[10px] text-gray-500 mt-0.5">
+                                This profile exposes no profile-scoped commands.
+                                The binding declares {{ bindingCommands.length }} binding command{{ bindingCommands.length === 1 ? '' : 's' }}
+                                (<span class="font-mono">{{ bindingCommands.map(c => c.name).slice(0, 3).join(', ') }}</span>{{ bindingCommands.length > 3 ? ', …' : '' }}) — see the <strong>Binding Commands</strong> tab.
+                            </p>
                         </div>
-                        <button @click="closeEditor" class="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-500 cursor-pointer">
+                        <button @click="closeEditor" class="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-500 cursor-pointer shrink-0">
                             <IconClose class="w-5 h-5" />
                         </button>
                     </div>
 
-                    <div class="grow overflow-y-auto px-6 py-5 space-y-4">
+                    <!-- Tab bar -->
+                    <div class="shrink-0 flex items-center gap-1 px-6 border-b dark:border-gray-700 bg-gray-50/60 dark:bg-gray-800/30">
+                        <button
+                            v-for="tab in EDITOR_TABS"
+                            :key="tab.id"
+                            type="button"
+                            @click="editorTab = tab.id"
+                            class="px-3 py-2.5 text-xs font-bold uppercase tracking-wide border-b-2 -mb-px transition-colors cursor-pointer"
+                            :class="editorTab === tab.id
+                                ? 'border-purple-500 text-purple-600 dark:text-purple-400'
+                                : 'border-transparent text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
+                        >
+                            {{ tab.label }}
+                            <span
+                                v-if="tab.id === 'commands' && availableCommands.length > 0"
+                                class="ml-1.5 text-[9px] font-black px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300"
+                            >{{ availableCommands.length }}</span>
+                            <span
+                                v-else-if="tab.id === 'binding_commands' && bindingCommands.length > 0"
+                                class="ml-1.5 text-[9px] font-black px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300"
+                            >{{ bindingCommands.length }}</span>
+                        </button>
+                    </div>
+
+                    <div v-if="editorTab === 'config'" class="grow overflow-y-auto px-6 py-5 space-y-4">
                         <div>
                             <label class="block text-xs font-bold uppercase text-gray-500 mb-1">Binding</label>
                             <select
@@ -1442,6 +1630,75 @@ watch(
                         </div>
 
                         <p v-if="editorError" class="text-xs text-red-600 dark:text-red-400 font-bold">{{ editorError }}</p>
+                    </div>
+
+                    <!-- Commands tab: every command the binding declares in its
+                         description.yaml (binding + profile scope), runnable with
+                         schema-rendered parameters. -->
+                    <div v-else class="grow overflow-y-auto px-6 py-5 space-y-3">
+                        <div v-if="activeTabCommands.length === 0" class="text-center py-12 text-gray-500">
+                            <p class="text-sm font-bold">
+                                {{ editorTab === 'commands' ? 'No profile commands declared' : 'No binding commands declared' }}
+                            </p>
+                            <p class="text-xs mt-1">
+                                {{ editorTab === 'commands'
+                                    ? 'This binding’s description.yaml exposes no profile-scoped (profile_commands) actions.'
+                                    : 'This binding’s description.yaml exposes no binding-scoped (commands) actions.' }}
+                            </p>
+                        </div>
+
+                        <div v-for="cmd in activeTabCommands" :key="cmd.name" class="rounded-xl border dark:border-gray-700 p-4 space-y-2.5">
+                                <div class="flex items-start justify-between gap-2">
+                                    <div class="min-w-0">
+                                        <div class="flex items-center gap-1.5">
+                                            <span class="text-xs font-bold text-gray-800 dark:text-gray-100 font-mono">{{ cmd.name }}</span>
+                                            <span
+                                                class="text-[8px] font-black uppercase px-1 py-0.5 rounded"
+                                                :class="cmd.scope === 'profile' ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300' : 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300'"
+                                            >{{ cmd.scope || 'binding' }}</span>
+                                            <span v-if="cmd.invocable === false" class="text-[8px] font-bold text-amber-600">not implemented</span>
+                                        </div>
+                                        <p v-if="cmd.description" class="text-[10px] text-gray-500 leading-tight mt-0.5">{{ cmd.description }}</p>
+                                    </div>
+                                    <button
+                                        @click="runCommand(cmd)"
+                                        :disabled="cmdRunning === cmd.name || cmd.invocable === false"
+                                        class="btn btn-sm btn-secondary shrink-0 flex items-center gap-1"
+                                    >
+                                        <IconAnimateSpin v-if="cmdRunning === cmd.name" class="w-3 h-3 animate-spin" />
+                                        <span>{{ cmdRunning === cmd.name ? 'Running…' : 'Run' }}</span>
+                                    </button>
+                                </div>
+
+                                <div v-if="cmdBuffers[cmd.name] && Object.keys(cmdBuffers[cmd.name]).length > 0" class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    <div v-for="param in (cmd.parameters || [])" :key="param.name" class="flex items-center gap-2">
+                                        <label class="text-[10px] font-mono text-gray-500 w-32 shrink-0 truncate" :title="param.description">{{ param.name }}{{ param.mandatory ? ' *' : '' }}</label>
+                                        <select
+                                            v-if="param.options && param.options.length > 0"
+                                            v-model="cmdBuffers[cmd.name][param.name]"
+                                            class="input-field text-[11px] py-0.5 cursor-pointer grow"
+                                        >
+                                            <option :value="''">(default)</option>
+                                            <option v-for="opt in param.options" :key="opt" :value="opt">{{ opt }}</option>
+                                        </select>
+                                        <input
+                                            v-else-if="param.type === 'bool'"
+                                            type="checkbox"
+                                            v-model="cmdBuffers[cmd.name][param.name]"
+                                            class="cursor-pointer"
+                                        />
+                                        <input
+                                            v-else
+                                            v-model="cmdBuffers[cmd.name][param.name]"
+                                            type="text"
+                                            class="input-field text-[11px] py-0.5 font-mono grow"
+                                            :placeholder="param.default != null ? String(param.default) : param.description || ''"
+                                        />
+                                    </div>
+                                </div>
+
+                                <p v-if="cmdResults[cmd.name]" class="text-[10px] font-mono whitespace-pre-wrap" :class="cmdResults[cmd.name].ok ? 'text-emerald-600' : 'text-red-600'">{{ cmdResults[cmd.name].text }}</p>
+                            </div>
                     </div>
 
                     <div class="shrink-0 flex items-center justify-end gap-2 px-6 py-3 border-t dark:border-gray-700 bg-gray-50 dark:bg-gray-900">

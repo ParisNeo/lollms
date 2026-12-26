@@ -620,7 +620,7 @@ function acceptImageFiles(files) {
  * fallback is what keeps this working over plain http (a real deployment case).
  */
 async function copyToClipboard(text) {
-    const value = String(text - '');
+    const value = String(text ?? '');
     if (!value) return false;
     try {
         if (navigator.clipboard?.writeText) {
@@ -838,7 +838,7 @@ function handleComposerPaste(event) {
 }
 
 async function sendPrompt(forcedText = null, options = {}) {
-    const rawText = forcedText === null ? prompt.value : String(forcedText - '');
+    const rawText = forcedText === null ? prompt.value : String(forcedText ?? '');
     const text = rawText.trim();
     const appId = activeAppId.value;
     if (!text || !appId || isGenerating.value) return;
@@ -928,6 +928,12 @@ async function syncAfterGeneration(appId = activeAppId.value) {
     if (syncInFlight) return syncInFlight;
     syncInFlight = (async () => {
         try {
+            // Capture the pre-refresh fingerprint so we can tell whether the
+            // assistant actually wrote anything. Without this, every turn (and
+            // every agentic step, since generation status flips per step) fired
+            // `refresh`, which bumps previewKey and hard-reloads the app iframe —
+            // the preview was flashing on every single event.
+            const beforeSig = _fileBundleSignature();
             await appsStore.refreshFiles(appId);
             await refreshContextStatus(appId);
             const snapshot = generationSnapshot.value;
@@ -937,12 +943,35 @@ async function syncAfterGeneration(appId = activeAppId.value) {
                     .map(([path]) => path);
                 generationSnapshot.value = null;
             }
-            emit('refresh');
+            const changed = _fileBundleSignature() !== beforeSig
+                || (changedPaths.value && changedPaths.value.length > 0)
+                || !beforeSig;
+            if (changed) {
+                emit('refresh');
+            }
         } finally {
             syncInFlight = null;
         }
     })();
     return syncInFlight;
+}
+
+/**
+ * Cheap fingerprint of the loaded file bundle (paths + versions). Used to decide
+ * whether a hard preview reload is warranted after a turn: reloading an
+ * iframe destroys the running app (and breaks an in-flight screenshot capture),
+ * so it must only happen when a file actually changed.
+ */
+function _fileBundleSignature() {
+    const list = fileList.value || [];
+    if (!list.length) return '';
+    return list
+        // Content hash, NOT `version`: a metadata-only edit (unlocking a file
+        // for the context) bumps the artefact version while the served bytes
+        // stay identical, which used to hard-reload the preview needlessly.
+        .map((f) => `${f.path}@${f.content_hash ?? f.version ?? ''}`)
+        .sort()
+        .join('|');
 }
 
 const isStopping = ref(false);
@@ -988,8 +1017,8 @@ const diff = computed(() => {
  * to be a full LCS alignment.
  */
 function computeDiff(before, after) {
-    const oldLines = String(before - '').split('\n');
-    const newLines = String(after - '').split('\n');
+    const oldLines = String(before ?? '').split('\n');
+    const newLines = String(after ?? '').split('\n');
 
     let start = 0;
     while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) {
@@ -1038,7 +1067,7 @@ async function previewVersion(entry) {
     isLoadingVersionContent.value = true;
     try {
         const data = await appsStore.fetchFileVersion(appId, versionPath.value, entry.version);
-        versionContent.value = data?.content - '';
+        versionContent.value = data?.content ?? '';
     } catch (e) {
         versionContent.value = '';
         uiStore.addNotification(`Could not load version ${entry.version}.`, 'error');

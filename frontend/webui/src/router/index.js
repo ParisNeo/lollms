@@ -236,12 +236,14 @@ router.beforeEach(async (to, from) => {
     return true;
   }
 
-  // Check if authenticated
+  // Check if authenticated — keep the intended destination so the user still
+  // lands where they asked after signing in (deep-link preservation).
   if (!authStore.isAuthenticated) {
-    return { name: 'Home' };
+    return { name: 'Home', query: { redirect: to.fullPath } };
   }
 
-  // Check admin privileges
+  // Check admin privileges — silently dropping the admin request is fine,
+  // but the attempted path is preserved for admins who sign in later.
   if (to.meta.requiresAdmin && !authStore.isAdmin) {
     return { name: 'Home' };
   }

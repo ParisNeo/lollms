@@ -47,7 +47,7 @@ Under **Admin → Settings**.
 
 - **Registration mode** — *Direct* or *Admin approval*.
 - **Default profile** — the model, context size and UI level a new user starts with.
-- **Settings policy** — lock or force settings (e.g. force a model, hide a section) per user or per role.
+- **Settings policy** — lock or force settings (e.g. force a model, hide a section, pin an AI capability) for every user. The catalog is derived from the same capability registry the chat composer and companion use, so a flag offered to users is always governable here too.
 - **Token quotas** — cap token consumption per user, per key or per source.
 
 ## Users
@@ -61,6 +61,7 @@ Under **Admin → Settings**.
 | **Allocate resources** | Change context size, quotas, or the model profile. |
 | **Deactivate** | Block sign-in without deleting the account. |
 | **Batch** | Send emails or apply a settings preset to a selection. |
+| **Edit** | Per-user configuration: roles, landing page, default models and the full AI capability grid (the same set as the chat composer). |
 
 See **[Users, SSO & security](/help?topic=users-and-security)** for registration modes, SSO, SCIM and moderation.
 

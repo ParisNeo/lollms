@@ -1,6 +1,6 @@
 """Admin API for the operational alert feed."""
 import datetime
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
@@ -17,7 +17,7 @@ alerts_management_router = APIRouter(tags=["Administration", "Alerts"])
 
 @alerts_management_router.get("/alerts", response_model=List[dict])
 async def list_alerts(
-    status: str = Query("open", enum=["open", "acknowledged", "all"]),
+    status: Literal["open", "acknowledged", "all"] = Query("open"),
     category: Optional[str] = Query(None),
     severity: Optional[str] = Query(None),
     limit: int = Query(200, ge=1, le=1000),

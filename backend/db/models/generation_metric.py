@@ -28,10 +28,13 @@ class GenerationMetric(Base):
     source = Column(String, default="chat", nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
 
+    # NOTE: ``user_id`` and ``username`` already get a per-column index from
+    # ``index=True`` (named ix_generation_metrics_user_id / _username). Declaring
+    # those names again here made ``Base.metadata.create_all()`` fail with
+    # "index ... already exists" on a fresh database. Only the composite index
+    # is declared explicitly.
     __table_args__ = (
         Index('ix_generation_metrics_created_user', 'created_at', 'user_id'),
-        Index('ix_generation_metrics_user_id', 'user_id'),
-        Index('ix_generation_metrics_username', 'username'),
     )
 
 # Energy & Carbon conversion constants (0.0002 kWh / 1k tokens, 400g CO2 / kWh)

@@ -24,7 +24,7 @@ Open **Settings** from the gear icon at the bottom of the sidebar. The settings 
 | 2 | **Intermediate** | Adds studios, social feed posting, comments, multi-model tools. |
 | 4 | **Advanced / Expert** | Adds discussion toolbox, auto-title, sharing and developer options. |
 
-Your administrator can lock a setting (it then appears read-only) or force a default across the instance.
+Your administrator can lock a setting (it then appears read-only) or force a default across the instance. This includes the AI capability switches — the policy matrix uses the same capability catalog as the chat composer, so a locked/pinned capability shows up disabled everywhere it appears. See **[AI capabilities](/help?topic=capabilities)**.
 
 ## General
 

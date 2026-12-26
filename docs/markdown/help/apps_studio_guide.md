@@ -54,6 +54,7 @@ The centre is split into panes: **Editor** (edit any file by hand), **Preview** 
 - The Companion reads the app's files, edits them, and the preview refreshes.
 - It can **see** the running UI (screenshots) and **read the browser console**, so when something is broken, ask it to *"check the console and fix the error"*.
 - Every edit is versioned: use the **History** button in the editor to diff and restore any file version.
+- The companion's **Settings → Capabilities** panel exposes the *same* AI capability flags as the chat composer plus app-build switches (backend, multi-file, accessibility, self-verify, console reader, art assets, multiplayer). A companion switch overrides your account flag for that app's turns only — it never affects your other chats.
 
 ---
 

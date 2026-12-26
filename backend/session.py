@@ -61,7 +61,32 @@ user_sessions: Dict[str, Dict[str, Any]] = {}
 # Authentication Cache to prevent DB bombardment during request bursts
 _token_user_cache: Dict[str, tuple] = {}
 _token_cache_lock = threading.Lock()
-TOKEN_CACHE_TTL = 10 # seconds
+# A boot burst fires ~20 authenticated requests within one second. With a 10 s
+# TTL every one of them missed the cache at once and ran its own `db.query` +
+# `db.commit()` (activity stamp) — serialising on SQLite's single writer and
+# stalling the whole server for seconds. 60 s keeps the cache warm across the
+# burst while the password-change check below still runs on every hit.
+TOKEN_CACHE_TTL = 60  # seconds
+
+# In-process backstop so concurrent requests for the same user never all try
+# to write `last_activity_at` (which contends for the SQLite write lock).
+_last_activity_write: Dict[str, float] = {}
+_last_activity_lock = threading.Lock()
+ACTIVITY_WRITE_INTERVAL_SECONDS = 300
+
+# Short-TTL cache for the Universal Model Profile resolver.
+#
+# `get_current_active_user` runs `get_universal_model_profile(db, model)` on
+# EVERY authenticated request, and that resolver queries all active bindings
+# and JSON-decodes their `model_aliases`. On a single-worker server a boot
+# burst of ~25 requests therefore did 25 binding queries (plus a small
+# `last_activity_at` write each) before anything could render — which is what
+# made every page feel slow. Profiles change only through admin actions, so a
+# few seconds of cache is plenty and the resolver stays authoritative.
+_profile_cache: Dict[Tuple[str, str], tuple] = {}
+_profile_cache_lock = threading.Lock()
+PROFILE_CACHE_TTL = 15  # seconds
+
 
 # --------------------------------------------------------------------------- #
 # Global Client Registry (prevents file descriptor exhaustion)
@@ -75,7 +100,7 @@ TOKEN_CACHE_TTL = 10 # seconds
 #   * Entries expire. Failed (degraded) clients expire quickly so a broken binding
 #     is retried after a cooldown rather than on every request.
 # --------------------------------------------------------------------------- #
-BUILD_WAIT_TIMEOUT = 2       # seconds a non-builder request waits before 503 fast-fail
+BUILD_WAIT_TIMEOUT = 15      # seconds a non-builder request waits before 503 fast-fail
 FAILURE_COOLDOWN = 60        # seconds a degraded client is reused before a retry
 REGISTRY_MAX_AGE = 1800      # seconds; keep below the MCP access token lifetime
 MCP_FAILURE_COOLDOWN = 120   # seconds to skip an MCP server whose handshake recently failed
@@ -336,36 +361,46 @@ def get_current_db_user_from_token(
             )
 
         token_iat = payload.get("iat")
-        # valid credential for them: they must authenticate through the
-        # OpenAI-compatible surface with an API key. This blocks any attempt
-        # to use a service account as an interactive WebUI session, while the
-        # API-key path (openai_v1) is unaffected.
-        from backend.account_types import is_interactive
-        if not is_interactive(getattr(user, "account_type", "human")):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Service accounts cannot authenticate interactively. Use an API key.",
-            )
-
-        token_iat = payload.get("iat")
         if user.password_changed_at is not None and token_iat is not None:
             pwd_changed = user.password_changed_at
             pwd_changed_ts = pwd_changed.replace(tzinfo=datetime.timezone.utc).timestamp() if pwd_changed.tzinfo is None else pwd_changed.timestamp()
             if (token_iat + 1) < pwd_changed_ts:
                 raise credentials_exception
 
+        # `last_activity_at` is analytics, not security: write it at most once per
+        # ACTIVITY_WRITE_INTERVAL_SECONDS per user, and never hold the SQLite write
+        # lock for a burst of concurrent requests from the same session.
         try:
             last_act = user.last_activity_at
-            if last_act is None:
+            last_activity_aware = None
+            if isinstance(last_act, datetime.datetime):
+                last_activity_aware = (
+                    last_act.replace(tzinfo=datetime.timezone.utc)
+                    if last_act.tzinfo is None else last_act
+                )
+            now_ts = now.timestamp()
+            should_write = False
+            # Claim the write slot atomically: a boot burst sends ~16 requests
+            # within one second and every one of them misses the token cache, so
+            # without this lock all 16 would try to commit (and serialise on the
+            # SQLite single writer). Only the first winner writes.
+            with _last_activity_lock:
+                last_written = _last_activity_write.get(username)
+                recently_written = (
+                    last_written is not None
+                    and (now_ts - last_written) < ACTIVITY_WRITE_INTERVAL_SECONDS
+                )
+                if not recently_written and (
+                    last_activity_aware is None
+                    or (now - last_activity_aware) > datetime.timedelta(
+                        seconds=ACTIVITY_WRITE_INTERVAL_SECONDS
+                    )
+                ):
+                    _last_activity_write[username] = now_ts
+                    should_write = True
+            if should_write:
                 user.last_activity_at = now
                 db.commit()
-                db.refresh(user)
-            elif isinstance(last_act, datetime.datetime):
-                last_activity_aware = last_act.replace(tzinfo=datetime.timezone.utc) if last_act.tzinfo is None else last_act
-                if (now - last_activity_aware) > datetime.timedelta(seconds=60):
-                    user.last_activity_at = now
-                    db.commit()
-                    db.refresh(user)
         except Exception:
             db.rollback()
 
@@ -872,6 +907,55 @@ def _collect_model_engine_knobs(profile: Dict[str, Any]) -> Dict[str, Any]:
     return knobs
 
 
+def _stabilize_whisper_stt_config(b_config: Dict[str, Any], binding_name: str) -> None:
+    """Keep the whisper STT client and its daemon on the SAME auth token.
+
+    The lollms_client whisper binding reads ``<cache_dir>/whisper_server.token``
+    only ONCE at construction and sends it as the bearer token; the daemon, if
+    spawned without a token, generates and writes a fresh one. When the token
+    file is missing/stale at construction time the client caches an empty key
+    while the daemon writes a new one -> permanent 401. Pinning ``cache_dir``
+    (app-owned, stable) and ``service_key`` (persisted token) guarantees both
+    sides agree regardless of ``lollms_data_folder`` resolution or spawn order.
+    """
+    if str(binding_name or "").lower() != "whisper":
+        return
+    cache_dir = APP_DATA_DIR / "stt" / "whisper"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return
+    b_config["cache_dir"] = str(cache_dir)
+    if not str(b_config.get("models_dir") or "").strip():
+        # Keep models next to the app-owned cache so a fresh cache_dir does not
+        # trigger a redundant re-download of the weights.
+        b_config["models_dir"] = str(cache_dir / "models")
+    token_file = cache_dir / "whisper_server.token"
+    existing_key = str(b_config.get("service_key") or "").strip()
+    if existing_key:
+        # Honour an explicit key but make sure the daemon can be launched with it.
+        if not token_file.exists():
+            try:
+                token_file.write_text(existing_key, encoding="utf-8")
+            except Exception:
+                pass
+        return
+    token = ""
+    if token_file.exists():
+        try:
+            token = token_file.read_text(encoding="utf-8").strip()
+        except Exception:
+            token = ""
+    if not token:
+        import secrets
+        token = secrets.token_hex(16)
+        try:
+            token_file.write_text(token, encoding="utf-8")
+        except Exception:
+            pass
+    b_config["service_key"] = token
+
+
 def _build_universal_profiles_for_modality(
     db: Session,
     binding_model_cls: Any,
@@ -923,6 +1007,7 @@ def _build_universal_profiles_for_modality(
     # First pass: Build concrete binding profiles & universal model profiles
     for binding in all_bindings:
         b_config = binding.config.copy() if binding.config else {}
+        _stabilize_whisper_stt_config(b_config, binding.name)
         is_binding_default = (binding.alias == active_binding_alias)
 
         binding_profiles[binding.alias] = {
@@ -2072,6 +2157,41 @@ def get_user_notebook_assets_path(username: str, notebook_id: str) -> Path:
     return path
 
 def get_universal_model_profile(
+    db: Session,
+    requested_model: Optional[str],
+    modality: str = "llm"
+) -> Tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
+    """Cached wrapper around `_resolve_universal_model_profile`.
+
+    Runs on every authenticated request (via `get_current_active_user`), so
+    the DB query + alias JSON decode is cached for a few seconds. The
+    returned profile dict is copied per call so callers cannot mutate it.
+    """
+    cache_key = (modality, (requested_model or "").strip())
+    now = time.monotonic()
+    with _profile_cache_lock:
+        cached = _profile_cache.get(cache_key)
+        if cached and cached[0] > now:
+            alias, key, cfg = cached[1]
+            return alias, key, (dict(cfg) if isinstance(cfg, dict) else cfg)
+
+    alias, key, cfg = _resolve_universal_model_profile(db, requested_model, modality)
+    cached_cfg = dict(cfg) if isinstance(cfg, dict) else cfg
+    with _profile_cache_lock:
+        _profile_cache[cache_key] = (now + PROFILE_CACHE_TTL, (alias, key, cached_cfg))
+        if len(_profile_cache) > 512:
+            _profile_cache.clear()
+    # Hand the caller its own copy so a mutation can never poison the cache.
+    return alias, key, (dict(cached_cfg) if isinstance(cached_cfg, dict) else cached_cfg)
+
+
+def invalidate_profile_cache() -> None:
+    """Drop the Universal Model Profile cache (call after binding edits)."""
+    with _profile_cache_lock:
+        _profile_cache.clear()
+
+
+def _resolve_universal_model_profile(
     db: Session,
     requested_model: Optional[str],
     modality: str = "llm"

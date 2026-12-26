@@ -118,6 +118,7 @@ _FIELD_LABELS = {
     "word_enabled": "Word",
     "excel_enabled": "Excel",
     "office_tools_enabled": "Office Tools",
+    "enable_pptx_builder": "PPTX Builder",
     "enable_pdf": "PDF Tools",
     "enable_powerbi": "Power BI",
     "enable_outlook": "Outlook",
@@ -126,11 +127,11 @@ _FIELD_LABELS = {
     "enable_generate_music": "Music Generation",
     "enable_edit_music": "Music Editing",
     "enable_synthesize_speech": "Text-to-Speech",
+    "enable_stt": "Speech-to-Text",
     "suppress_images": "Suppress Vision",
     "enable_vlm_query": "VLM Query Fallback",
     "enable_computer_use": "Computer Use",
     "enable_code_execution": "Code Execution",
-    "auto_approve_python": "Auto-Approve Python",
     "allow_dynamic_tools": "Dynamic Tools",
     "enable_toolset_editing": "Toolset Editing",
     "enable_toolsmith": "Toolsmith",
@@ -200,12 +201,15 @@ def _infer_category(name: str) -> str:
         return "Personality Studio"
     if name.startswith(("skills_", "enable_skill", "enable_toolsmith", "enable_code", "allow_dynamic")):
         return "Skills & Tools"
+    # Office prefixes must be tested BEFORE the generic ``enable_`` catch-all,
+    # otherwise ``enable_pdf`` / ``enable_powerbi`` / ``enable_pptx_builder`` …
+    # fall into "Chat Capabilities".
+    if name.startswith(("powerpoint_", "word_", "excel_", "office_tools", "enable_powerbi", "enable_outlook", "enable_pdf", "enable_pptx_builder")):
+        return "Office"
     if name.startswith(("enable_", "auto_", "artefacts_", "inline_widgets", "form_building", "note_generation")):
         return "Chat Capabilities"
     if name.startswith(("herd_", "orchestrator", "dynamic_effort", "list_available_models")):
         return "Orchestration"
-    if name.startswith(("powerpoint_", "word_", "excel_", "office_tools", "enable_powerbi", "enable_outlook", "enable_pdf")):
-        return "Office"
     if name.startswith(("message_", "ai_response", "force_ai_response", "reasoning_")):
         return "Generation"
     if name.startswith(("preferred_", "first_", "family_", "email", "birth_", "icon")):
@@ -265,7 +269,12 @@ def _build_field_catalog() -> List[PolicyField]:
     catalog_by_name: Dict[str, PolicyField] = {}
 
     # 1) Every reflected User column (base set — includes all chat flags).
+    # ``auto_approve_python`` was removed from lollms_client: the DB column is
+    # kept for backward compatibility but must not be offered as a capability.
+    _RETIRED_FLAGS = {"auto_approve_python"}
     for name, ctype in column_types.items():
+        if name in _RETIRED_FLAGS:
+            continue
         catalog_by_name[name] = PolicyField(
             field_name=name,
             label=_FIELD_LABELS.get(
@@ -280,7 +289,7 @@ def _build_field_catalog() -> List[PolicyField]:
 
     # 2) UserUpdate fields — fill in any not already covered and enrich descriptions.
     for name, field_info in UserUpdate.model_fields.items():
-        if name in blocked:
+        if name in blocked or name in _RETIRED_FLAGS:
             continue
 
         clean_type = str(field_info.annotation).lower()

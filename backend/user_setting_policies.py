@@ -34,6 +34,11 @@ from typing import Any, Dict, Iterable, Optional, Tuple
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 
+from backend.capability_registry import (
+    CAPABILITY_FLAGS,
+    GROUP_ORDER as CAPABILITY_GROUP_ORDER,
+    capability_flag_map,
+)
 from backend.db.models.config import GlobalConfig
 from backend.db.models.user import User
 
@@ -79,17 +84,9 @@ _NON_MANAGED_COLUMNS = frozenset({
     "ttv_binding_model_name", "ttv_models_config",
     "safe_store_vectorizer", "active_personality_id", "active_voice_id",
     "last_discussion_id",
-})
-
-# Capability flags that are NOT backed by a ``User`` ORM column but are still
-# governable by administrators. These are enforced in router code (e.g.
-# ``backend/routers/personalities.py`` gates the persona skill/tool editors on
-# them) rather than being stored per-user, so they must be injected into the
-# registry explicitly — otherwise ``save_policies`` silently drops them (the
-# admin toggle would appear to work but never take effect).
-_INJECTED_BOOLEAN_FLAGS = frozenset({
-    "personality_skills_editable",
-    "personality_tools_editable",
+    # retired capability flags — the column is kept for backward compatibility
+    # but lollms_client no longer honours it (removed in the chat() flags API).
+    "auto_approve_python",
 })
 
 # Columns whose values are lists/objects (JSON columns) — surfaced separately in
@@ -101,54 +98,26 @@ _JSON_COLUMNS = frozenset({
     "tti_models_config", "tts_models_config", "stt_models_config", "ttv_models_config",
 })
 
-# Groups mirror ChatInput.vue ``capabilityGroupMeta`` plus a few core buckets.
-# Every key in _GROUP_MEMBERSHIP must be a managed column; unknown columns fall
-# into the ``misc`` group at the end so nothing is silently invisible.
-_GROUP_ORDER: Tuple[Tuple[str, str], ...] = (
-    ("conversation", "Conversation & Artefacts"),
-    ("skills", "Skills"),
-    ("memory", "Memory"),
-    ("knowledge", "Knowledge & RAG"),
-    ("images", "Images"),
-    ("office", "Office Documents"),
-    ("media", "Media Generation"),
-    ("vision", "Vision & Automation"),
-    ("tools", "Code & Tools"),
-    ("advanced", "Orchestration"),
-    ("diagnostics", "Streaming & Diagnostics"),
-    ("lifestyle", "Lifestyle"),
+# Groups mirror the shared capability registry plus a few non-capability
+# buckets (RAG tuning, appearance, misc). Every key in _GROUP_MEMBERSHIP must
+# be a managed column; unknown columns fall into the ``misc`` group at the end
+# so nothing is silently invisible.
+_GROUP_ORDER: Tuple[Tuple[str, str], ...] = tuple(CAPABILITY_GROUP_ORDER) + (
     ("rag", "RAG Tuning"),
     ("appearance", "Appearance & Locale"),
     ("misc", "Other"),
 )
 
+# Capability group membership comes from the single-source registry; this module
+# only adds the non-capability settings (profile, RAG tuning, appearance, …).
 _GROUP_MEMBERSHIP: Dict[str, str] = {
-    # conversation
-    "artefacts_enabled": "conversation",
-    "auto_activate_artefacts": "conversation",
-    "note_generation_enabled": "conversation",
-    "inline_widgets_enabled": "conversation",
-    "form_building_enabled": "conversation",
-    "enable_books": "conversation",
+    **{flag["key"]: flag["group"] for flag in CAPABILITY_FLAGS},
+    # non-capability conversation
     "chat_active": "conversation",
-    # skills
-    "skills_building_enabled": "skills",
-    "skills_library_enabled": "skills",
-    "enable_skill_editing": "skills",
-    "enable_skillmaker": "skills",
-    # memory
-    "memory_enabled": "memory",
-    "auto_memory_enabled": "memory",
-    "enable_episodic_memory": "memory",
-    "enable_deep_memory_pulling": "memory",
+    # non-capability memory
     "include_memory_date_in_context": "memory",
     "put_thoughts_in_context": "memory",
-    # knowledge
-    "prehydrate_rag": "knowledge",
-    "enable_data_tools": "knowledge",
-    # images
-    "image_generation_enabled": "images",
-    "image_editing_enabled": "images",
+    # non-capability images
     "image_annotation_enabled": "images",
     "activate_generated_images": "images",
     "image_generation_system_prompt": "images",
@@ -162,56 +131,20 @@ _GROUP_MEMBERSHIP: Dict[str, str] = {
     "max_image_height": "images",
     "compress_images": "images",
     "image_compression_quality": "images",
-    # office
-    "powerpoint_enabled": "office",
-    "word_enabled": "office",
-    "excel_enabled": "office",
+    # non-capability office (legacy monolithic flag)
     "office_tools_enabled": "office",
-    "enable_pdf": "office",
-    "enable_powerbi": "office",
-    "enable_outlook": "office",
-    # media
-    "enable_generate_video": "media",
-    "enable_edit_video": "media",
-    "enable_generate_music": "media",
-    "enable_edit_music": "media",
-    "enable_synthesize_speech": "media",
-    # vision
-    "suppress_images": "vision",
-    "enable_vlm_query": "vision",
-    "enable_computer_use": "vision",
-    # tools
-    "enable_code_execution": "tools",
-    "auto_approve_python": "tools",
-    "allow_dynamic_tools": "tools",
-    "enable_toolset_editing": "tools",
-    "enable_toolsmith": "tools",
-    "compact_workspace_tree": "tools",
-    # advanced
-    "orchestrator_mode": "advanced",
-    "dynamic_effort": "advanced",
-    "list_available_models": "advanced",
+    # non-capability advanced
     "reasoning_activation": "advanced",
     "reasoning_effort": "advanced",
     "reasoning_summary": "advanced",
     "rlm_enabled": "advanced",
-    # diagnostics
-    "forward_artefact_chunks": "diagnostics",
-    "enable_in_message_status": "diagnostics",
-    "clean_reasoning_at_save": "diagnostics",
-    "verbose": "diagnostics",
-    "debug": "diagnostics",
-    "debug_export": "diagnostics",
-    # lifestyle
-    "herd_mode_enabled": "lifestyle",
+    # non-capability lifestyle
     "herd_participants": "lifestyle",
     "herd_precode_participants": "lifestyle",
     "herd_postcode_participants": "lifestyle",
     "herd_rounds": "lifestyle",
     "herd_dynamic_mode": "lifestyle",
     "herd_model_pool": "lifestyle",
-    "scheduler_enabled": "lifestyle",
-    "street_view_enabled": "lifestyle",
     "google_drive_enabled": "lifestyle",
     "google_calendar_enabled": "lifestyle",
     "google_gmail_enabled": "lifestyle",
@@ -304,6 +237,7 @@ def get_manageable_settings() -> Dict[str, Dict[str, Any]]:
     registry: Dict[str, Dict[str, Any]] = {}
 
     group_labels = dict(_GROUP_ORDER)
+    capability_map = capability_flag_map()
 
     for column in mapper.columns:
         key = column.key
@@ -316,9 +250,10 @@ def get_manageable_settings() -> Dict[str, Dict[str, Any]]:
             col_type = "json"
 
         group = _GROUP_MEMBERSHIP.get(key, "misc")
+        cap = capability_map.get(key)
         registry[key] = {
             "key": key,
-            "label": key.replace("_", " ").replace("enable ", "").strip().title(),
+            "label": str(cap["label"]) if cap else key.replace("_", " ").replace("enable ", "").strip().title(),
             "type": col_type,
             "group": group,
             "group_label": group_labels.get(group, group.title()),

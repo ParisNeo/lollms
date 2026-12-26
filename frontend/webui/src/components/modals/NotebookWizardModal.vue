@@ -361,7 +361,7 @@ async function stopBuilding() {
 watch(buildingTask, async (newTask, oldTask) => {
     if (!newTask) return;
     
-    console.log(`[NotebookWizard] Task status changed: ${newTask.status}`);
+
     
     // Task finished successfully
     if (newTask.status === 'completed') {
@@ -397,7 +397,6 @@ watch(() => tasksStore.tasks, (newTasks) => {
     
     const task = newTasks.find(t => t.id === buildingTaskId.value);
     if (task && ['completed', 'failed', 'cancelled'].includes(task.status)) {
-        console.log(`[NotebookWizard] Detected task completion via tasks array: ${task.status}`);
         // The watch on buildingTask should handle this, but force a check
         if (buildingNotebookId.value) {
             notebookStore.selectNotebook(buildingNotebookId.value);

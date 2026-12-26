@@ -153,6 +153,141 @@ def build_core_router(router: APIRouter):
             "is_active_generation": is_active_generation
         }
 
+    def _export_title(discussion_obj) -> str:
+        """Best-effort title of the discussion (wrapper shapes vary)."""
+        for candidate in (
+            getattr(getattr(discussion_obj, "discussion", None), "title", None),
+            getattr(discussion_obj, "title", None),
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        metadata = getattr(discussion_obj, "discussion_metadata", None)
+        if isinstance(metadata, dict):
+            title = metadata.get("title")
+            if isinstance(title, str) and title.strip():
+                return title.strip()
+        return ""
+
+    def _export_messages(discussion_obj):
+        """Messages of the discussion's current branch, oldest first."""
+        try:
+            branch_tip = discussion_obj.active_branch_id
+            if branch_tip is None and hasattr(discussion_obj, "get_current_branch_id"):
+                branch_tip = discussion_obj.get_current_branch_id()
+            if branch_tip is None:
+                return []
+            return list(discussion_obj.get_branch(branch_tip) or [])
+        except Exception as exc:
+            trace_exception(exc)
+            return []
+
+    # ------------------------------------------------------------------
+    # Image scrubbing for exports
+    #
+    # A discussion can carry images inline (data: URIs) or in its
+    # message `images` list.  Pasted into a clipboard those become tens
+    # of kilobytes of base64 (or a broken `[object Object]`), so the
+    # exporters replace them with a readable placeholder instead.
+    # ------------------------------------------------------------------
+    _export_re_cache: dict = {}
+
+    def _image_placeholder_registry():
+        if not _export_re_cache:
+            import re as _re
+            # `![alt](data:image/png;base64,....)` and bare data URIs.
+            _export_re_cache["data"] = _re.compile(
+                r"!\[(?P<alt>[^\]]*)\]\(\s*(?P<uri>data:image/[^)\s]+)\s*\)"
+                r"|(?P<bare>data:image/[^\s)\"']+)"
+            )
+            _export_re_cache["img_tag"] = _re.compile(r"<img\b[^>]*>", _re.IGNORECASE)
+        return _export_re_cache["data"], _export_re_cache["img_tag"]
+
+    def _scrub_images_for_export(content: str) -> str:
+        """Replace embedded images with a compact placeholder."""
+        if not content:
+            return content
+        data_re, img_tag_re = _image_placeholder_registry()
+        content = data_re.sub(
+            lambda m: f"![{m.group('alt') or 'image'}](image)" if m.group(0).startswith("![") else "[image]",
+            content,
+        )
+        content = img_tag_re.sub("[image]", content)
+        return content
+
+    def _export_discussion_markdown(discussion_obj, title: str) -> str:
+        """Render the discussion as Markdown.
+
+        ``lollms_client``'s Discussion exposes no export helper, so the
+        document is assembled here from the active branch's messages.
+        """
+        lines = [f"# {title or 'Discussion'}", ""]
+        for msg in _export_messages(discussion_obj):
+            content = _scrub_images_for_export((getattr(msg, "content", "") or "")).strip()
+            images = getattr(msg, "images", None) or []
+            image_count = len(images) if isinstance(images, list) else 0
+            if not content and not image_count:
+                continue
+            sender_type = (getattr(msg, "sender_type", "") or "").lower()
+            sender = getattr(msg, "sender", "") or ""
+            if sender_type == "user":
+                heading = "**You**"
+            elif sender_type == "assistant":
+                heading = f"**{sender or 'Assistant'}**"
+            else:
+                heading = f"**{sender or sender_type or 'System'}**"
+            lines.append(f"### {heading}")
+            lines.append("")
+            if content:
+                lines.append(content)
+            if image_count:
+                if content:
+                    lines.append("")
+                lines.append(", ".join(["[image]"] * image_count))
+            lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
+
+    def _export_discussion_latex(discussion_obj, title: str) -> str:
+        """Render the discussion as a minimal LaTeX document."""
+        def _escape(text: str) -> str:
+            for char, repl in (
+                ("\\", r"\textbackslash{}"),
+                ("&", r"\&"),
+                ("%", r"\%"),
+                ("$", r"\$"),
+                ("#", r"\#"),
+                ("_", r"\_"),
+                ("{", r"\{"),
+                ("}", r"\}"),
+                ("~", r"\textasciitilde{}"),
+                ("^", r"\textasciicircum{}"),
+            ):
+                text = text.replace(char, repl)
+            return text
+
+        parts = [
+            r"\documentclass{article}",
+            r"\usepackage[utf8]{inputenc}",
+            r"\begin{document}",
+            r"\section*{" + _escape(title or "Discussion") + "}",
+        ]
+        for msg in _export_messages(discussion_obj):
+            content = _scrub_images_for_export((getattr(msg, "content", "") or "")).strip()
+            if not content:
+                continue
+            sender_type = (getattr(msg, "sender_type", "") or "").lower()
+            sender = getattr(msg, "sender", "") or ""
+            if sender_type == "user":
+                heading = "You"
+            elif sender_type == "assistant":
+                heading = sender or "Assistant"
+            else:
+                heading = sender or sender_type or "System"
+            parts.append(r"\subsection*{" + _escape(heading) + "}")
+            parts.append(_escape(content))
+            parts.append("")
+        parts.append(r"\end{document}")
+        return "\n".join(parts) + "\n"
+
     @router.get("/{discussion_id}/export_markdown", status_code=200)
     async def export_discussion_markdown(
         discussion_id: str,
@@ -165,7 +300,7 @@ def build_core_router(router: APIRouter):
         discussion_obj, _, _, _ = await get_discussion_and_owner_for_request(discussion_id, current_user, db)
         if discussion_obj is None:
             raise HTTPException(status_code=404, detail="Discussion not found.")
-        markdown_content = discussion_obj.export_discussion_as_markdown()
+        markdown_content = _export_discussion_markdown(discussion_obj, _export_title(discussion_obj))
 
         return {"markdown": markdown_content}
 
@@ -181,7 +316,7 @@ def build_core_router(router: APIRouter):
         discussion_obj, _, _, _ = await get_discussion_and_owner_for_request(discussion_id, current_user, db)
         if discussion_obj is None:
             raise HTTPException(status_code=404, detail="Discussion not found.")
-        latex_content = discussion_obj.export_discussion_as_latex()
+        latex_content = _export_discussion_latex(discussion_obj, _export_title(discussion_obj))
 
         return {"latex": latex_content}
 

@@ -1,5 +1,6 @@
 <script setup>
-import { ref, onMounted } from 'vue';
+import { ref } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '../../stores/auth';
 import { useUiStore } from '../../stores/ui';
 import GenericModal from './GenericModal.vue';
@@ -7,6 +8,22 @@ import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 
 const authStore = useAuthStore();
 const uiStore = useUiStore();
+const route = useRoute();
+const router = useRouter();
+
+/**
+ * After a successful sign-in, return the user to the route the auth guard
+ * bounced them from (`?redirect=`). Only same-origin, in-app paths are
+ * accepted, so a crafted `?redirect=https://evil.example` cannot be used
+ * as an open redirect.
+ */
+function followPendingRedirect() {
+  const target = route.query.redirect;
+  if (typeof target !== 'string') return;
+  if (!target.startsWith('/') || target.startsWith('//')) return;
+  uiStore.closeModal('login');
+  router.push(target);
+}
 
 const username = ref('');
 const password = ref('');
@@ -26,13 +43,15 @@ const handleLogin = async () => {
   errorMessage.value = '';
   try {
     const result = await authStore.login(username.value, password.value);
-    
+
     if (result && result.email_verification_required) {
         isEmailVerificationRequired.value = true;
         tempToken.value = result.temp_token;
         emailHint.value = result.email_hint || 'your registered email';
         return;
     }
+
+    followPendingRedirect();
   } catch (error) {
     errorMessage.value = error.response?.data?.detail || 'Login failed. Please check your credentials.';
   } finally {
@@ -50,6 +69,7 @@ const handleVerifyCode = async () => {
     errorMessage.value = '';
     try {
         await authStore.verifyEmailCode(tempToken.value, emailVerificationCode.value.trim());
+        followPendingRedirect();
     } catch (error) {
         errorMessage.value = error.response?.data?.detail || 'Invalid or expired verification code.';
     } finally {

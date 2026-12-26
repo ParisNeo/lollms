@@ -114,6 +114,12 @@ def _serialize_discussion_summary(row: dict, *, title: Optional[str] = None,
     resolved_group = group_id if group_id is not None else raw_meta.get('group_id')
     resolved_has_art = has_artefacts if has_artefacts is not None else bool(raw_meta.get('has_artefacts', False))
 
+    # `discussion_metadata` can carry the full `_artefacts` payload (tens of MB
+    # of artefact content per discussion). The list endpoint must never ship
+    # that: the UI only needs `has_artefacts` (already a top-level field) and the
+    # small metadata keys. Strip the heavy payload from the list response.
+    slim_meta = {k: v for k, v in raw_meta.items() if k not in ("_artefacts",)}
+
     return DiscussionInfo(
         id=row.get('id'),
         title=resolved_title,
@@ -123,7 +129,7 @@ def _serialize_discussion_summary(row: dict, *, title: Optional[str] = None,
         created_at=created,
         updated_at=updated,
         last_activity_at=updated,
-        discussion_metadata=raw_meta,
+        discussion_metadata=slim_meta,
         active_branch_id=row.get('active_branch_id'),
         group_id=resolved_group,
         permission_level=permission_level,
@@ -173,29 +179,77 @@ def build_discussions_router():
                 return []
             dm = get_user_discussion_manager(username)
 
-            discussions_from_db = dm.list_discussions() or []
+            # `LollmsDataManager.list_discussions()` reads AND JSON-decodes the whole
+            # `discussion_metadata` column for every row. That column can hold the
+            # full `_artefacts` payload (tens of MB per discussion; 133 MB in a real
+            # account here), so the call cost ~1 s per listing. Project only the
+            # summary columns we use; the small metadata keys are fetched below with
+            # SQL `json_extract`.
+            with dm.get_session() as s_list:
+                discussions_from_db = [
+                    {
+                        "id": row.id,
+                        "created_at": row.created_at,
+                        "updated_at": row.updated_at,
+                        "active_branch_id": row.active_branch_id,
+                    }
+                    for row in s_list.query(
+                        dm.DiscussionModel.id,
+                        dm.DiscussionModel.created_at,
+                        dm.DiscussionModel.updated_at,
+                        dm.DiscussionModel.active_branch_id,
+                    ).order_by(
+                        dm.DiscussionModel.updated_at.is_(None),
+                        dm.DiscussionModel.updated_at.desc(),
+                    ).all()
+                ]
             starred_ids = {star.discussion_id for star in db.query(UserStarredDiscussion.discussion_id).filter(UserStarredDiscussion.user_id == db_user.id).all()}
             owned_shared_ids = {row[0] for row in db.query(SharedDiscussionLink.discussion_id).filter(SharedDiscussionLink.owner_user_id == db_user.id).distinct().all()}
 
             # `LollmsDataManager.list_discussions()` intentionally omits the raw
             # `discussion_metadata` column (it only returns summary columns). We
-            # therefore read the real metadata in a single direct DB roundtrip so
-            # that space separation (e.g. `voice_project_kind`) works reliably.
+            # therefore read the metadata keys we actually use. The column can hold
+            # the full `_artefacts` payload (tens of MB per discussion), so read it
+            # with SQL `json_extract` when available: only the small keys cross into
+            # Python instead of the whole blob (which cost ~1 s per call here).
             metadata_by_id: Dict[str, dict] = {}
+            _META_KEYS = (
+                "title", "group_id", "has_artefacts",
+                "rag_datastore_ids", "active_tools",
+                "voice_project_kind", "comic_project_kind",
+                "character_project_kind", "app_project_kind",
+                "personality_builder_kind",
+            )
             try:
                 with dm.get_session() as s_meta:
-                    for d_id, raw_meta in s_meta.query(
-                        dm.DiscussionModel.id,
-                        dm.DiscussionModel.discussion_metadata,
-                    ).all():
-                        if isinstance(raw_meta, str):
-                            try:
-                                raw_meta = json.loads(raw_meta)
-                            except Exception:
-                                raw_meta = {}
-                        metadata_by_id[d_id] = raw_meta if isinstance(raw_meta, dict) else {}
-            except Exception as meta_err:
-                print(f"Warning: loading discussion metadata: {meta_err}")
+                    proj = [dm.DiscussionModel.id] + [
+                        db.func.json_extract(dm.DiscussionModel.discussion_metadata, f"$.{key}")
+                        .label(key)
+                        for key in _META_KEYS
+                    ]
+                    for row in s_meta.query(*proj).all():
+                        metadata_by_id[row[0]] = {
+                            key: row[idx]
+                            for idx, key in enumerate(_META_KEYS, start=1)
+                            if row[idx] is not None
+                        }
+            except Exception:
+                # JSON1 unavailable (or the metadata is not valid JSON for a row):
+                # fall back to the previous full read so behaviour is unchanged.
+                try:
+                    with dm.get_session() as s_meta:
+                        for d_id, raw_meta in s_meta.query(
+                            dm.DiscussionModel.id,
+                            dm.DiscussionModel.discussion_metadata,
+                        ).all():
+                            if isinstance(raw_meta, str):
+                                try:
+                                    raw_meta = json.loads(raw_meta)
+                                except Exception:
+                                    raw_meta = {}
+                            metadata_by_id[d_id] = raw_meta if isinstance(raw_meta, dict) else {}
+                except Exception as meta_err:
+                    print(f"Warning: loading discussion metadata: {meta_err}")
 
             def _parse_meta(d_entry):
                 if isinstance(d_entry, dict):

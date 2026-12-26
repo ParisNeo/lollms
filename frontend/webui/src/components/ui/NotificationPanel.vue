@@ -1,7 +1,8 @@
 <script setup>
-import { computed, watch, onUnmounted, ref } from 'vue';
+import { watch, onUnmounted, ref } from 'vue';
 import { useUiStore } from '../../stores/ui';
 import { storeToRefs } from 'pinia';
+import router from '../../router';
 
 // Import Icon Components
 import IconInfo from '../../assets/icons/IconInfo.vue';
@@ -64,14 +65,10 @@ const handleClose = (notificationId) => {
 };
 
 const clearAll = () => {
-    // Clear all timers first
+    // Clear all dismissal timers first so they cannot fire against a cleared list.
     Object.values(timers.value).forEach(clearTimeout);
     timers.value = {};
-    // Assuming uiStore has a clear method or we empty the array if exposed
-    if (uiStore.notifications) {
-        // If we can't replace the array ref directly, we splice it
-        uiStore.notifications.splice(0, uiStore.notifications.length);
-    }
+    uiStore.notifications.splice(0, uiStore.notifications.length);
 };
 
 const copyMessage = (message) => {
@@ -80,19 +77,10 @@ const copyMessage = (message) => {
 
 function navigateFromNotification(notification) {
   const action = notification?.action;
-  if (action?.route) {
-    // Do not remove the alert notification — the underlying alert may still be
-    // open. Navigating is a shortcut, not an acknowledgement. The admin closes
-    // the toast explicitly, or acknowledges the alert from the panel.
-    const router = (window.__lollmsVueRouter || null);
-    if (router && typeof router.push === 'function') {
-      router.push(action.route);
-    } else {
-      // Fallback: hard navigation preserves the route in the URL, which the
-      // admin view reads on mount (`route.query.section`).
-      window.location.assign(action.route);
-    }
-  }
+  if (!action?.route) return;
+  // Do not remove the alert notification — the underlying alert may still be
+  // open. Navigating is a shortcut, not an acknowledgement.
+  router.push(action.route);
 }
 
 watch(notifications, (currentNotifications) => {
@@ -119,35 +107,36 @@ onUnmounted(() => {
 <template>
   <div class="fixed bottom-4 right-4 z-[9999] w-full max-w-sm space-y-2 flex flex-col items-end pointer-events-none">
     <!-- Clear All Button -->
-    <button 
-        v-if="notifications.length > 0" 
-        @click="uiStore.notifications = []"
+    <button
+        v-if="notifications.length > 0"
+        @click="clearAll"
         class="pointer-events-auto mb-2 px-4 py-2 bg-gray-900/90 backdrop-blur text-white text-xs font-bold uppercase tracking-wider rounded-full shadow-2xl hover:bg-black transition-all flex items-center gap-2 border border-white/10"
     >
-        <IconTrash class="w-3.5 h-3.5" /> Clear All Alerts
+        <IconTrash class="w-3.5 h-3.5" aria-hidden="true" /> Clear All Alerts
     </button>
 
     <transition-group name="list">
       <div
         v-for="notification in notifications"
         :key="notification.id"
-        class="flex items-start p-3 rounded-md shadow-lg w-full group/notify border border-white/10"
+        class="relative flex items-start p-3 rounded-md shadow-lg w-full group/notify border border-white/10"
         :class="getTypeClass(notification.type)"
         @mouseenter="pauseAndClearTimer(notification.id)"
         @mouseleave="startTimer(notification, 1000)"
       >
         <!-- Individual Close Button (Kill Button) -->
-        <button 
+        <button
             @click.stop="handleClose(notification.id)"
-            class="absolute -top-2 -right-2 w-6 h-6 bg-gray-900 text-white rounded-full flex items-center justify-center shadow-lg opacity-0 group-hover/notify:opacity-100 transition-opacity z-10 hover:bg-black"
+            class="absolute -top-2 -right-2 w-6 h-6 bg-gray-900 text-white rounded-full flex items-center justify-center shadow-lg opacity-0 group-hover/notify:opacity-100 focus:opacity-100 transition-opacity z-10 hover:bg-black focus:outline-none focus:ring-2 focus:ring-white/50"
             title="Dismiss"
         >
-            <IconClose class="w-3.5 h-3.5" />
+            <span class="sr-only">Dismiss notification</span>
+            <IconClose class="w-3.5 h-3.5" aria-hidden="true" />
         </button>
 
         <div class="flex items-center grow min-w-0">
           <div class="shrink-0 w-6 h-6 flex items-center justify-center">
-            <component :is="getIcon(notification.type)" class="h-5 w-5" />
+            <component :is="getIcon(notification.type)" class="h-5 w-5" aria-hidden="true" />
           </div>
           <div class="ml-3 text-sm font-medium break-words">
              <p v-if="notification.type === 'broadcast'" class="font-bold text-xs uppercase opacity-80">
@@ -174,7 +163,7 @@ onUnmounted(() => {
             title="Copy message"
           >
             <span class="sr-only">Copy message</span>
-            <component :is="getIcon('copy')" class="h-4 w-4" />
+            <component :is="getIcon('copy')" class="h-4 w-4" aria-hidden="true" />
           </button>
           <button
             class="p-1 rounded-full hover:bg-black/20 focus:outline-none focus:ring-2 focus:ring-white/50 transition-colors"
@@ -182,7 +171,7 @@ onUnmounted(() => {
             title="Close notification"
           >
             <span class="sr-only">Close notification</span>
-            <component :is="getIcon('close')" class="h-4 w-4" />
+            <component :is="getIcon('close')" class="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
       </div>

@@ -109,16 +109,31 @@ def build_tts_router(router: APIRouter):
             if not cleaned_text:
                 raise HTTPException(status_code=400, detail="Input text for speech generation is empty.")
 
+            # Route through the engine capability layer so every binding contract
+            # feature (preset voice vs. reference_audio cloning, model family,
+            # extra controls) is honoured exactly like the Voice Studio path.
             def _generate():
-                return lc.tts.generate_audio(
-                    text=cleaned_text,
-                    voice=voice_to_use,
-                    model=model_to_use,
-                    language=language_to_use
-                )
+                from backend.generation import tts_engine
+                if voice_to_use and Path(str(voice_to_use)).exists():
+                    result = tts_engine.synthesize(
+                        lc.tts,
+                        cleaned_text,
+                        model=model_to_use,
+                        reference_audio=str(voice_to_use),
+                        language=language_to_use,
+                    )
+                else:
+                    result = tts_engine.synthesize(
+                        lc.tts,
+                        cleaned_text,
+                        model=model_to_use,
+                        voice=voice_to_use,
+                        language=language_to_use,
+                    )
+                return result["audio_bytes"]
 
-            raw_audio = await loop.run_in_executor(executor, _generate)
-            audio_bytes = _normalize_raw_tts_output(raw_audio)
+            audio_bytes = await loop.run_in_executor(executor, _generate)
+            audio_bytes = _normalize_raw_tts_output(audio_bytes)
 
             return Response(
                 content=audio_bytes,

@@ -33,6 +33,12 @@ logger = logging.getLogger(__name__)
 _TTS_PROBE_METHODS = (
     "list_models",
     "list_voices",
+    # Profile-aware voice hook + default-voice selection (binding contract §1.2)
+    "list_voices_for_profile",
+    "set_voice",
+    # Custom/cloned voice management on the binding itself
+    "upload_voice",
+    "delete_voice",
     "list_zoo_models",
     "list_installed_models",
     "list_cloning_models",
@@ -42,12 +48,17 @@ _TTS_PROBE_METHODS = (
     "is_local",
     "is_server_running",
     "has_active_resources",
+    # Resource contract: free memory for a loaded model
+    "unload_model",
+    "release_resources",
+    "install_model",
     "resource_port",
     "resource_footprint",
     "resource_priority",
     "resource_unload_endpoint",
     "check_installation",
     "list_devices",
+    "set_device",
     "get_loaded_models",
     "is_model_loaded",
     "get_server_logs",
@@ -148,6 +159,9 @@ def engine_status(engine: Any) -> Dict[str, Any]:
     except Exception:
         status["loaded_models"] = []
 
+    status["model_loaded"] = bool(_safe_call(engine, "is_model_loaded", default=False))
+    status["has_active_resources"] = bool(_safe_call(engine, "has_active_resources", default=False))
+
     last_error = _safe_call(engine, "get_last_error", default=None)
     if last_error:
         status["last_error"] = str(last_error)
@@ -224,16 +238,75 @@ def list_models(engine: Any) -> Dict[str, Any]:
     }
 
 
-def list_voices(engine: Any, model: Optional[str] = None) -> Dict[str, Any]:
-    """Preset voices of the active (or requested) model."""
+def list_voices(engine: Any, model: Optional[str] = None, profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Preset voices of the active (or requested) model.
+
+    ``list_voices_for_profile(profile)`` is the profile-aware hook mandated by
+    the binding contract (docs §1.2) and is preferred when the binding provides
+    it and a profile was supplied; otherwise we fall back to ``list_voices``.
+    """
     if engine is None:
         return {"voices": [], "model": model, "available": False}
     voices: List[str] = []
-    if model and _has(engine, "list_voices"):
+    if profile and _has(engine, "list_voices_for_profile"):
+        voices = _coerce_str_list(_safe_call(engine, "list_voices_for_profile", default=[], profile=profile))
+    if not voices and model and _has(engine, "list_voices"):
         voices = _coerce_str_list(_safe_call(engine, "list_voices", default=[], model=model))
     if not voices:
         voices = _coerce_str_list(_safe_call(engine, "list_voices", default=[]))
-    return {"voices": voices, "model": model, "available": bool(voices)}
+    return {"voices": voices, "model": model, "available": bool(voices),
+            "profile_aware": _has(engine, "list_voices_for_profile")}
+
+
+def set_voice(engine: Any, voice: Optional[str], profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Select the default voice for the binding/profile (docs §1.2).
+
+    Returns the binding's rich envelope when it provides one (including the
+    ``outputs`` options block a UI can use to refresh its voice dropdown), or a
+    compact ``{status, voice}`` fallback.
+    """
+    if engine is None or not _has(engine, "set_voice"):
+        return {"supported": False, "status": False, "message": "This TTS binding does not support set_voice."}
+    result = _safe_call(engine, "set_voice", default=None, voice=voice, profile=profile)
+    if isinstance(result, dict):
+        payload = dict(result)
+        payload.setdefault("supported", True)
+        payload.setdefault("voice", voice)
+        return payload
+    return {"supported": True, "status": bool(result) if result is not None else True, "voice": voice}
+
+
+def upload_voice(engine: Any, path: str, name: Optional[str] = None) -> Dict[str, Any]:
+    """Register a custom/cloned voice with the binding itself (XTTS, voxtral…)."""
+    if engine is None or not _has(engine, "upload_voice"):
+        return {"supported": False, "ok": False}
+    if not path or not Path(path).exists():
+        return {"supported": True, "ok": False, "error": "Reference audio file not found."}
+    result = _safe_call(engine, "upload_voice", default=None, path=path, name=name)
+    return {"supported": True, "ok": result is not False and result is not None, "details": result}
+
+
+def delete_voice(engine: Any, name: str) -> Dict[str, Any]:
+    """Remove a custom voice previously registered with the binding."""
+    if engine is None or not _has(engine, "delete_voice"):
+        return {"supported": False, "ok": False}
+    if not name:
+        return {"supported": True, "ok": False, "error": "Voice name is required."}
+    result = _safe_call(engine, "delete_voice", default=None, name=name)
+    return {"supported": True, "ok": result is not False and result is not None, "details": result}
+
+
+def unload_model(engine: Any, model_name: Optional[str] = None) -> Dict[str, Any]:
+    """Free the loaded model's memory (binding resource contract, docs §1.3)."""
+    if engine is None:
+        return {"supported": False, "ok": False}
+    if _has(engine, "unload_model"):
+        ok = _safe_call(engine, "unload_model", default=False, model_name=model_name)
+        return {"supported": True, "ok": bool(ok)}
+    if _has(engine, "release_resources"):
+        ok = _safe_call(engine, "release_resources", default=False)
+        return {"supported": True, "ok": bool(ok)}
+    return {"supported": False, "ok": False}
 
 
 def supports_cloning(engine: Any, model: Optional[str] = None) -> bool:
@@ -394,6 +467,11 @@ def synthesize(
     task: Optional[str] = None,
     speed: Optional[float] = None,
     instruct: Optional[str] = None,
+    instructions: Optional[str] = None,
+    response_format: Optional[str] = None,
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
+    stream: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Synthesise ``text`` and return ``{audio_bytes, meta}``.
 
@@ -426,6 +504,16 @@ def synthesize(
         kwargs["speed"] = speed
     if instruct:
         kwargs["instruct"] = instruct
+    if instructions:
+        kwargs["instructions"] = instructions
+    if response_format:
+        kwargs["response_format"] = response_format
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    if top_p is not None:
+        kwargs["top_p"] = top_p
+    if stream is not None:
+        kwargs["stream"] = bool(stream)
 
     method = getattr(engine, "generate_audio", None) or getattr(engine, "text_to_speech", None)
     if not callable(method):

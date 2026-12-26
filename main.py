@@ -329,6 +329,34 @@ def _become_scheduler_leader() -> bool:
 AGENT_USERNAME = "lollms"
 
 
+async def _prewarm_model_probe_cache():
+    """Fill the binding model-probe cache shortly after startup.
+
+    The six ``/api/config/*-models`` endpoints each fan out to the configured
+    bindings' ``list_binding_models`` (~3-4 s cold, served from a 20 s cache
+    afterwards). The WebUI asks for all six during its boot, so without a
+    pre-warm the first login always pays that cold latency. Running one probe
+    pass right after the server starts (after the socket is accepting, a few
+    seconds in) means the browser's request already hits the cache.
+    """
+    try:
+        await asyncio.sleep(5)
+        from backend.routers.admin.bindings_management import get_all_universal_profiles
+        for modality in ("llm", "tti", "tts", "stt", "ttv", "ttm"):
+            try:
+                with db_scope() as db:
+                    await get_all_universal_profiles(modality=modality, db=db)
+            except Exception as exc:  # one modality never blocks the others
+                ASCIIColors.warning(
+                    f"Model probe pre-warm ({modality}) failed: {type(exc).__name__}: {exc}"
+                )
+    except Exception as exc:
+        ASCIIColors.warning(
+            f"Model probe pre-warm failed: {type(exc).__name__}: {exc}"
+        )
+        trace_exception(exc)
+
+
 def _warm_agent_client():
     """
     Builds the moderation/organisation agent's client once, ~30s after startup, in the
@@ -798,6 +826,7 @@ async def startup_event():
 
     faulthandler.cancel_dump_traceback_later()
     asyncio.create_task(_loop_heartbeat_task())
+    asyncio.create_task(_prewarm_model_probe_cache())
     # if not _stall_thread_started:
     #     _stall_thread_started = True
     #     threading.Thread(target=_stall_watchdog_thread, daemon=True, name="stall_watchdog").start()
@@ -912,8 +941,12 @@ _SECURE_TRANSPORT = bool(
 )
 
 
+_ALLOWED_HOSTS_CACHE_TTL_S = 60.0
+_allowed_hosts_cache: dict = {"ts": 0.0, "hosts": []}
+
+
 def _allowed_hosts() -> list:
-    """Host header allow-list (recomputed per call so DB settings are honoured).
+    """Host header allow-list.
 
     Always allows loopback, the configured bind host (when not a wildcard), any
     explicit ALLOWED_HOSTS / SERVER_CONFIG['allowed_hosts'], the configured
@@ -922,40 +955,55 @@ def _allowed_hosts() -> list:
     without disabling Host-header validation. A wildcard ("*") is intentionally
     NOT allowed by default: forged Host headers are used by password-reset
     links, SSO redirect URIs and cache poisoning.
+
+    The machine-derived part (``socket.getfqdn()`` in particular performs a
+    reverse DNS lookup that can take ~5 s on a corporate network, plus a psutil
+    interface scan) is cached for ``_ALLOWED_HOSTS_CACHE_TTL_S`` seconds. Without
+    this cache the host-validation middleware added that delay to *every*
+    request. The DB-backed ``public_domain_name`` is still read fresh each call.
     """
-    hosts = ["localhost", "127.0.0.1", "[::1]", "::1", "::"]
-    configured = SERVER_CONFIG.get("host")
-    if configured and configured not in ("0.0.0.0", "::"):
-        hosts.append(_bare_host(configured))
-    hosts += [str(h).strip() for h in (SERVER_CONFIG.get("allowed_hosts") or []) if str(h).strip()]
-    env = os.getenv("ALLOWED_HOSTS", "")
-    hosts += [_bare_host(h) for h in env.split(",") if h.strip()]
+    now = time.monotonic()
+    cached = _allowed_hosts_cache.get("hosts") or []
+    if cached and (now - _allowed_hosts_cache.get("ts", 0.0)) < _ALLOWED_HOSTS_CACHE_TTL_S:
+        hosts = list(cached)
+    else:
+        hosts = ["localhost", "127.0.0.1", "[::1]", "::1", "::"]
+        configured = SERVER_CONFIG.get("host")
+        if configured and configured not in ("0.0.0.0", "::"):
+            hosts.append(_bare_host(configured))
+        hosts += [str(h).strip() for h in (SERVER_CONFIG.get("allowed_hosts") or []) if str(h).strip()]
+        env = os.getenv("ALLOWED_HOSTS", "")
+        hosts += [_bare_host(h) for h in env.split(",") if h.strip()]
 
-    # Public domain name: env/config at import, and the admin DB setting once loaded.
-    for candidate in (os.getenv("PUBLIC_DOMAIN_NAME"), SERVER_CONFIG.get("public_domain_name")):
-        bare = _bare_host(candidate)
-        if bare:
-            hosts.append(bare)
-    try:
-        public_domain = settings.get("public_domain_name")
-        bare = _bare_host(public_domain)
-        if bare:
-            hosts.append(bare)
-    except Exception:
-        pass
-
-    # The machine's own names and LAN addresses: reaching the server by its
-    # hostname is the common LAN case and must not be blocked by the host check.
-    try:
-        for name in (socket.gethostname(), socket.getfqdn()):
-            bare = _bare_host(name)
+        for candidate in (os.getenv("PUBLIC_DOMAIN_NAME"), SERVER_CONFIG.get("public_domain_name")):
+            bare = _bare_host(candidate)
             if bare:
                 hosts.append(bare)
-    except Exception:
-        pass
+
+        # The machine's own names and LAN addresses: reaching the server by its
+        # hostname is the common LAN case and must not be blocked by the host check.
+        try:
+            for name in (socket.gethostname(), socket.getfqdn()):
+                bare = _bare_host(name)
+                if bare:
+                    hosts.append(bare)
+        except Exception:
+            pass
+        try:
+            from backend.utils import get_local_ip_addresses
+            hosts += [h for h in get_local_ip_addresses() if h]
+        except Exception:
+            pass
+
+        hosts = [h for h in hosts if h]
+        _allowed_hosts_cache["hosts"] = list(hosts)
+        _allowed_hosts_cache["ts"] = now
+
+    # Admin DB setting: cheap read, applied immediately (never cached).
     try:
-        from backend.utils import get_local_ip_addresses
-        hosts += [h for h in get_local_ip_addresses() if h]
+        bare = _bare_host(settings.get("public_domain_name"))
+        if bare:
+            hosts.append(bare)
     except Exception:
         pass
 
@@ -1226,6 +1274,33 @@ def _run_setup_wizard():
         sys.exit(1)
 
 
+def _acquire_single_instance(port_override=None) -> bool:
+    """Return True if this process may start the server, False if another
+    instance already holds the HTTP port.
+
+    Uses a non-blocking bind probe (then closes it) so a duplicate launch is
+    rejected BEFORE it runs startup tasks and collides with the live instance
+    on the HTTP port / Com Hub (which previously left a wedged half-started
+    server and an endlessly 'Preparing discussion...' UI).
+    """
+    try:
+        port = int(port_override or os.getenv("LOLLMS_PORT") or SERVER_CONFIG.get("port", 9642))
+    except Exception:
+        port = 9642
+    # A quick connect probe is cheaper and avoids TIME_WAIT races from bind.
+    import socket as _socket
+    probe_host = "127.0.0.1"
+    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
+        s.settimeout(0.6)
+        try:
+            s.connect((probe_host, port))
+            return False  # something is already listening -> existing instance
+        except _socket.timeout:
+            return True  # timeout on loopback is unusual; assume free to bind
+        except OSError:
+            return True  # connection refused -> port is free
+
+
 if __name__ == "__main__":
     if os.name == 'nt':
         try:
@@ -1237,6 +1312,17 @@ if __name__ == "__main__":
     # One id per launch, inherited by uvicorn workers. Lets them skip work done here.
     os.environ["LOLLMS_BOOT_ID"] = uuid.uuid4().hex
     ASCIIColors.info(f"Working dir: {os.getcwd()} | DB: {APP_DB_URL} | pid {os.getpid()}")
+
+    # Single-instance guard: never start a duplicate that will only fail to bind
+    # the HTTP port / Com Hub and leave a half-broken server wedged behind.
+    if not _acquire_single_instance(port_override=None):
+        ASCIIColors.warning(
+            "Another LoLLMs server instance is already running on the configured port. "
+            "Exiting this duplicate to avoid a port/Com-Hub collision."
+        )
+        # Exit code 3 = deliberate "duplicate instance" exit. Launchers (run.bat)
+        # use it to stop their restart loop instead of respawning every 2s.
+        sys.exit(3)
 
     is_first_run = _detect_first_run()
     if is_first_run:

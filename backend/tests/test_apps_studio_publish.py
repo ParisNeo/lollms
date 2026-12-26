@@ -106,8 +106,8 @@ class TestProjectIdOf:
 # --------------------------------------------------------------------------- #
 class TestFindRowForProject:
     def test_returns_matching_row(self, session):
-        session.add(_make_row("r-match", app_metadata={PROJECT_KEY: "proj-1"}))
-        session.add(_make_row("r-other", app_metadata={PROJECT_KEY: "proj-2"}))
+        session.add(_make_row("r-match", name="Match", app_metadata={PROJECT_KEY: "proj-1"}))
+        session.add(_make_row("r-other", name="Other", app_metadata={PROJECT_KEY: "proj-2"}))
         session.commit()
 
         found = publish._find_row_for_project(session, "proj-1")
@@ -121,8 +121,8 @@ class TestFindRowForProject:
         assert publish._find_row_for_project(session, "proj-missing") is None
 
     def test_ignores_rows_pointing_at_other_projects(self, session):
-        session.add(_make_row("r1", app_metadata={PROJECT_KEY: "proj-a"}))
-        session.add(_make_row("r2", app_metadata={PROJECT_KEY: "proj-b"}))
+        session.add(_make_row("r1", name="App A", app_metadata={PROJECT_KEY: "proj-a"}))
+        session.add(_make_row("r2", name="App B", app_metadata={PROJECT_KEY: "proj-b"}))
         session.commit()
 
         found = publish._find_row_for_project(session, "proj-b")

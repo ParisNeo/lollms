@@ -139,13 +139,15 @@ def test_thinking_extracted_from_content_when_thoughts_not_populated():
     assert extracted_thoughts == "Planning the implementation.\nChecking constraints."
     assert clean_content == "Here is the final answer."
 
-def test_form_submission_endpoint_resilient():
+def test_form_submission_endpoint_resilient(monkeypatch):
     """Verify that form submission endpoint returns 200 without raising 404 even when generation was not suspended."""
+    from unittest.mock import MagicMock
     from fastapi.testclient import TestClient
     from main import app
     from backend.db import get_db
     from backend.session import get_current_active_user
     from backend.models.user import UserAuthDetails
+    import backend.routers.discussion.message as message_module
 
     mock_user = UserAuthDetails(
         id=1,
@@ -154,12 +156,37 @@ def test_form_submission_endpoint_resilient():
         is_active=True,
         first_login_done=True
     )
-    app.dependency_overrides[get_current_active_user] = lambda: mock_user
 
-    client = TestClient(app)
-    response = client.post(
-        "/api/discussions/test-disc-1/forms/form_test_1/submit",
-        json={"answers": {"name": "Alice", "role": "Developer"}}
+    def _fake_db():
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = None
+        db.query.return_value.all.return_value = []
+        yield db
+
+    # The endpoint's own resilience is under test: stub out the discussion
+    # lookup so we don't need a real database or discussion folder on disk.
+    fake_discussion = MagicMock()
+    fake_discussion.get_all_messages_flat.return_value = []
+
+    async def _fake_resolver(*args, **kwargs):
+        return fake_discussion, "admin", "owner", None
+
+    monkeypatch.setattr(
+        message_module, "get_discussion_and_owner_for_request", _fake_resolver
     )
-    app.dependency_overrides.pop(get_current_active_user, None)
-    assert response.status_code in [200, 404] # Returns 200 if discussion exists, or standard 404 for missing discussion
+
+    app.dependency_overrides[get_current_active_user] = lambda: mock_user
+    app.dependency_overrides[get_db] = _fake_db
+    try:
+        # TrustedHostMiddleware rejects the TestClient default host
+        # ("testserver"); use a real loopback host so the request is admitted.
+        client = TestClient(app, base_url="http://localhost")
+        response = client.post(
+            "/api/discussions/test-disc-1/forms/form_test_1/submit",
+            json={"answers": {"name": "Alice", "role": "Developer"}}
+        )
+    finally:
+        app.dependency_overrides.pop(get_current_active_user, None)
+        app.dependency_overrides.pop(get_db, None)
+    assert response.status_code == 200
+    assert response.json()["status"] == "success"

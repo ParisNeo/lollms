@@ -26,6 +26,7 @@ class TestSkillsXmlSecurity:
         """
 
         mock_file = MagicMock(spec=UploadFile)
+        mock_file.filename = "skill.xml"
         mock_file.read = AsyncMock(return_value=xxe_xml.encode('utf-8'))
 
         mock_user = MagicMock()

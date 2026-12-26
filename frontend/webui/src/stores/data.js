@@ -826,25 +826,52 @@ export const useDataStore = defineStore('data', () => {
     async function loadAllInitialData() {
         const { usePromptsStore } = await import('./prompts');
         const promptsStore = usePromptsStore();
-        
-        await Promise.allSettled([
-            fetchAvailableLollmsModels(),
-            fetchAvailableTtiModels(),
-            fetchAvailableTtsModels(),
-            fetchAvailableSttModels(),
-            fetchAvailableTtvModels(),
-            fetchAvailableTtmModels(),
-            fetchUserVoices(),
-            fetchDataStores(),
-            fetchPersonalities(),
-            fetchMcps(),
-            fetchMcpTools(),
-            fetchApps(),
-            fetchLanguages(),
-            fetchApiKeys(),
-            promptsStore.fetchPrompts(),
-            fetchActivePersonalityPreference()
-        ]);
+
+        // Fire at most `concurrency` requests at a time.
+        //
+        // Previously this passed 16 promises straight to Promise.allSettled,
+        // which sent 16 simultaneous requests. On a single-worker server
+        // (Windows caps uvicorn to 1 worker) that serialises into a long
+        // queue, and the next thing the user does (opening a discussion) is
+        // stuck behind all of it — the "everything is slow" feeling.
+        // Throttling keeps the same data without burying the worker.
+        const concurrency = 3;
+        const tasks = [
+            () => fetchAvailableLollmsModels(),
+            () => fetchAvailableTtiModels(),
+            () => fetchAvailableTtsModels(),
+            () => fetchAvailableSttModels(),
+            () => fetchAvailableTtvModels(),
+            () => fetchAvailableTtmModels(),
+            () => fetchUserVoices(),
+            () => fetchDataStores(),
+            () => fetchPersonalities(),
+            () => fetchMcps(),
+            () => fetchMcpTools(),
+            () => fetchApps(),
+            () => fetchLanguages(),
+            () => fetchApiKeys(),
+            () => promptsStore.fetchPrompts(),
+            () => fetchActivePersonalityPreference(),
+        ];
+
+        let nextIndex = 0;
+        const worker = async () => {
+            while (nextIndex < tasks.length) {
+                const task = tasks[nextIndex++];
+                try {
+                    await task();
+                } catch (error) {
+                    // Individual fetchers already swallow/roll back their own
+                    // state; this only guards against an unexpected throw.
+                    console.warn('[data] initial data task failed:', error);
+                }
+            }
+        };
+
+        await Promise.all(
+            Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker())
+        );
     }
 
     async function refreshAllModels() {

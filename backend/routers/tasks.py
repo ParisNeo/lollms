@@ -1,5 +1,5 @@
 # backend/routers/tasks.py
-from typing import List, Optional, Dict, Any
+from typing import List, Literal, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from backend.session import get_current_active_user
@@ -20,7 +20,7 @@ tasks_router = APIRouter(
 @tasks_router.get("", response_model=List[TaskInfo])
 def get_all_tasks(
     current_user: UserAuthDetails = Depends(get_current_active_user),
-    owner_filter: Optional[str] = Query("all", enum=["all", "me", "others"])
+    owner_filter: Literal["all", "me", "others"] = Query("all")
 ):
     """
     Retrieves background tasks. Admins can filter tasks, regular users get only their own.

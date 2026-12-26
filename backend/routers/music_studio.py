@@ -13,6 +13,7 @@ project's workspace (``<workspace>/tracks/``) and recorded in the project
 metadata ``tracks`` list, so the platform serve path can stream them.
 """
 import os
+from werkzeug.utils import secure_filename
 import json
 import uuid
 import datetime
@@ -564,7 +565,10 @@ def serve_track(
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="Track not found.")
     media_type = mimetypes.guess_type(safe)[0] or "audio/mpeg"
-    return FileResponse(str(target), media_type=media_type, filename=safe)
+    # Header sink: never let the user-controlled title reach Content-Disposition
+    # unsanitised (a CR/LF in a display name could inject response headers).
+    safe_title = secure_filename(os.path.splitext(safe)[0] or "track") or "track"
+    return FileResponse(str(target), media_type=media_type, filename=f"{safe_title}{os.path.splitext(safe)[1]}")
 
 
 @router.delete("/projects/{project_id}/tracks/{track_id}")
