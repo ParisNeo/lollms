@@ -1,5 +1,5 @@
 ﻿# backend/discussion_manager.py
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ascii_colors import trace_exception
 from lollms_client import LollmsDataManager
