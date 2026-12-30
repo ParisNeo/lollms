@@ -1,4 +1,4 @@
-# backend/routers/discussion/__init__.py
+﻿# backend/routers/discussion/__init__.py
 # Standard Library Imports
 import base64
 import io
@@ -64,7 +64,13 @@ def build_discussion_personality(db: Session, db_user: DBUser, payload_ref=None)
         if scope and name:
             path = resolve_handbag_path(scope, name, db_user, owner_id=owner_id, db=db)
             if path is not None:
-                personality = load_personality_from_handbag(path)
+                personality = load_personality_from_handbag(
+                    path,
+                    user_id=getattr(db_user, "username", None) or str(getattr(db_user, "id", "") or ""),
+                    strict_user_isolation=True,
+                )
+
+
                 if personality is not None:
                     return personality
             trace_exception(RuntimeError(
@@ -319,7 +325,7 @@ def build_discussions_router():
                     disc_id = disc_data['id']
                     metadata = _parse_meta(disc_data)
                     # Voice-project workspaces (Text Visualizer / Meeting Memo)
-                    # and comic-book projects live in their own studio spaces —
+                    # and comic-book projects live in their own studio spaces â€”
                     # never surface them in the standard chat discussion list.
                     if metadata.get("voice_project_kind"):
                         continue

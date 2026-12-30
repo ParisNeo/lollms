@@ -23,6 +23,10 @@ const CORE_ALIAS_FIELDS = [
 
 const LLM_ONLY_FIELDS = [
     { key: 'vision_enabled', label: 'Vision capable', type: 'boolean' },
+    { key: 'video_enabled', label: 'Video input capable', type: 'boolean' },
+    { key: 'native_tools_enabled', label: 'Native tool calling (binding-resolved)', type: 'boolean' },
+    { key: 'image_token_cost', label: 'Image token cost', type: 'number', placeholder: '256' },
+    { key: 'glm_image_embedding', label: 'GLM image embedding', type: 'boolean' },
     { key: 'forced_context_size', label: 'Context size (tokens)', type: 'number', placeholder: 'e.g. 32768' },
     { key: 'temperature', label: 'Temperature', type: 'number', step: 0.1 },
     { key: 'top_p', label: 'Top P', type: 'number', step: 0.05 },
@@ -35,6 +39,9 @@ const REASONING_FIELDS = [
     { key: 'reasoning_activation', label: 'Reasoning default ON', type: 'boolean' },
     { key: 'reasoning_effort', label: 'Reasoning effort', type: 'select', options: ['', 'low', 'medium', 'high', 'max'] },
     { key: 'reasoning_summary', label: 'Reasoning summary', type: 'boolean' },
+    { key: 'thinking_enabled', label: 'Thinking mode supported', type: 'boolean' },
+    { key: 'supported_reasoning_efforts', label: 'Supported reasoning efforts', type: 'text', placeholder: 'low, medium, high' },
+    { key: 'default_reasoning_effort', label: 'Default reasoning effort', type: 'select', options: ['', 'low', 'medium', 'high', 'max'] },
 ];
 
 export const BINDING_TYPES = {
@@ -115,6 +122,19 @@ export const BINDING_TYPES = {
         supportsVision: false,
         supportsCommands: true,
         supportsZoo: true,
+    },
+    secrets: {
+        key: 'secrets',
+        label: 'Secrets',
+        longLabel: 'Secret Providers',
+        icon: 'IconLockClosed',
+        description: 'Secret-provider backends (env file, encrypted vault, OS keyring) used to resolve MCP credentials by reference.',
+        apiPrefix: '/api/admin/secrets-bindings',
+        storePrefix: 'Secrets',
+        aliasFields: [...CORE_ALIAS_FIELDS],
+        supportsVision: false,
+        supportsCommands: true,
+        supportsZoo: false,
     },
     rag: {
         key: 'rag',

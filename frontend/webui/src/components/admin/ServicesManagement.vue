@@ -55,9 +55,17 @@ const serviceNames = {
     lollms: 'LoLLMs Exclusive Services'
 };
 
+// Offline service badges: inline SVG data URIs (no remote favicons fetched).
+function badgeIcon(color, label) {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">` +
+        `<rect width="32" height="32" rx="7" fill="${color}"/>` +
+        `<text x="16" y="22" font-family="system-ui,-apple-system,sans-serif" font-size="${label.length > 2 ? 12 : 18}" font-weight="700" fill="#fff" text-anchor="middle">${label}</text></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
 const serviceIcons = {
-    openai: 'https://openai.com/favicon.ico',
-    ollama: 'https://ollama.com/favicon.ico',
+    openai: badgeIcon('#10a37f', 'AI'),
+    ollama: badgeIcon('#1f1f1f', 'O'),
     lollms: '/favicon.ico'
 };
 

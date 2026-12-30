@@ -1,4 +1,4 @@
-# backend/discussion_manager.py
+﻿# backend/discussion_manager.py
 from typing import Any, Dict, List
 
 from ascii_colors import trace_exception
@@ -11,7 +11,7 @@ from backend.personalities import (
 from backend.session import get_user_data_root, user_sessions
 
 
-_DEFAULT_PERSONA_ICON = "🤖"
+_DEFAULT_PERSONA_ICON = "ðŸ¤–"
 
 
 def get_user_discussion_manager(username: str) -> LollmsDataManager:
@@ -26,9 +26,14 @@ def get_user_discussion_manager(username: str) -> LollmsDataManager:
     manager = LollmsDataManager(db_path=db_url)
     return manager
 
+def _create_discussion(manager: LollmsDataManager, discussion_id: str,
+                       user_id: Optional[str] = None):
+    """Build an (auto-created) LollmsDiscussion handle for a fresh discussion id.
 
-def _create_discussion(manager: LollmsDataManager, discussion_id: str):
-    """Build an (auto-created) LollmsDiscussion handle for a fresh discussion id."""
+    ``user_id`` is the authority-validated caller (MEMORY_AREAS doc Â§3):
+    USER-scope memory is partitioned per user; strict isolation refuses USER
+    access without an id instead of silently using the shared store.
+    """
     from lollms_client.lollms_discussion import LollmsDiscussion
 
     return LollmsDiscussion(
@@ -36,7 +41,11 @@ def _create_discussion(manager: LollmsDataManager, discussion_id: str):
         db_manager=manager,
         discussion_id=str(discussion_id),
         auto_create_db=True,
+        user_id=user_id,
+        strict_user_isolation=True,
     )
+
+
 
 
 def get_user_discussion(
@@ -49,20 +58,46 @@ def get_user_discussion(
     (and its row persisted) so callers can start writing messages immediately.
     """
     manager = get_user_discussion_manager(username)
+    verified_user_id = username  # caller-verified principal (session/JWT)
     try:
         if not manager.discussion_exists(str(discussion_id)):
             if not create_if_missing:
                 return None
-            return _create_discussion(manager, discussion_id)
-        return manager.get_discussion(None, str(discussion_id))
+            return _create_discussion(manager, discussion_id, user_id=verified_user_id)
+        disc = manager.get_discussion(None, str(discussion_id))
+        _apply_user_memory_isolation(disc, verified_user_id)
+        return disc
     except Exception as ex:
         trace_exception(ex)
         if create_if_missing:
             try:
-                return _create_discussion(manager, discussion_id)
+                return _create_discussion(manager, discussion_id, user_id=verified_user_id)
             except Exception as inner:
                 trace_exception(inner)
         return None
+
+
+def _apply_user_memory_isolation(disc, user_id: Optional[str]) -> None:
+    """Route USER-scope memory of a retrieved discussion to *user_id*.
+
+    A handle returned by ``LollmsDataManager.get_discussion`` is constructed
+    without a user id; without this it would fall back to the shared USER
+    memory store (MEMORY_AREAS doc Â§3.2). Strict isolation is enforced so a
+    USER access with no id is refused rather than leaked across users.
+    """
+    if disc is None:
+        return
+    try:
+        setter = getattr(disc, "set_user_id", None)
+        if callable(setter):
+            setter(user_id)
+        else:
+            object.__setattr__(disc, "user_id", user_id)
+        object.__setattr__(disc, "strict_user_isolation", True)
+    except Exception as exc:  # pragma: no cover - defensive
+        trace_exception(exc)
+
+
 
 
 def get_user_discussions(username: str) -> List[Dict[str, Any]]:

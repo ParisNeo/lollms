@@ -321,15 +321,71 @@
                             No files yet.
                         </div>
                     </div>
-                    <div v-if="canEdit" class="p-1.5 border-t border-border-main shrink-0">
-                        <input ref="assetInput" type="file" class="hidden" @change="onAssetSelected" />
+                    <div v-if="canEdit" class="relative p-1.5 border-t border-border-main shrink-0">
+                        <input
+                            ref="assetInput"
+                            type="file"
+                            class="hidden"
+                            multiple
+                            @change="handleUploadedFiles"
+                        />
                         <button
-                            @click="assetInput?.click()"
-                            class="w-full py-1.5 rounded-lg border border-dashed border-gray-300 dark:border-gray-700 text-[10px] font-bold text-gray-500 hover:border-blue-400 hover:text-blue-500 transition-colors flex items-center justify-center gap-1"
+                            @click.stop="addMenuOpen = !addMenuOpen"
+                            class="w-full py-1.5 rounded-lg border border-dashed text-[10px] font-bold transition-colors flex items-center justify-center gap-1"
+                            :class="addMenuOpen
+                                ? 'border-blue-400 text-blue-500'
+                                : 'border-gray-300 dark:border-gray-700 text-gray-500 hover:border-blue-400 hover:text-blue-500'"
+                            title="Add a file or artefact from any source"
                         >
-                            <IconArrowUpTray class="w-3 h-3" />
-                            Upload asset
+                            <IconPlus class="w-3 h-3" />
+                            Add file / artefact
                         </button>
+                        <div
+                            v-if="addMenuOpen"
+                            class="add-menu absolute left-1.5 right-1.5 bottom-full mb-1 z-50 rounded-xl border border-border-main bg-bg-card shadow-xl p-1 space-y-0.5"
+                            @click.stop
+                        >
+                            <button
+                                @click="promptNewFileFromMenu"
+                                class="add-menu-item"
+                            >
+                                <IconPlus class="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                                <span class="min-w-0">
+                                    <span class="block text-[11px] font-bold">New file</span>
+                                    <span class="block text-[9px] text-gray-400 leading-tight">Blank text file at a chosen path</span>
+                                </span>
+                            </button>
+                            <button
+                                @click="openCreateDocumentModal"
+                                class="add-menu-item"
+                            >
+                                <IconFileText class="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                                <span class="min-w-0">
+                                    <span class="block text-[11px] font-bold">Create document</span>
+                                    <span class="block text-[9px] text-gray-400 leading-tight">Write a file with the code editor</span>
+                                </span>
+                            </button>
+                            <button
+                                @click="openImportFromInternetModal"
+                                class="add-menu-item"
+                            >
+                                <IconLink class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                                <span class="min-w-0">
+                                    <span class="block text-[11px] font-bold">Import from the Internet</span>
+                                    <span class="block text-[9px] text-gray-400 leading-tight">URL, Wikipedia, GitHub, arXiv…</span>
+                                </span>
+                            </button>
+                            <button
+                                @click="triggerAssetUpload"
+                                class="add-menu-item"
+                            >
+                                <IconArrowUpTray class="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                                <span class="min-w-0">
+                                    <span class="block text-[11px] font-bold">Upload file(s)</span>
+                                    <span class="block text-[9px] text-gray-400 leading-tight">Text files become app files, media become assets</span>
+                                </span>
+                            </button>
+                        </div>
                     </div>
                 </aside>
 
@@ -465,7 +521,7 @@
                                 v-model:docked="companionDocked"
                                 :initial-file="companionFile"
                                 :initial-tab="companionTab"
-                                @refresh="refreshPreview"
+                                @refresh="refreshPreview({ refetch: false })"
                             />
                         </div>
                     </div>
@@ -973,7 +1029,7 @@
             v-model:docked="companionDocked"
             :initial-file="companionFile"
             :initial-tab="companionTab"
-            @refresh="refreshPreview"
+            @refresh="refreshPreview({ refetch: false })"
         />
 
         <!-- New-app wizard: the only place a template can be picked. -->
@@ -1173,15 +1229,35 @@ async function refreshAll() {
     if (!activeAppId.value || isRefreshing.value) return;
     isRefreshing.value = true;
     try {
+        // Silent: the workspace stays mounted. Only the artefact list and the
+        // open file's content are re-read; the preview iframe reloads below.
         await appStore.refreshFiles(activeAppId.value);
-        if (selectedPath.value && !fileList.value.some(f => f.path === selectedPath.value)) {
-            selectedPath.value = fileList.value[0]?.path || '';
-        }
+        ensureSelectedPathValid();
         previewKey.value += 1;
     } finally {
         isRefreshing.value = false;
     }
 }
+
+/**
+ * Keep `selectedPath` pointing at a file that still exists.
+ *
+ * A background refresh (companion turn, external add, manual refresh) swaps
+ * the file list in place, so a file the assistant renamed or removed would
+ * leave the editor bound to a ghost path. Fall back to the entry document,
+ * then to the first file.
+ */
+function ensureSelectedPathValid() {
+    if (!selectedPath.value) return;
+    if (fileList.value.some(f => f.path === selectedPath.value)) return;
+    const entry = activeApp.value?.entry || 'index.html';
+    const preferred = fileList.value.find(f => f.path === entry);
+    selectedPath.value = preferred?.path || fileList.value[0]?.path || '';
+}
+
+watch(fileList, () => {
+    ensureSelectedPathValid();
+});
 
 // ── Pre-flight checks ───────────────────────────────────────────────────────
 const checksOpen = ref(false);
@@ -1598,7 +1674,24 @@ async function saveAll() {
     previewKey.value += 1;
 }
 
-function refreshPreview() {
+/**
+ * Refresh the app after the assistant wrote to it: re-read the file bundle so
+ * the artefact list and the opened editor content (view/code) show the new
+ * bytes, then bump the preview key so the iframe boots fresh. The bundle fetch
+ * is silent, so the workspace stays mounted — only the list, the open document
+ * and the preview change.
+ */
+async function refreshPreview({ refetch = true } = {}) {
+    if (refetch && activeAppId.value) {
+        try {
+            // Silent bundle re-read: the artefacts list and the opened editor
+            // content swap in place without unmounting the workspace.
+            await appStore.refreshFiles(activeAppId.value);
+            ensureSelectedPathValid();
+        } catch (e) {
+            // A refresh failure must not block the preview reload.
+        }
+    }
     previewKey.value += 1;
 }
 
@@ -1693,18 +1786,123 @@ async function removeFile(path) {
     }
 }
 
-async function onAssetSelected(event) {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    try {
-        await appsStore.uploadAsset(file, file.name);
-        refreshPreview();
-    } catch (e) {
-        // Notification already surfaced by the store.
-    } finally {
-        if (event.target) event.target.value = '';
-    }
+// ── Add file / artefact (multi-source menu) ────────────────────────────────
+// Mirrors the workspace hub of a normal discussion: create a file by hand,
+// write a document in the editor, import from the Internet, or upload files.
+// The first three reuse the same global modals (they take a discussionId, and
+// an app project IS a discussion), while uploads are routed by nature: text
+// files become app files (createFile), media become registered assets.
+const addMenuOpen = ref(false);
+
+const TEXT_UPLOAD_EXTENSIONS = new Set([
+    'html', 'htm', 'css', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'json',
+    'md', 'txt', 'xml', 'yaml', 'yml', 'csv', 'svg', 'sql', 'py', 'sh',
+    'webmanifest',
+]);
+
+function isTextUpload(file) {
+    const name = (file?.name || '').toLowerCase();
+    const ext = name.includes('.') ? name.split('.').pop() : '';
+    if (TEXT_UPLOAD_EXTENSIONS.has(ext)) return true;
+    if (name.endsWith('app.backend.json')) return true;
+    const type = (file?.type || '').toLowerCase();
+    if (type.startsWith('text/')) return true;
+    return ['application/json', 'application/javascript', 'application/xml', 'image/svg+xml']
+        .includes(type);
 }
+
+function closeAddMenu(event) {
+    if (!addMenuOpen.value) return;
+    if (event?.target?.closest?.('.add-menu')) return;
+    addMenuOpen.value = false;
+}
+
+function triggerAssetUpload() {
+    addMenuOpen.value = false;
+    assetInput.value?.click();
+}
+
+function promptNewFileFromMenu() {
+    addMenuOpen.value = false;
+    promptNewFile();
+}
+
+function openCreateDocumentModal() {
+    addMenuOpen.value = false;
+    if (!activeAppId.value) return;
+    uiStore.openModal('createArtefact', { discussionId: activeAppId.value });
+}
+
+function openImportFromInternetModal() {
+    addMenuOpen.value = false;
+    if (!activeAppId.value) return;
+    uiStore.openModal('importFromInternet', {
+        discussionId: activeAppId.value,
+        mode: 'url',
+    });
+}
+
+async function handleUploadedFiles(event) {
+    const picked = Array.from(event?.target?.files || []);
+    if (event?.target) event.target.value = '';
+    addMenuOpen.value = false;
+    if (!picked.length || !activeAppId.value) return;
+    for (const file of picked) {
+        try {
+            if (isTextUpload(file)) {
+                const content = await file.text();
+                await appsStore.createFile(file.name, content);
+            } else {
+                await appsStore.uploadAsset(file, file.name);
+            }
+        } catch (e) {
+            // Store already surfaced the failure for this file; keep going.
+        }
+    }
+    refreshPreview();
+}
+
+/**
+ * The create-document and import-from-internet modals write through the
+ * discussion artefact endpoints, so the apps store snapshot is stale as soon
+ * as they close. Watch the open -> closed transition of both modals and
+ * reload the app files (plus the preview) afterwards.
+ */
+async function reloadAfterExternalAdd() {
+    if (!activeAppId.value) return;
+    try {
+        await appsStore.refreshFiles(activeAppId.value);
+    } catch (e) {
+        // A refresh failure must not block the preview bump.
+    }
+    ensureSelectedPathValid();
+    refreshPreview();
+}
+
+const createArtefactModalOpen = computed(() => uiStore.isModalOpen('createArtefact'));
+const importModalOpen = computed(() => uiStore.isModalOpen('importFromInternet'));
+let createArtefactWasOpen = false;
+let importWasOpen = false;
+
+watch(createArtefactModalOpen, (open) => {
+    if (open) {
+        createArtefactWasOpen = true;
+        return;
+    }
+    if (!createArtefactWasOpen) return;
+    createArtefactWasOpen = false;
+    reloadAfterExternalAdd();
+});
+
+watch(importModalOpen, (open) => {
+    if (open) {
+        importWasOpen = true;
+        return;
+    }
+    if (!importWasOpen) return;
+    importWasOpen = false;
+    reloadAfterExternalAdd();
+});
 
 async function syncFromZoo() {
     try {
@@ -1801,6 +1999,7 @@ async function onPreviewReloadRequest() {
     if (activeAppId.value) {
         try {
             await appsStore.refreshFiles(activeAppId.value);
+            ensureSelectedPathValid();
         } catch (e) {
             // A refresh failure must not block the reload: still bump the key.
         }
@@ -1979,6 +2178,7 @@ async function onPreviewScreenshotRequest(event) {
 
 onMounted(async () => {
     document.addEventListener('click', closeFileMenu);
+    document.addEventListener('click', closeAddMenu);
     window.addEventListener('lollms:new-app', onCreateAppEvent);
     window.addEventListener('lollms:apps-preview-reload', onPreviewReloadRequest);
     window.addEventListener('lollms:apps-preview-screenshot', onPreviewScreenshotRequest);
@@ -1997,6 +2197,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
     document.removeEventListener('click', closeFileMenu);
+    document.removeEventListener('click', closeAddMenu);
     window.removeEventListener('lollms:new-app', onCreateAppEvent);
     window.removeEventListener('lollms:apps-preview-reload', onPreviewReloadRequest);
     window.removeEventListener('lollms:apps-preview-screenshot', onPreviewScreenshotRequest);
@@ -2008,4 +2209,8 @@ onUnmounted(() => {
 @reference "tailwindcss";
 .custom-scrollbar::-webkit-scrollbar { width: 4px; }
 .custom-scrollbar::-webkit-scrollbar-thumb { @apply bg-gray-300 dark:bg-gray-700 rounded-full; }
+.add-menu-item {
+    @apply w-full flex items-start gap-2 px-2 py-1.5 rounded-lg text-left transition-colors;
+}
+.add-menu-item:hover { @apply bg-gray-100 dark:bg-gray-800; }
 </style>

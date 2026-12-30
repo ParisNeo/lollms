@@ -65,6 +65,7 @@ export const useDiscussionsStore = defineStore('discussions', () => {
     const attachedSkills = ref([]);
     const activeUpdatingArtefacts = ref(new Set());
     const liveArtefactBuffers = ref({});
+    const liveArtefactMeta = ref({});
     const activeDiscussionParticipants = ref({});
     const ttsState = ref({});
     const currentPlayingAudio = ref({ messageId: null, audio: null });
@@ -257,7 +258,7 @@ export const useDiscussionsStore = defineStore('discussions', () => {
         isLoadingMessages, 
         generationInProgress, titleGenerationInProgressId, activeDiscussionContextStatus, activeAiTasks,
         activeDiscussionArtefacts, allUserArtefacts, isLoadingArtefacts, liveDataZoneTokens, promptInsertionText,
-        promptLoadedArtefacts, attachedSkills, activeUpdatingArtefacts, liveArtefactBuffers,
+        promptLoadedArtefacts, attachedSkills, activeUpdatingArtefacts, liveArtefactBuffers, liveArtefactMeta,
         _clearActiveAiTask, activeDiscussion, activePersonality, emit,
         activeDiscussionParticipants, generationState, imageGenerationSystemPrompt,
         currentModelVisionSupport
@@ -587,6 +588,9 @@ export const useDiscussionsStore = defineStore('discussions', () => {
             const nextBuffers = { ...liveArtefactBuffers.value };
             delete nextBuffers[key];
             liveArtefactBuffers.value = nextBuffers;
+            const nextMeta = { ...liveArtefactMeta.value };
+            delete nextMeta[key];
+            liveArtefactMeta.value = nextMeta;
         }
         if (typeof getActions().fetchArtefacts === 'function') {
             getActions().fetchArtefacts(currentDiscussionId.value);
@@ -733,6 +737,7 @@ export const useDiscussionsStore = defineStore('discussions', () => {
         activeDiscussionParticipants.value = {};
         activeUpdatingArtefacts.value = new Set();
         liveArtefactBuffers.value = {};
+        liveArtefactMeta.value = {};
         
         if (currentPlayingAudio.value?.audio) {
             try {
@@ -752,7 +757,7 @@ export const useDiscussionsStore = defineStore('discussions', () => {
         activeAiTasks, activeDiscussionArtefacts, allUserArtefacts, isLoadingArtefacts, liveDataZoneTokens,
         promptInsertionText, promptLoadedArtefacts, sharedWithMe, activeDiscussionParticipants,
         attachedSkills, ttsState, generationState, currentPlayingAudio, imageGenerationSystemPrompt,
-        activeUpdatingArtefacts, liveArtefactBuffers,
+        activeUpdatingArtefacts, liveArtefactBuffers, liveArtefactMeta,
         
         starredArtefacts,
         toggleStarArtefact,

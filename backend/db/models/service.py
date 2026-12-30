@@ -23,6 +23,12 @@ class MCP(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     authentication_type = Column(String, default="None", nullable=False)
     authentication_key = Column(String, nullable=True)
+    # Reference-based auth (lollms_client secrets subsystem). When set, the
+    # runtime resolves the credential from the active secret-binding profile
+    # instead of using `authentication_key` (which then stays NULL).
+    secret_ref = Column(String, nullable=True)
+    secret_profile = Column(String, nullable=True)
+    secret_header_name = Column(String, nullable=True)
     sso_redirect_uri = Column(String, nullable=True)
     sso_user_infos_to_share = Column(JSON, nullable=True)
     owner = relationship("User", back_populates="personal_mcps")

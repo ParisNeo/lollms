@@ -21,9 +21,26 @@ export const usePyodideStore = defineStore('pyodide', () => {
         }
     };
     
-    /** Public fallback runtime, used only when the self-hosted CDN is unavailable. */
+    /**
+     * Remote (public jsDelivr) Pyodide fallback.
+     *
+     * LoLLMs is a fully local app and must run with zero internet access, so the
+     * self-hosted CDN (`window.__LOLLMS_CDN__`) is the ONLY default source. The
+     * remote runtime is used solely when a deployment explicitly opts in via
+     * `window.__PYODIDE_ALLOW_REMOTE_FALLBACK__ = true` (or `PYODIDE_REMOTE_OPT_IN`).
+     */
     const PYODIDE_FALLBACK_VERSION = '0.25.1';
     const PYODIDE_FALLBACK_INDEX = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_FALLBACK_VERSION}/full/`;
+
+    /** True only when the operator explicitly allowed the public runtime. */
+    function allowRemoteFallback() {
+        try {
+            return window.__PYODIDE_ALLOW_REMOTE_FALLBACK__ === true
+                || localStorage.getItem('lollms-pyodide-remote-opt-in') === 'true';
+        } catch (e) {
+            return false;
+        }
+    }
 
     /** Resolves once `window.loadPyodide` exists (or rejects after `timeoutMs`). */
     function waitForLoadPyodide(timeoutMs = 15000) {
@@ -50,7 +67,11 @@ export const usePyodideStore = defineStore('pyodide', () => {
             tag.src = url;
             tag.async = true;
             tag.onload = () => { tag.dataset.loaded = 'true'; resolve(); };
-            tag.onerror = () => reject(new Error(`Failed to load ${url}`));
+            tag.onerror = () => {
+                // Drop the dead tag so a later attempt is not blocked by it.
+                tag.remove();
+                reject(new Error(`Failed to load ${url}`));
+            };
             document.head.appendChild(tag);
         });
     }
@@ -72,12 +93,33 @@ export const usePyodideStore = defineStore('pyodide', () => {
                 // Pin wasm/stdlib downloads to our own CDN rather than jsDelivr.
                 indexURL = cdnBase ? `${cdnBase}/pyodide/` : undefined;
             } catch (localErr) {
-                // Self-hosted CDN unavailable (e.g. assets not deployed): fall
-                // back to the public jsDelivr runtime instead of breaking Python.
-                console.warn('[pyodide] local CDN unavailable, falling back to jsDelivr:', localErr.message);
-                await loadPyodideScript(`${PYODIDE_FALLBACK_INDEX}pyodide.js`);
-                await waitForLoadPyodide();
-                indexURL = PYODIDE_FALLBACK_INDEX;
+                // index.html injects the bootstrap asynchronously; if it was
+                // removed, blocked or raced, try once more explicitly against
+                // the same self-hosted base before declaring it unavailable.
+                if (cdnBase) {
+                    try {
+                        await loadPyodideScript(`${cdnBase}/pyodide/pyodide.js`);
+                        await waitForLoadPyodide();
+                        indexURL = `${cdnBase}/pyodide/`;
+                    } catch (retryErr) {
+                        console.warn('[pyodide] explicit local script load failed:', retryErr.message);
+                    }
+                }
+                if (typeof window.loadPyodide !== 'function') {
+                    // Self-hosted CDN unavailable. LoLLMs is local-first: unless
+                    // the operator explicitly opted in, do NOT reach out to the internet.
+                    if (!allowRemoteFallback()) {
+                        throw new Error(
+                            'Local Python runtime (Pyodide) is unavailable at /pyodide/. ' +
+                            'Start the self-hosted CDN (node cdn/server.mjs), restart the dev server ' +
+                            'after changing vite.config.js, or run `npm i` in frontend/webui.'
+                        );
+                    }
+                    console.warn('[pyodide] local CDN unavailable, falling back to jsDelivr (opt-in):', localErr.message);
+                    await loadPyodideScript(`${PYODIDE_FALLBACK_INDEX}pyodide.js`);
+                    await waitForLoadPyodide();
+                    indexURL = PYODIDE_FALLBACK_INDEX;
+                }
             }
 
             window.pyodideAPI = PyodideAPI;

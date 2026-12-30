@@ -1,4 +1,4 @@
-import os
+﻿import os
 import shutil
 import base64
 import io
@@ -169,6 +169,8 @@ def _migrate_discussions_for_user(user_id: str, temp_dir: Path):
                 lollms_client=lc, 
                 db_manager=dm,
                 id=discussion_id,
+                user_id=source_user,
+                strict_user_isolation=True,
                 autosave=True,
                 discussion_metadata={"title": title},
             )

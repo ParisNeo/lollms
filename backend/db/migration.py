@@ -1368,7 +1368,7 @@ def run_schema_migrations_and_bootstrap(connection, inspector):
 
     if inspector.has_table("mcps"):
         mcp_columns_db = [col['name'] for col in inspector.get_columns('mcps')]
-        new_mcp_cols_defs = { "active": "BOOLEAN DEFAULT 1 NOT NULL", "type": "VARCHAR", "icon": "TEXT", "authentication_type": "VARCHAR", "authentication_key": "VARCHAR", "sso_redirect_uri": "VARCHAR", "sso_user_infos_to_share": "JSON", "client_id": "VARCHAR" }
+        new_mcp_cols_defs = { "active": "BOOLEAN DEFAULT 1 NOT NULL", "type": "VARCHAR", "icon": "TEXT", "authentication_type": "VARCHAR", "authentication_key": "VARCHAR", "sso_redirect_uri": "VARCHAR", "sso_user_infos_to_share": "JSON", "client_id": "VARCHAR", "secret_ref": "VARCHAR", "secret_profile": "VARCHAR", "secret_header_name": "VARCHAR" }
         for col_name, col_sql_def in new_mcp_cols_defs.items():
             if col_name not in mcp_columns_db:
                 connection.execute(text(f"ALTER TABLE mcps ADD COLUMN {col_name} {col_sql_def}"))

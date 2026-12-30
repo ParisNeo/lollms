@@ -78,6 +78,29 @@ const liveArtefactBuffers = computed(() => discussionsStore.liveArtefactBuffers)
 const currentDiscussionId = computed(() => discussionsStore.currentDiscussionId);
 const messages = computed(() => discussionsStore.messages);
 const activeDiscussionArtefacts = computed(() => discussionsStore.activeDiscussionArtefacts);
+// Live artefact streaming helpers: map a <processing type="artefact"> part
+// (whose title is the artefact filename) onto the accumulated body/lang in the
+// store, so ProcessingBlock can show colourised code while it streams.
+const liveArtefactMeta = computed(() => discussionsStore.liveArtefactMeta || {});
+function _artefactTitleOf(part) {
+    return String(part?.title || '').trim();
+}
+function getLiveArtefactCode(part) {
+    if (!part || String(part.pType || '').toLowerCase().indexOf('artefact') === -1) return '';
+    const title = _artefactTitleOf(part);
+    const buf = liveArtefactBuffers.value?.[title];
+    return typeof buf === 'string' ? buf : '';
+}
+function getLiveArtefactLang(part) {
+    if (!part) return '';
+    const title = _artefactTitleOf(part);
+    return liveArtefactMeta.value?.[title]?.language || '';
+}
+function getLiveArtefactStreaming(part) {
+    if (!part) return false;
+    const title = _artefactTitleOf(part);
+    return Boolean(liveArtefactMeta.value?.[title]?.isStreaming);
+}
 
 const editingPromptIdx = ref(-1);
 const editedPromptText = ref('');
@@ -2435,6 +2458,9 @@ function onMermaidReady({ svg }, partIndex) {
                :status-content="part.statusContent"
                :is-closed="part.isClosed"
                :status="part.status"
+               :artefact-code="getLiveArtefactCode(part)"
+               :artefact-lang="getLiveArtefactLang(part)"
+               :artefact-streaming="getLiveArtefactStreaming(part)"
           />
 
           <!-- Active Tool Execution -->

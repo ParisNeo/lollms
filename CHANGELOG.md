@@ -45,6 +45,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-30 00:51]
+
+- refactor: migrate service and binding configs to unified model system
+
 ## [2026-12-26 04:53]
 
 - build(frontend): rebuild bundle and update Vite config entry

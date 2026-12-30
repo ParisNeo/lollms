@@ -3437,6 +3437,73 @@ def build_llm_generation_router(router: APIRouter):
                 first_chunk_time = None
                 in_stream_reasoning = False
 
+                # --- bulk streaming (real-time, but coalesced) --------------
+                # The LLM emits one callback per token; enqueueing every token
+                # through the event-loop hop (call_soon_threadsafe) + json.dumps
+                # + NDJSON yield made the stream feel laggy. Coalesce text
+                # fragments in a small buffer and flush them as ONE chunk when
+                # the buffer fills OR after BULK_INTERVAL so the client still
+                # gets a continuous real-time flow (several tokens per flush)
+                # with a fraction of the queue/SSE overhead.
+                BULK_MAX_CHARS = 512
+                BULK_INTERVAL = 0.06  # seconds
+                bulk_lock = threading.Lock()
+                bulk_chunks: list[str] = []
+                bulk_thoughts: list[str] = []
+                bulk_chars = 0
+                last_bulk_flush = time.monotonic()
+
+                def _push(payload_dict) -> None:
+                    """Thread-safe enqueue of one NDJSON line (single write point)."""
+                    main_loop.call_soon_threadsafe(
+                        stream_queue.put_nowait,
+                        json.dumps(jsonable_encoder(payload_dict)) + "\n",
+                    )
+
+                def _flush_text_bulk() -> None:
+                    """Emit buffered text fragments as one chunk / one thought."""
+                    nonlocal bulk_chars, last_bulk_flush
+                    with bulk_lock:
+                        chunk_text = "".join(bulk_chunks)
+                        thought_text = "".join(bulk_thoughts)
+                        bulk_chunks.clear()
+                        bulk_thoughts.clear()
+                        bulk_chars = 0
+                        last_bulk_flush = time.monotonic()
+                    if chunk_text:
+                        _push({"type": "chunk", "content": chunk_text})
+                    if thought_text:
+                        _push({"type": "thought", "content": thought_text})
+
+                def _queue_text(kind: str, text: str) -> None:
+                    """Buffer a text fragment; flush when full or after the interval."""
+                    nonlocal bulk_chars
+                    if not text:
+                        return
+                    should_flush = False
+                    with bulk_lock:
+                        if kind == "thought":
+                            bulk_thoughts.append(text)
+                        else:
+                            bulk_chunks.append(text)
+                        bulk_chars += len(text)
+                        if (
+                            bulk_chars >= BULK_MAX_CHARS
+                            or (time.monotonic() - last_bulk_flush) >= BULK_INTERVAL
+                        ):
+                            should_flush = True
+                    if should_flush:
+                        _flush_text_bulk()
+
+                def _emit_event(payload: Dict) -> None:
+                    """Emit a non-text event, draining buffered text first so
+                    ordering stays exact (processing tags, forms, sources...)."""
+                    if payload.get("type") in ("chunk", "thought"):
+                        _queue_text(payload["type"], payload.get("content") or "")
+                        return
+                    _flush_text_bulk()
+                    _push(payload)
+
                 def llm_callback(chunk: Any, msg_type: Any, params: Optional[Dict] = None, **kwargs) -> bool:
                     nonlocal first_chunk_time, in_stream_reasoning
                     if stop_event.is_set() or (lc and lc.cancel_generation): return False
@@ -3446,6 +3513,62 @@ def build_llm_generation_router(router: APIRouter):
 
                     mtype_val = msg_type.value if hasattr(msg_type, 'value') else msg_type
 
+                    # --- Warm-up narration channel (EventMode.MIXED_MODE) ---
+                    # One MSG_TYPE_WARMUP event per pre-first-token prep stage
+                    # (memory/rag/web_search/context/tools/prompt/compression/
+                    # model/first_token) with a structured meta dict. Relay as a
+                    # dedicated `warmup` event so the UI narrates WHAT is
+                    # happening next to the progress bar instead of a spinner.
+                    if mtype_val == MSG_TYPE.MSG_TYPE_WARMUP.value:
+                        w_meta = dict(params or {})
+                        _emit_event({
+                            "type": "warmup",
+                            "content": chunk if isinstance(chunk, str) else "",
+                            "stage": w_meta.get("stage"),
+                            "status": w_meta.get("status"),
+                            "detail": w_meta.get("detail"),
+                            "progress": w_meta.get("progress"),
+                            "round_id": w_meta.get("round_id"),
+                            "elapsed_s": w_meta.get("elapsed_s"),
+                            "meta": w_meta,
+                            "discussion_id": discussion_id,
+                        })
+                        return True
+
+                    # Artefact build lifecycle (structured callback-mode events)
+                    if mtype_val == MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_START.value:
+                        _emit_event({
+                            "type": "artefact_build_start",
+                            "content": "",
+                            "meta": dict(params or {}),
+                            "discussion_id": discussion_id,
+                        })
+                        return True
+
+                    if mtype_val == MSG_TYPE.MSG_TYPE_ARTEFACT_BUILD_END.value:
+                        _emit_event({
+                            "type": "artefact_build_end",
+                            "content": "",
+                            "meta": dict(params or {}),
+                            "discussion_id": discussion_id,
+                        })
+                        return True
+
+                    # MIXED_MODE delivers the thought stream BOTH as inline
+                    # think/thought tags inside MSG_TYPE_CHUNK and as dedicated
+                    # MSG_TYPE_THOUGHT_CHUNK events. The inline detector below
+                    # already routes those tags to the thought channel, so drop
+                    # the dedicated event to avoid duplicating thoughts.
+                    if mtype_val == MSG_TYPE.MSG_TYPE_THOUGHT_CHUNK.value:
+                        return True
+
+                    # Warm-up / artefact-body mirrors riding on CHUNK metadata in
+                    # MIXED_MODE must not leak into the plain answer stream (the
+                    # dedicated warmup / artefact_chunk events already carry them).
+                    if mtype_val == MSG_TYPE.MSG_TYPE_CHUNK.value and isinstance(params, dict):
+                        if params.get("event_type") == "warmup" or params.get("live_artifact_chunk"):
+                            return True
+
                     # Inline <think> tag detector for streaming chunks
                     if mtype_val in (MSG_TYPE.MSG_TYPE_CHUNK.value, MSG_TYPE.MSG_TYPE_CONTENT.value) and isinstance(chunk, str):
                         chunk_str = chunk
@@ -3453,22 +3576,25 @@ def build_llm_generation_router(router: APIRouter):
                             tag = "<think>" if "<think>" in chunk_str else "<thought>"
                             parts = chunk_str.split(tag, 1)
                             if parts[0]:
-                                main_loop.call_soon_threadsafe(stream_queue.put_nowait, json.dumps({"type": "chunk", "content": parts[0]}) + "\n")
+                                _queue_text("chunk", parts[0])
                             in_stream_reasoning = True
                             chunk_str = parts[1]
 
                         if in_stream_reasoning:
-                            close_tag = "</think>" if "</think>" in chunk_str else ("</thought>" if "</thought>" in chunk_str else None)
+                            _lt, _gt, _sl = chr(60), chr(62), chr(47)
+                            _think_close = _lt + _sl + 'think' + _gt
+                            _thought_close = _lt + _sl + 'thought' + _gt
+                            close_tag = _think_close if _think_close in chunk_str else (_thought_close if _thought_close in chunk_str else None)
                             if close_tag:
                                 parts = chunk_str.split(close_tag, 1)
                                 if parts[0]:
-                                    main_loop.call_soon_threadsafe(stream_queue.put_nowait, json.dumps({"type": "thought", "content": parts[0]}) + "\n")
+                                    _queue_text("thought", parts[0])
                                 in_stream_reasoning = False
                                 if parts[1]:
-                                    main_loop.call_soon_threadsafe(stream_queue.put_nowait, json.dumps({"type": "chunk", "content": parts[1]}) + "\n")
+                                    _queue_text("chunk", parts[1])
                                 return True
                             else:
-                                main_loop.call_soon_threadsafe(stream_queue.put_nowait, json.dumps({"type": "thought", "content": chunk_str}) + "\n")
+                                _queue_text("thought", chunk_str)
                                 return True
                         chunk = chunk_str
                     
@@ -3639,7 +3765,7 @@ def build_llm_generation_router(router: APIRouter):
                         if payload['type'] not in excluded_from_history:
                             all_events.append(payload)
 
-                        main_loop.call_soon_threadsafe(stream_queue.put_nowait, json.dumps(jsonable_encoder(payload)) + "\n")
+                        _emit_event(payload)
                     return True
 
                 try:
@@ -3859,7 +3985,7 @@ def build_llm_generation_router(router: APIRouter):
                             debug=owner_db_user.debug,
                             debug_export=owner_db_user.debug_export,
 
-                            event_mode=EventMode.PROCESSING_TAG_MODE,
+                            event_mode=EventMode.MIXED_MODE,
                             # Always force the end-tag requirement (Apps Studio and all
                             # discussions): the turn loop keeps going until the model
                             # emits an explicit end tag, never ending mid-generation on
@@ -4121,14 +4247,9 @@ def build_llm_generation_router(router: APIRouter):
                                 }
                             }, current_user.id)
 
-                    main_loop.call_soon_threadsafe(stream_queue.put_nowait, json.dumps(jsonable_encoder(finalize_payload)) + "\n")
+                    _flush_text_bulk()
+                    _push(finalize_payload)
 
-                except Exception as e:
-                    trace_exception(e)
-                    error_str = str(e)
-                    if "tag_start_idx" in error_str:
-                        error_str = "A streaming buffer sync issue occurred while parsing tool tags. The partial turn was preserved."
-                    main_loop.call_soon_threadsafe(stream_queue.put_nowait, json.dumps({"type": "error", "content": error_str}) + "\n")
                 except Exception as e:
                     trace_exception(e)
                     error_str = str(e)
@@ -4136,8 +4257,10 @@ def build_llm_generation_router(router: APIRouter):
                         evict_client_from_registry(lc, current_user.username)
                     if "tag_start_idx" in error_str:
                         error_str = "A streaming buffer sync issue occurred while parsing tool tags. The partial turn was preserved."
-                    main_loop.call_soon_threadsafe(stream_queue.put_nowait, json.dumps({"type": "error", "content": error_str}) + "\n")
+                    _flush_text_bulk()
+                    _push({"type": "error", "content": error_str})
                 finally:
+                    _flush_text_bulk()
                     if stop_event.is_set():
                         cancel_client_generation(lc)
                     else:

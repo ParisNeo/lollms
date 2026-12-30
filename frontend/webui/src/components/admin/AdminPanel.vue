@@ -175,7 +175,7 @@ function handleDashboardNavigation(payload) {
 
         <!-- 6. BINDINGS & ENGINES — unified config-driven panel -->
         <BindingsAdminView
-            v-else-if="['llm_bindings','llm','tti_bindings','tti','ttv_bindings','ttv','ttm_bindings','ttm','tts_bindings','tts','stt_bindings','stt','rag_bindings','rag'].includes(activeTab)"
+            v-else-if="['llm_bindings','llm','tti_bindings','tti','ttv_bindings','ttv','ttm_bindings','ttm','tts_bindings','tts','stt_bindings','stt','rag_bindings','rag','secrets_bindings','secrets'].includes(activeTab)"
             :initial-modality="activeTab.replace('_bindings', '')"
         />
         <BuildersSettings v-else-if="activeTab === 'builders'" />

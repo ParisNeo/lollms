@@ -86,6 +86,13 @@ export const useAdminStore = defineStore('admin', () => {
     const isLoadingTtmBindings = ref(false);
     const availableTtmBindingTypes = ref([]);
     const isLoadingAvailableTtmBindingTypes = ref(false);
+
+    // Secret-provider bindings (lollms_client secret_bindings family)
+    const secretsBindings = ref([]);
+    const isLoadingSecretsBindings = ref(false);
+    const availableSecretsBindingTypes = ref([]);
+    const isLoadingAvailableSecretsBindingTypes = ref(false);
+    const secretsSetupStatusMessage = ref('');
     const ttmSetupStatusMessage = ref('');
     
     const ragBindings = ref([]);
@@ -506,6 +513,26 @@ export const useAdminStore = defineStore('admin', () => {
     async function addTtmBinding(payload) { const r = await apiClient.post('/api/admin/ttm-bindings', payload); ttmBindings.value.push(r.data); uiStore.addNotification(`TTM Binding '${r.data.alias}' created.`, 'success'); }
     async function updateTtmBinding(id, payload) { const r = await apiClient.put(`/api/admin/ttm-bindings/${id}`, payload); const i = ttmBindings.value.findIndex(b => b.id === id); if (i !== -1) ttmBindings.value[i] = r.data; uiStore.addNotification(`TTM Binding '${r.data.alias}' updated.`, 'success'); }
     async function deleteTtmBinding(id) { await apiClient.delete(`/api/admin/ttm-bindings/${id}`); ttmBindings.value = ttmBindings.value.filter(b => b.id !== id); uiStore.addNotification('TTM Binding deleted.', 'success'); }
+
+    // Secrets
+    async function fetchSecretsBindings(force = false) { if (!force && secretsBindings.value.length > 0) return; isLoadingSecretsBindings.value = true; try { const r = await apiClient.get('/api/admin/secrets-bindings'); secretsBindings.value = r.data; } finally { isLoadingSecretsBindings.value = false; } }
+    async function fetchAvailableSecretsBindingTypes(force = false) {
+        if (!force && availableSecretsBindingTypes.value.length > 0) return;
+        isLoadingAvailableSecretsBindingTypes.value = true;
+        try {
+            const r = await apiClient.get('/api/admin/secrets-bindings/available_types');
+            availableSecretsBindingTypes.value = Array.isArray(r.data) ? r.data : [];
+            secretsSetupStatusMessage.value = '';
+        } catch (e) {
+            console.error("Failed to fetch available secrets binding types:", e);
+            availableSecretsBindingTypes.value = [];
+        } finally {
+            isLoadingAvailableSecretsBindingTypes.value = false;
+        }
+    }
+    async function addSecretsBinding(payload) { const r = await apiClient.post('/api/admin/secrets-bindings', payload); secretsBindings.value.push(r.data); uiStore.addNotification(`Secrets Binding '${r.data.alias}' created.`, 'success'); }
+    async function updateSecretsBinding(id, payload) { const r = await apiClient.put(`/api/admin/secrets-bindings/${id}`, payload); const i = secretsBindings.value.findIndex(b => b.id === id); if (i !== -1) secretsBindings.value[i] = r.data; uiStore.addNotification(`Secrets Binding '${r.data.alias}' updated.`, 'success'); }
+    async function deleteSecretsBinding(id) { await apiClient.delete(`/api/admin/secrets-bindings/${id}`); secretsBindings.value = secretsBindings.value.filter(b => b.id !== id); uiStore.addNotification('Secrets Binding deleted.', 'success'); }
 
     // RAG
     async function fetchRagBindings(force = false) { if (!force && ragBindings.value.length > 0) return; isLoadingRagBindings.value = true; try { const r = await apiClient.get('/api/admin/rag-bindings'); ragBindings.value = r.data; } catch(e) { console.error(e); } finally { isLoadingRagBindings.value = false; } }
@@ -1216,6 +1243,7 @@ export const useAdminStore = defineStore('admin', () => {
         sttBindings, isLoadingSttBindings, availableSttBindingTypes,
         ttvBindings, isLoadingTtvBindings, availableTtvBindingTypes,
         ttmBindings, isLoadingTtmBindings, availableTtmBindingTypes, isLoadingAvailableTtmBindingTypes, ttmSetupStatusMessage,
+        secretsBindings, isLoadingSecretsBindings, availableSecretsBindingTypes, isLoadingAvailableSecretsBindingTypes, secretsSetupStatusMessage,
         ragBindings, isLoadingRagBindings, availableRagBindingTypes, availableRagVectorizers,
         zooRepositories, isLoadingZooRepositories, mcpZooRepositories, isLoadingMcpZooRepositories, promptZooRepositories, isLoadingPromptZooRepositories, personalityZooRepositories, isLoadingPersonalityZooRepositories,
         zooApps, isLoadingZooApps, zooMcps, isLoadingZooMcps, zooPrompts, isLoadingZooPrompts, zooPersonalities, isLoadingZooPersonalities,
@@ -1253,6 +1281,7 @@ export const useAdminStore = defineStore('admin', () => {
         fetchSttBindings, fetchAvailableSttBindingTypes, addSttBinding, updateSttBinding, deleteSttBinding, fetchSttBindingModels, saveSttModelAlias, deleteSttModelAlias, executeSttBindingCommand, resolveSttBindingCommandParam,
         fetchTtvBindings, fetchAvailableTtvBindingTypes, addTtvBinding, updateTtvBinding, deleteTtvBinding, fetchTtvBindingModels, saveTtvModelAlias, deleteTtvModelAlias, executeTtvBindingCommand, resolveTtvBindingCommandParam,
         fetchTtmBindings, fetchAvailableTtmBindingTypes, addTtmBinding, updateTtmBinding, deleteTtmBinding, fetchTtmBindingModels, saveTtmModelAlias, deleteTtmModelAlias, executeTtmBindingCommand, resolveTtmBindingCommandParam,
+        fetchSecretsBindings, fetchAvailableSecretsBindingTypes, addSecretsBinding, updateSecretsBinding, deleteSecretsBinding,
         fetchRagBindings, fetchAvailableRagBindingTypes, addRagBinding, updateRagBinding, deleteRagBinding, fetchRagBindingModels, saveRagModelAlias, deleteRagModelAlias, fetchRagModelsForType, addOrUpdateRagAlias, deleteRagAlias, fetchAvailableRagVectorizers,
 
         fetchZooRepositories, addZooRepository, deleteZooRepository, pullZooRepository, pullAllZooRepositories,

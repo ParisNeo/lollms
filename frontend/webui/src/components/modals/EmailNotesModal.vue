@@ -125,7 +125,12 @@ async function handleSend(mode = 'standard') {
                     </button>
 
                     <button @click="handleSend('gmail')" class="btn btn-secondary flex items-center justify-center gap-2 !rounded-xl border-gray-200 shadow-sm" :disabled="!recipientEmail || isSending">
-                        <img src="https://ssl.gstatic.com/ui/v1/icons/mail/images/favicon5.ico" class="w-4 h-4" alt="Gmail" />
+                        <svg class="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                            <path fill="#EA4335" d="M20 4H4a2 2 0 0 0-2 2v1.2l10 6.2 10-6.2V6a2 2 0 0 0-2-2z" />
+                            <path fill="#34A853" d="M2 8.2V18a2 2 0 0 0 2 2h3V12L2 8.2z" />
+                            <path fill="#4285F4" d="M22 8.2 17 12v8h3a2 2 0 0 0 2-2V8.2z" />
+                            <path fill="#FBBC05" d="M7 12v8h10v-8l-5 3.1L7 12z" />
+                        </svg>
                         <span>Gmail</span>
                     </button>
 

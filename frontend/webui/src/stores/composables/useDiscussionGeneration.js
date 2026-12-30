@@ -64,6 +64,26 @@ export function useDiscussionGeneration(state, stores, getActions) {
 
     let activeGenerationAbortController = null;
 
+    // Warm-up narration (lollms_client WARMUP_STAGES): canonical stage order
+    // and human labels. The UI maps a running stage to a deterministic
+    // fraction of the preparation pass so the progress bar is meaningful
+    // even when the backend sends no explicit `progress` hint.
+    const WARMUP_STAGE_ORDER = [
+        'memory', 'rag', 'web_search', 'context', 'tools',
+        'prompt', 'compression', 'model', 'first_token',
+    ];
+    const WARMUP_STAGE_LABELS = {
+        memory: 'Loading memory context…',
+        rag: 'Searching your documents…',
+        web_search: 'Searching the web…',
+        context: 'Gathering conversation context…',
+        tools: 'Preparing tools…',
+        prompt: 'Building the prompt…',
+        compression: 'Compressing conversation history…',
+        model: 'Waiting for the model to respond…',
+        first_token: 'First token received',
+    };
+
     // Built from char codes: keeps a literal reasoning tag out of source.
     const THINK_OPEN = String.fromCharCode(60) + 'think' + String.fromCharCode(62);
     const THINK_CLOSE = String.fromCharCode(60) + '/think' + String.fromCharCode(62);
@@ -133,6 +153,7 @@ export function useDiscussionGeneration(state, stores, getActions) {
         // preparation step threw.
         if (state.activeUpdatingArtefacts?.value) state.activeUpdatingArtefacts.value.clear();
         if (state.liveArtefactBuffers?.value) state.liveArtefactBuffers.value = {};
+        if (state.liveArtefactMeta?.value) state.liveArtefactMeta.value = {};
         
         promptLoadedArtefacts.value.clear();
         activeGenerationAbortController = new AbortController();
@@ -349,7 +370,149 @@ export function useDiscussionGeneration(state, stores, getActions) {
                     // like an error code. Actual timing lives in message.metadata
                     // for anyone who wants the technical detail.
                     generationState.value = { status: 'streaming', details: 'Streaming the response…' };
+                    // First token landed: clear the warm-up stage narration so the
+                    // activity chip switches over to the answer stream.
+                    messageToUpdate.activity = null;
                     break;
+
+                case 'warmup': {
+                    // Pre-first-token preparation narration (lollms_client
+                    // MSG_TYPE_WARMUP, relayed as a dedicated `warmup` event).
+                    // `content` is the human label ("Searching your documents…
+                    // (3 source(s))"), and the structured stage rides on
+                    // `data.stage` / `data.status` / `data.detail` /
+                    // `data.progress` / `data.elapsed_s`.
+                    const stage = data.stage || (data.meta && data.meta.stage) || '';
+                    const status = data.status || (data.meta && data.meta.status) || 'start';
+                    const detail = data.detail || (data.meta && data.meta.detail) || '';
+                    const serverProgress = (data.progress ?? (data.meta && data.meta.progress)) ?? null;
+                    const elapsedS = (data.elapsed_s ?? (data.meta && data.meta.elapsed_s)) ?? null;
+                    const label = String(data.content || '').trim()
+                        || WARMUP_STAGE_LABELS[String(stage).toLowerCase()]
+                        || (stage ? `Preparing: ${stage}` : 'Preparing…');
+
+                    // `ready` (first_token) means the model is answering now —
+                    // drop the narration so the streaming chip takes over. A
+                    // `model` stage closing with `done` (generation produced no
+                    // token / errored) also ends the narration window so the
+                    // progress UI can never stay stuck.
+                    if (stage === 'first_token' || status === 'ready') {
+                        messageToUpdate.activity = null;
+                        generationState.value = { status: 'streaming', details: 'Streaming the response…' };
+                        break;
+                    }
+                    if (String(stage).toLowerCase() === 'model' && status === 'done') {
+                        messageToUpdate.activity = null;
+                        generationState.value = { status: 'starting', details: 'Finalizing…' };
+                        break;
+                    }
+
+                    // Derive a determinate 0..1 progress from the stage order
+                    // when the backend supplies no explicit hint — so the bar
+                    // advances with genuine prep steps instead of the elapsed-
+                    // time fallback curve.
+                    const stageIdx = WARMUP_STAGE_ORDER.indexOf(String(stage).toLowerCase());
+                    const completedStages = stageIdx === -1
+                        ? (messageToUpdate.activity && typeof messageToUpdate.activity.completedStages === 'number'
+                            ? messageToUpdate.activity.completedStages
+                            : 0)
+                        : (status === 'done' ? stageIdx + 1 : stageIdx);
+                    let derivedProgress = null;
+                    if (stageIdx !== -1) {
+                        derivedProgress = status === 'done'
+                            ? Math.min(0.95, (stageIdx + 1) / WARMUP_STAGE_ORDER.length)
+                            : Math.min(0.95, (stageIdx + 0.5) / WARMUP_STAGE_ORDER.length);
+                    }
+                    const progressVal = (serverProgress === null || serverProgress === undefined)
+                        ? derivedProgress
+                        : Number(serverProgress);
+
+                    // While all client prep is done and we wait on the model,
+                    // keep the label but mark the stage as waiting so the UI
+                    // can say "waiting for the model".
+                    const waitingOnModel = String(stage).toLowerCase() === 'model'
+                        && (status === 'waiting' || status === 'start');
+
+                    messageToUpdate.activity = {
+                        phase: 'warmup',
+                        stage,
+                        status,
+                        detail: label || detail || 'Preparing…',
+                        progress: progressVal,
+                        completedStages,
+                        elapsedS: Number.isFinite(Number(elapsedS)) ? Number(elapsedS) : null,
+                        waitingOnModel,
+                    };
+                    generationState.value = { status: 'starting', details: label || 'Preparing…' };
+                    break;
+                }
+
+                case 'artefact_build_start': {
+                    const meta = data.meta || {};
+                    const title = meta.title || meta.artifact_name || '';
+                    if (title && state.liveArtefactBuffers?.value) {
+                        state.liveArtefactBuffers.value = { ...state.liveArtefactBuffers.value, [title]: '' };
+                    }
+                    if (title && state.liveArtefactMeta?.value) {
+                        state.liveArtefactMeta.value = {
+                            ...state.liveArtefactMeta.value,
+                            [title]: {
+                                language: meta.language || meta.lang || '',
+                                isPatch: !!meta.is_patch,
+                                isStreaming: true,
+                            },
+                        };
+                    }
+                    if (title && state.activeUpdatingArtefacts?.value) {
+                        state.activeUpdatingArtefacts.value.add(title);
+                    }
+                    if (!messageToUpdate.events) messageToUpdate.events = [];
+                    messageToUpdate.events.push({ type: 'artefact_build_start', ...meta });
+                    break;
+                }
+
+                case 'artefact_chunk': {
+                    // Live artefact body chunk: accumulate per-title as a plain
+                    // string so the renderer can show the code colourised while
+                    // it streams (notes/skills share this buffer shape).
+                    const meta = data.meta || {};
+                    const title = meta.title || meta.artifact_title || '';
+                    if (title && state.liveArtefactBuffers?.value) {
+                        const prev = state.liveArtefactBuffers.value[title] || '';
+                        state.liveArtefactBuffers.value = {
+                            ...state.liveArtefactBuffers.value,
+                            [title]: prev + (data.content || ''),
+                        };
+                    }
+                    if (title && state.liveArtefactMeta?.value) {
+                        const curMeta = state.liveArtefactMeta.value[title] || {};
+                        state.liveArtefactMeta.value = {
+                            ...state.liveArtefactMeta.value,
+                            [title]: {
+                                ...curMeta,
+                                language: meta.language || meta.lang || meta.artifact_lang || curMeta.language || '',
+                                isPatch: !!meta.is_patch || !!curMeta.isPatch,
+                                isStreaming: true,
+                            },
+                        };
+                    }
+                    break;
+                }
+
+                case 'artefact_build_end': {
+                    const meta = data.meta || {};
+                    const title = meta.title || meta.artifact_name || '';
+                    if (title && state.liveArtefactMeta?.value) {
+                        const curMeta = state.liveArtefactMeta.value[title];
+                        if (curMeta) {
+                            state.liveArtefactMeta.value = {
+                                ...state.liveArtefactMeta.value,
+                                [title]: { ...curMeta, isStreaming: false },
+                            };
+                        }
+                    }
+                    break;
+                }
 
                 case 'processing_open':
                     if (messageToUpdate.content && !messageToUpdate.content.endsWith('\n')) {
@@ -430,6 +593,21 @@ export function useDiscussionGeneration(state, stores, getActions) {
                         if (discussions.value[currentDiscussionId.value]) {
                             discussions.value[currentDiscussionId.value].active_tools = data.discussion.active_tools;
                         }
+                    }
+                    // Server truth for the turn's artefacts (created/updated by the
+                    // LLM inside this turn) travels in `finalize` — apply it NOW so
+                    // the Data Zone / artefact split view materialize the artefact
+                    // live instead of staying stale until a page reload. Fall back
+                    // to a refetch when the payload omits the list.
+                    if (Array.isArray(data.discussion?.artefacts)) {
+                        if (state.activeDiscussionArtefacts?.value !== undefined) {
+                            state.activeDiscussionArtefacts.value = data.discussion.artefacts;
+                        }
+                        if (state.activeDiscussion?.value) {
+                            state.activeDiscussion.value.has_artefacts = data.discussion.artefacts.length > 0;
+                        }
+                    } else if (currentDiscussionId.value && typeof getActions().fetchArtefacts === 'function') {
+                        getActions().fetchArtefacts(currentDiscussionId.value);
                     }
                     if (data.data && data.data.ai_message) {
                         const finalAi = data.data.ai_message;
@@ -547,7 +725,7 @@ export function useDiscussionGeneration(state, stores, getActions) {
         // --- Fetch Loop ---
         try {
             generationInProgress.value = true;
-            generationState.value = { status: 'starting', details: 'Waking up the model...' };
+            generationState.value = { status: 'starting', details: 'Preparing the request…' };
             const baseUrl = apiClient.defaults.baseURL || '';
             const fetchUrl = `${baseUrl.replace(/\/$/, '')}/api/discussions/${currentDiscussionId.value}/chat`;
 
@@ -601,11 +779,16 @@ export function useDiscussionGeneration(state, stores, getActions) {
             generationState.value = { status: 'idle', details: '' };
             activeGenerationAbortController = null;
 
-            // NOTE: no automatic discussion/message/zones reload here. Every
-            // end-of-turn refetch re-rendered the transcript (and flickered the
-            // Apps companion) even though the streamed message is already the
-            // authoritative one. Callers that truly need fresh server state can
-            // reload explicitly.
+            // NOTE: no automatic discussion/message reload here — the streamed
+            // message is authoritative and a full transcript refetch flickered
+            // the Apps companion. Artefacts ARE refreshed though: the artefact
+            // list is only ever mutated elsewhere (Data Zone panel, split view),
+            // so a turn that created one would otherwise leave the UI stale
+            // until a manual reload. The `finalize` event already carries server
+            // truth; this is the safety net for streams that end without it.
+            if (currentDiscussionId.value && typeof getActions().fetchArtefacts === 'function') {
+                getActions().fetchArtefacts(currentDiscussionId.value);
+            }
         }
     }
 

@@ -1,4 +1,4 @@
-"""Filesystem-backed personality (handbag) catalog service.
+﻿"""Filesystem-backed personality (handbag) catalog service.
 
 Single source of truth: personality behavior is defined by handbag folders on
 disk, never by database rows. This module owns:
@@ -57,7 +57,7 @@ def _data_root() -> Path:
 
     Priority:
       1. ``LOLLMS_DATA_PATH`` env var (tests / CI)
-      2. ``backend.config.APP_DATA_DIR`` (canonical app data dir — this is
+      2. ``backend.config.APP_DATA_DIR`` (canonical app data dir â€” this is
          the SAME folder the rest of LoLLMS uses for ``users/``, ``apps/``,
          ``safestores/``, ... so personalities live next to them)
       3. ``Path("data")`` fallback for exotic launches
@@ -84,7 +84,7 @@ def user_personalities_root(username: str) -> Path:
     user's files stay under one directory.
 
     ``LOLLMS_DATA_PATH`` (tests / CI) mirrors the production layout as
-    ``<data>/users/<username>/personalities`` — resolved the same way as
+    ``<data>/users/<username>/personalities`` â€” resolved the same way as
     ``backend.session.get_user_data_root`` to keep the two consistent.
     """
     username = str(username)
@@ -121,14 +121,14 @@ def ensure_personality_roots() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Mandatory default persona ("lollms") — self-healing seed
+# Mandatory default persona ("lollms") â€” self-healing seed
 # ---------------------------------------------------------------------------
 
 DEFAULT_LOLLMS_SLUG = "lollms"
 
 DEFAULT_LOLLMS_MANIFEST = """\
 name: Lollms
-description: The default LoLLMS personality — a polite, honest, and capable AI assistant that adapts to the task at hand.
+description: The default LoLLMS personality â€” a polite, honest, and capable AI assistant that adapts to the task at hand.
 author: LoLLMS
 category: General
 """
@@ -158,7 +158,7 @@ def ensure_default_lollms_handbag() -> bool:
     """Self-healing seed for the mandatory ``lollms`` persona.
 
     The ``lollms`` personality is *mandatory*: it is (re)created here whenever
-    it is missing, so the global catalog is never empty — even if the startup
+    it is missing, so the global catalog is never empty â€” even if the startup
     bootstrap ran before migration finished, was skipped because the server
     was already running, or a previous attempt failed mid-write.
 
@@ -196,13 +196,13 @@ def _safe_resolve(root: Path, name: str) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Discovery (lightweight manifest scan — no Handbag() instantiation)
+# Discovery (lightweight manifest scan â€” no Handbag() instantiation)
 # ---------------------------------------------------------------------------
 
 def _read_handbag_icon(path: Path) -> Optional[str]:
     """Return a data-URI icon for a handbag, or ``None``.
 
-    Resolution order (files first — a real file always beats the manifest):
+    Resolution order (files first â€” a real file always beats the manifest):
 
     1. ``icon.{png,jpg,jpeg,svg,webp}`` in the handbag root.
     2. ``icon.*`` directly under ``assets/``.
@@ -277,7 +277,7 @@ def _read_handbag_icon(path: Path) -> Optional[str]:
 
 _dto_cache_lock = threading.Lock()
 # (path, scope, owner) -> (signature, dto). Scanning a handbag means parsing
-# handbag.yaml and base64-encoding its icon — two expensive operations that
+# handbag.yaml and base64-encoding its icon â€” two expensive operations that
 # depend only on the folder contents. The signature (a bounded depth-2
 # directory listing with mtime/size) invalidates the entry as soon as any
 # file is edited, added or removed.
@@ -372,7 +372,7 @@ def _scan_handbag(path: Path, scope: str, owner: Optional[str]) -> Optional[Dict
 def discover_global_handbags() -> List[Dict[str, Any]]:
     # The mandatory 'lollms' persona is self-healing: this call (re)creates
     # its folder whenever it is missing, so the global catalog is never empty
-    # on a running instance — regardless of whether the one-time startup
+    # on a running instance â€” regardless of whether the one-time startup
     # bootstrap reached that step.
     ensure_default_lollms_handbag()
     root = global_personalities_root()
@@ -576,7 +576,7 @@ def read_handbag_detail(path: Path) -> Dict[str, Any]:
         "skills": skills,
         "tools": tools,
         "databases": databases,
-        # Extra RAG sources declared in handbag.yaml — files (.db SafeStore
+        # Extra RAG sources declared in handbag.yaml â€” files (.db SafeStore
         # databases, plain docs, ...) or folders. These are merged with the
         # handbag's native ``rag/`` + ``docs/`` sources by
         # ``LollmsPersonality.from_handbag()`` and are exposed to
@@ -603,7 +603,7 @@ def write_handbag_files(path: Path, *, display_name: Optional[str] = None,
     ``Handbag`` accepts at load time (a single string/Path or a mixed list of
     them). When provided, the normalized list is written to ``handbag.yaml``
     so ``LollmsPersonality.from_handbag()`` wires those sources into the
-    personality's RAG pipeline on the next load — no manual per-personality
+    personality's RAG pipeline on the next load â€” no manual per-personality
     RAG bookkeeping needed. Passing ``[]`` removes the key entirely.
     """
     if not path.is_dir():
@@ -891,7 +891,7 @@ def migrate_db_personalities_to_handbags(db) -> int:
         db.rollback()
         ASCIIColors.warning(
             f"[personalities] migration commit failed ({commit_exc}); "
-            "handbag folders were created but DB rows are still present — "
+            "handbag folders were created but DB rows are still present â€” "
             "the migration will retry on next startup.")
         return migrated
     _db_personalities_migrated = True
@@ -1017,15 +1017,53 @@ def resolve_handbag_path(scope: str, handbag_name: str, user,
         ASCIIColors.warning(f"[personalities] {exc}")
         return None
 
+def load_personality_from_handbag(path: Path, *, user_id: Optional[str] = None,
+                                  strict_user_isolation: bool = False,
+                                  lollms_client: Any = None):
+    """Build the runtime brain; returns None on any failure (graceful).
 
-def load_personality_from_handbag(path: Path):
-    """Build the runtime brain; returns None on any failure (graceful)."""
+    Memory isolation (lollms_client MEMORY_AREAS doc, Â§3): USER-scope memory
+    must be routed per *verified* user. ``user_id`` is the authority-validated
+    principal (never a request-body value); when supplied, the personality's
+    tiered memory stores USER facts under ``users/<slug>/memory/global_memory.db``
+    instead of the shared ``memory/global_memory.db``. With
+    ``strict_user_isolation=True`` (multi-user hosts) any USER-scope access
+    without a ``user_id`` is refused rather than silently shared.
+
+    PERSONALITY and PROJECT areas are intentionally NOT per-user.
+    """
     try:
         from lollms_client.lollms_personality import LollmsPersonality
-        return LollmsPersonality.from_handbag(str(path))
+        if lollms_client is not None:
+            personality = LollmsPersonality.from_handbag(
+                str(path), lollms_client=lollms_client
+            )
+        else:
+            personality = LollmsPersonality.from_handbag(str(path))
+
+
     except Exception as exc:
         ASCIIColors.error(f"[personalities] failed to load handbag {path}: {exc}")
         return None
+
+    # Route the USER memory area to the verified caller. The SDK exposes both
+    # the attribute and a setter (which also propagates to the tiered memory).
+    try:
+        if user_id is not None:
+            setter = getattr(personality, "set_user_id", None)
+            if callable(setter):
+                setter(user_id)
+            else:
+                object.__setattr__(personality, "user_id", user_id)
+        object.__setattr__(personality, "strict_user_isolation",
+                           bool(strict_user_isolation))
+    except Exception as exc:  # pragma: no cover - defensive
+        ASCIIColors.warning(
+            f"[personalities] could not apply memory isolation to {path}: {exc}"
+        )
+    return personality
+
+
 
 
 def get_active_personality(user, db=None):
@@ -1059,7 +1097,7 @@ def get_active_personality(user, db=None):
             f"session for user {getattr(user, 'username', '?')!r} "
             f"(id={getattr(user, 'id', '?')!r}); UserPersonalityPreference "
             f"cannot be read, so the fallback will pick the first catalog "
-            f"handbag. This is a call-site bug — pass `db`."
+            f"handbag. This is a call-site bug â€” pass `db`."
         )
     else:
         try:
@@ -1071,12 +1109,12 @@ def get_active_personality(user, db=None):
             # Safety net for UserAuthDetails callers whose ``id`` may not
             # match the DB row id (or may be None, or may point at the wrong
             # row). Whenever the direct ``user.id`` lookup misses, retry by
-            # ``user.username`` — the username is the canonical identity
+            # ``user.username`` â€” the username is the canonical identity
             # that survives auth-layer drift. We do NOT gate this on
             # ``db_user.id != user.id`` because that check skips the retry
             # in the exact case we need it (either side is None, or one side
             # has drifted to an unrelated row), leaving the real preference
-            # stranded and silently falling back to ``personal[0]`` — the
+            # stranded and silently falling back to ``personal[0]`` â€” the
             # original "reverts to first in list" bug.
             if pref is None and getattr(user, "username", None):
                 from backend.db.models.user import User as DBUser
@@ -1090,7 +1128,7 @@ def get_active_personality(user, db=None):
                             f"[personalities] preference recovered by "
                             f"username for {user.username!r} "
                             f"(auth-id={getattr(user, 'id', '?')!r} "
-                            f"!= db-id={db_user.id!r}) — the caller passed "
+                            f"!= db-id={db_user.id!r}) â€” the caller passed "
                             f"a UserAuthDetails whose id does not match "
                             f"the DB row.")
 
@@ -1141,7 +1179,7 @@ def get_active_personality(user, db=None):
             ASCIIColors.warning(
                 f"[personalities] stored preference {scope}/{name} "
                 f"(owner_id={owner_id!r}) for user "
-                f"{getattr(user, 'id', '?')!r} cannot be resolved — the "
+                f"{getattr(user, 'id', '?')!r} cannot be resolved â€” the "
                 f"handbag folder is missing or access was revoked. "
                 f"Returning None; the user must re-select a personality."
             )
@@ -1150,12 +1188,19 @@ def get_active_personality(user, db=None):
                 f"[personalities] default handbag {scope}/{name} could not "
                 f"be resolved for user {getattr(user, 'id', '?')!r}."
             )
-        return None
-    return load_personality_from_handbag(path)
+        return None# Multi-user host: route the USER memory area to this verified user and
+    # refuse USER-scope access without an id (MEMORY_AREAS doc Â§3/Â§6).
+    return load_personality_from_handbag(
+        path,
+        user_id=getattr(user, "username", None) or str(getattr(user, "id", "") or ""),
+        strict_user_isolation=True,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Atomic install (zip / folder copy via staging + rename)
+
+
 # ---------------------------------------------------------------------------
 
 def install_handbag_from_folder(source: Path, target_root: Path,

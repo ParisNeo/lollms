@@ -25,7 +25,8 @@ from backend.db.models.personality import Personality as DBPersonality
 from backend.db.models.config import (
     GlobalConfig, LLMBinding as DBLLMBinding, TTIBinding as DBTTIBinding,
     TTSBinding as DBTTSBinding, STTBinding as DBSTTBinding,
-    TTVBinding as DBTTVBinding, TTMBinding as DBTTMBinding
+    TTVBinding as DBTTVBinding, TTMBinding as DBTTMBinding,
+    SecretsBinding as DBSecretsBinding
 )
 from lollms_client import LollmsClient
 from backend.models.user import UserAuthDetails
@@ -152,6 +153,29 @@ def _apply_runtime(lc: LollmsClient, runtime: Dict[str, Any]) -> None:
         setattr(lc, k, v)
         if llm:
             setattr(llm, k, v)
+
+def _apply_tenant_context(lc: LollmsClient, username: str) -> None:
+    """Attach a verified tenant context to *lc* for the current request.
+
+    Host contract (lollms_client MULTI_USER_ARCHITECTURE §5.2): the tenant id
+    MUST come from an authority-validated identity — never from a request
+    body. `username` here is the verified session/token principal (resolved by
+    `get_current_db_user_from_token` / `get_current_active_user`), so the
+    provenance tag is the session JWT.
+
+    The tenant context lives in a single slot on the client object; because
+    `build_lollms_client_from_params` tenant-scopes the registry key whenever a
+    secret modality is configured, each user owns their own client instance and
+    this slot is never shared across users.
+    """
+    setter = getattr(lc, "set_tenant_context", None)
+    if not callable(setter):
+        return
+    try:
+        setter(tenant_id=str(username), verified_by="session:jwt", ttl_seconds=300)
+    except Exception as err:
+        ASCIIColors.warning(f"[secrets] set_tenant_context failed for '{username}': {err}")
+
 
 def _configure_client(lc: LollmsClient, ctx: int, runtime: Dict[str, Any]) -> None:
     llm = getattr(lc, "llm", None)
@@ -752,28 +776,89 @@ def load_mcps(username: str, active_mcp_names: Optional[list[str]] = None):
                 server_info = {"server_url": mcp_full_url}
                 
                 auth_type = getattr(mcp, 'authentication_type', None)
-                if auth_type == "lollms_chat_auth" and access_token:
+                # ── Reference-based auth (secrets subsystem) ──────────────
+                # A row that carries a `secret_ref` / `secret_profile` is
+                # resolved at transport time from the active secret-binding
+                # profile — the credential never leaves the backend and is
+                # never stored on the row. This takes precedence over the
+                # legacy literal `authentication_key`.
+                secret_ref = getattr(mcp, "secret_ref", None)
+                secret_profile = getattr(mcp, "secret_profile", None)
+                secret_header = getattr(mcp, "secret_header_name", None)
+                if secret_ref or secret_profile:
+                    auth_cfg: Dict[str, Any] = {}
+                    if auth_type == "bearer":
+                        auth_cfg["type"] = "bearer"
+                    elif auth_type == "api_key":
+                        auth_cfg["type"] = "api_key"
+                    elif auth_type:
+                        auth_cfg["type"] = auth_type
+                    if secret_ref:
+                        auth_cfg["secret_ref"] = secret_ref
+                    if secret_profile:
+                        auth_cfg["profile"] = secret_profile
+                    if auth_type == "api_key":
+                        auth_cfg["header_name"] = secret_header or "X-API-Key"
+                    server_info["auth_config"] = auth_cfg
+                elif auth_type == "lollms_chat_auth" and access_token:
                     server_info["auth_config"] = { "type": "bearer", "token": access_token }
-                elif auth_type == "bearer" and mcp.authentication_key:
-                    server_info["auth_config"] = { "type": "bearer", "token": mcp.authentication_key }
-                elif auth_type == "api_key" and mcp.authentication_key:
+                    # Host-minted session JWT (a generated ephemeral token,
+                    # not a stored credential) — opt into the inline path.server_info["allow_inline_secret"] = True
+                elif auth_type in ("bearer", "api_key") and mcp.authentication_key:
+
+
+                    # LEGACY ROW: a literal credential was stored on the row by
+                    # an older build. The mesh contract requires reference-only
+                    # auth (LOLLMS_MESH_ARCHITECTURE §3.2/§7), so migrate the
+                    # value into the tenant-scoped secret store now and fall
+                    # back to a `secret_ref` — never re-inject it inline.
                     key = mcp.authentication_key
-                    header = "X-API-Key"
-                    
-                    if key and key.strip().startswith('{'):
+                    header = secret_header or "X-API-Key"
+                    if auth_type == "api_key" and key and key.strip().startswith('{'):
                         try:
                             data = json.loads(key)
                             if isinstance(data, dict):
-                                key = data.get("key", "")
-                                header = data.get("header_name", "X-API-Key")
+                                parsed_key = data.get("key", "")
+                                header = data.get("header_name", header)
+                                key = parsed_key or key
                         except Exception as e:
                             print(f"Warning: Failed to parse API key JSON for {mcp.name}: {e}")
-                    
-                    server_info["auth_config"] = { 
-                        "type": "api_key", 
-                        "key": key,
-                        "header_name": header
-                    }
+
+                    migrated_ref = None
+                    if key and username:
+                        try:
+                            from backend.secrets_store import store_mcp_credential
+                            migrated_ref = store_mcp_credential(
+                                db_for_mcp, username, mcp.name, key
+                            )
+                            # Clear the literal from the row (best-effort).
+                            mcp.authentication_key = None
+                            if not getattr(mcp, "secret_ref", None):
+                                mcp.secret_ref = migrated_ref
+                            db_for_mcp.add(mcp)
+                            db_for_mcp.commit()
+                        except Exception as migrate_err:
+                            ASCIIColors.warning(
+                                f"[load_mcps] could not migrate legacy credential for "
+                                f"'{mcp.name}' into the secret store: {migrate_err}"
+                            )
+                            migrated_ref = None
+
+                    if migrated_ref:
+                        auth_cfg: Dict[str, Any] = {"secret_ref": migrated_ref}
+                        if auth_type == "api_key":
+                            auth_cfg["header_name"] = header
+                        server_info["auth_config"] = auth_cfg
+                    else:
+                        # Fail closed: no inline credential fallback.
+                        ASCIIColors.warning(
+                            f"[load_mcps] MCP '{mcp.name}' declares a legacy literal "
+                            f"credential that could not be moved into the secret "
+                            f"subsystem; skipping it (reference-only auth required)."
+                        )
+                        continue
+
+
 
                 servers_infos[mcp.name] = server_info
                 ASCIIColors.info(f"[load_mcps] Active MCP Server connected: {mcp.name} -> {mcp_full_url}")
@@ -872,6 +957,15 @@ _PROFILE_STRUCTURAL_KEYS = frozenset({
     "original_model_name", "binding_id", "binding_name", "id",
     # The model-name/id aliases used by older module versions.
     "model", "model_id",
+    # ── LollmsModelProfile execution-layer capability flags ───────────────
+    # These are fields of the model profile dataclass (see lollms_client
+    # UNIVERSAL_MODEL_PROFILES §2.2/§2.3/§8.1.3). LollmsClient pushes them
+    # onto the live binding at instantiation time; they must NOT be merged
+    # into the binding constructor config by `_collect_model_engine_knobs`.
+    "vision_enabled", "has_vision", "video_enabled",
+    "thinking_enabled", "supported_reasoning_efforts",
+    "default_reasoning_effort", "image_token_cost",
+    "native_tools_enabled", "glm_image_embedding",
 })
 
 # Per-request / runtime user preference keys that are applied dynamically to the
@@ -1066,6 +1160,21 @@ def _build_universal_profiles_for_modality(
                 "description": cfg.get('description', ''),
                 "vision_enabled": cfg.get('vision_enabled', cfg.get('has_vision', False)),
                 "has_vision": cfg.get('has_vision', cfg.get('vision_enabled', False)),
+                # LollmsModelProfile capability flags (UNIVERSAL_MODEL_PROFILES
+                # §2.2-§2.4, §8.1.3). `native_tools_enabled` is advisory — the
+                # binding resolves the final value; `thinking_enabled` gates
+                # reasoning-effort forwarding; the rest are passed through
+                # verbatim (a comma-string for supported_reasoning_efforts is
+                # accepted by LollmsClient).
+                "video_enabled": cfg.get('video_enabled', False),
+                "thinking_enabled": cfg.get('thinking_enabled', False),
+                "supported_reasoning_efforts": cfg.get('supported_reasoning_efforts',
+                                                       cfg.get('reasoning_efforts')),
+                "default_reasoning_effort": cfg.get('default_reasoning_effort'),
+                "image_token_cost": cfg.get('image_token_cost', 256),
+                "native_tools_enabled": cfg.get('native_tools_enabled',
+                                                 cfg.get('native_tools', False)),
+                "glm_image_embedding": cfg.get('glm_image_embedding', False),
                 "forced_context_size": effective_ctx,
                 "ctx_size": effective_ctx,
                 "temperature": cfg.get('temperature'),
@@ -1078,13 +1187,15 @@ def _build_universal_profiles_for_modality(
                 "reasoning_summary": cfg.get('reasoning_summary', False),
                 "allow_parameters_override": cfg.get('allow_parameters_override', True),
                 "icon": cfg.get('icon'),
-                "routing_config": cfg.get('routing_config', {
-                    "description": cfg.get('description') or cfg.get('title') or orig_name,
-                    "complexity_tier": 2,
-                    "cost_per_1k_tokens": 0.0,
-                    "avg_latency_ms": 200,
-                    "priority": 1
-                }),
+                # `routing_config` and its legacy alias `routing_profile` (§3.3).
+                "routing_config": cfg.get('routing_config',
+                                          cfg.get('routing_profile', {
+                                              "description": cfg.get('description') or cfg.get('title') or orig_name,
+                                              "complexity_tier": 2,
+                                              "cost_per_1k_tokens": 0.0,
+                                              "avg_latency_ms": 200,
+                                              "priority": 1
+                                          })),
                 "vlm_model_profile": cfg.get('vlm_model_profile'),
                 "selected_model_profiles": cfg.get('selected_model_profiles', []),
                 "routing_strategy": cfg.get('routing_strategy', 'balanced'),
@@ -1286,6 +1397,63 @@ def _enforce_single_default_invariant(
             )
 
 
+def _validate_model_profile_graph(
+    modality: str,
+    binding_profiles: Dict[str, Any],
+    model_profiles: Dict[str, Any],
+) -> None:
+    """Host-contract assertion (UNIVERSAL_MODEL_PROFILES §7), run AFTER repair.
+
+    The specification requires the host to fail fast with ``ValueError`` when,
+    for a wired modality, the profile graph is structurally broken:
+      * a model profile's ``binding_profile_name`` does not resolve to a
+        registered binding profile (dangling foreign key);
+      * more than one *distinct* default model profile or binding profile
+        remains after the single-default repair has run.
+
+    ``_enforce_single_default_invariant`` already *repairs* the multi-default
+    cases (so legacy configs never crash); this pass is the hard gate that
+    catches what repair cannot fix — a dangling reference — and any residual
+    multi-default (which would indicate the alias-shadowing invariant broke).
+    Empty registries are trivially valid (a modality may be unwired).
+    """
+    if not model_profiles and not binding_profiles:
+        return
+
+    def _distinct_defaults(profiles: Dict[str, Any]) -> list:
+        seen: set[int] = set()
+        defaults = []
+        for cfg in profiles.values():
+            if not isinstance(cfg, dict) or not cfg.get("is_default"):
+                continue
+            if id(cfg) in seen:
+                continue  # same object registered under two keys — one logical default
+            seen.add(id(cfg))
+            defaults.append(cfg)
+        return defaults
+
+    if len(_distinct_defaults(model_profiles)) > 1:
+        raise ValueError(
+            f"[{modality}] single-default invariant violated: more than one "
+            f"default model profile after repair."
+        )
+    if len(_distinct_defaults(binding_profiles)) > 1:
+        raise ValueError(
+            f"[{modality}] single-default invariant violated: more than one "
+            f"default binding profile after repair."
+        )
+
+    for model_alias, model_cfg in model_profiles.items():
+        if not isinstance(model_cfg, dict):
+            continue
+        binding_ref = model_cfg.get("binding_profile_name")
+        if binding_ref and binding_ref not in binding_profiles:
+            raise ValueError(
+                f"[{modality}] model profile '{model_alias}' references "
+                f"unknown binding profile '{binding_ref}'."
+            )
+
+
 def build_lollms_client_from_params(
     username: str, 
     binding_alias: Optional[str] = None, 
@@ -1426,6 +1594,18 @@ def build_lollms_client_from_params(
             active_binding_alias=ttm_binding_alias,
             active_model_name=ttm_model_name,
             user_overrides=ttm_params or {}
+        )
+
+        # 7. Secret-provider modality (lollms_client secret_bindings family).
+        # Same two-tier shape as every other modality: the binding profile
+        # carries the backend name + config (vault path, keyring service…),
+        # the model profile is the named MCP matrix ("prod-mcp", …).
+        secret_binding_profiles, secret_model_profiles, _ = _build_universal_profiles_for_modality(
+            db=db,
+            binding_model_cls=DBSecretsBinding,
+            active_binding_alias=None,
+            active_model_name=None,
+            user_overrides={}
         )
 
         # 1. Resolve Primary LLM Universal Profile
@@ -1670,7 +1850,24 @@ def build_lollms_client_from_params(
             "ttv_model_profiles": ttv_model_profiles,
             "ttm_binding_profiles": ttm_binding_profiles,
             "ttm_model_profiles": ttm_model_profiles,
+            "secret_binding_profiles": secret_binding_profiles,
+            "secret_model_profiles": secret_model_profiles,
         }
+
+        # ── Multi-user isolation for the secret resolver ──────────────────
+        # `LollmsClient._tenant_context` is a single slot on the client
+        # object, and the global client registry below is keyed on the model
+        # payload (NOT the username) so two users on the same model share
+        # one client. With a secret modality active that sharing would let
+        # one user's `set_tenant_context()` leak into a concurrent request
+        # from another user. Including the verified username in the registry
+        # key whenever the secrets modality is configured gives each user
+        # their own client object → each tenant context is hermetic.
+        # `registry_payload` is derived from `client_init_params`, so we add
+        # the discriminator there (it is rebuilt per request and never
+        # persisted).
+        if secret_binding_profiles or secret_model_profiles:
+            client_init_params["_tenant_scope"] = username
 
         # ── Local-model loading gate (single-owner) ────────────────────────
         # ``uvicorn --workers N`` spawns N interpreters that all import
@@ -1699,6 +1896,18 @@ def build_lollms_client_from_params(
         _enforce_single_default_invariant("stt", stt_binding_profiles, stt_model_profiles)
         _enforce_single_default_invariant("ttv", ttv_binding_profiles, ttv_model_profiles)
         _enforce_single_default_invariant("ttm", ttm_binding_profiles, ttm_model_profiles)
+        if secret_binding_profiles or secret_model_profiles:
+            _enforce_single_default_invariant("secrets", secret_binding_profiles, secret_model_profiles)
+        # Hard host-contract gate (§7) AFTER repair: a dangling binding
+        # reference or residual multi-default fails fast with ValueError.
+        _validate_model_profile_graph("llm", llm_binding_profiles, llm_model_profiles)
+        _validate_model_profile_graph("tti", tti_binding_profiles, tti_model_profiles)
+        _validate_model_profile_graph("tts", tts_binding_profiles, tts_model_profiles)
+        _validate_model_profile_graph("stt", stt_binding_profiles, stt_model_profiles)
+        _validate_model_profile_graph("ttv", ttv_binding_profiles, ttv_model_profiles)
+        _validate_model_profile_graph("ttm", ttm_binding_profiles, ttm_model_profiles)
+        if secret_binding_profiles or secret_model_profiles:
+            _validate_model_profile_graph("secrets", secret_binding_profiles, secret_model_profiles)
 
         attempted_mcp_servers: list[str] = []
 
@@ -1760,6 +1969,8 @@ def build_lollms_client_from_params(
                     }
                     if "auth_config" in s_info:
                         s_entry["auth_config"] = s_info["auth_config"]
+                    if s_info.get("allow_inline_secret"):
+                        s_entry["allow_inline_secret"] = True
                     servers_list.append(s_entry)
                     attempted_mcp_servers.append(name)
 
@@ -1867,6 +2078,7 @@ def build_lollms_client_from_params(
                 # calls set_forced_ctx_size(active_ctx), which restarts the
                 # llama-server binding when its running ctx differs.
                 _configure_client(lc, active_ctx, runtime)
+                _apply_tenant_context(lc, username)
                 # Refresh the idle timers on every modality resolved into this
                 # cached client, so the resource manager keeps this binding
                 # resident for the current burst of requests. Best-effort.
@@ -1892,6 +2104,7 @@ def build_lollms_client_from_params(
                     # resolved ctx on the cached client so a stale window can
                     # never leak into a new request.
                     _configure_client(lc, active_ctx, runtime)
+                    _apply_tenant_context(lc, username)
                     for _engine in _pending_load_engines:
                         _coord_mark_used(_engine)
                     return lc
@@ -1911,6 +2124,7 @@ def build_lollms_client_from_params(
                     # live binding (the client's default model is the profile
                     # marked is_default=True in llm_model_profiles).
                     _configure_client(lc, active_ctx, runtime)
+                    _apply_tenant_context(lc, username)
                     _registry_put(registry_key, lc)
                     # Successfully loaded → refresh idle timers on every loaded
                     # engine so they are not auto-released mid-conversation.
@@ -1946,6 +2160,7 @@ def build_lollms_client_from_params(
                             retry_payload.update(load_tti=False, load_tts=False, load_stt=False)
                             lc = LollmsClient(**retry_payload)
                             _configure_client(lc, active_ctx, runtime)
+                            _apply_tenant_context(lc, username)
                             _registry_put(registry_key, lc, ttl=FAILURE_COOLDOWN)
                             return lc
                         except Exception as retry_err:

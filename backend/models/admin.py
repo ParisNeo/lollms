@@ -159,6 +159,25 @@ class TTMBindingPublicAdmin(TTMBindingCreate):
     id: int
     model_aliases: Optional[Dict[str, Any]] = None
 
+class SecretsBindingCreate(BaseModel):
+    alias: str
+    name: str
+    config: Dict[str, Any] = Field(default_factory=dict)
+    default_model_name: Optional[str] = None
+    is_active: bool = True
+
+class SecretsBindingUpdate(BaseModel):
+    alias: Optional[str] = None
+    name: Optional[str] = None
+    config: Optional[Dict[str, Any]] = None
+    default_model_name: Optional[str] = None
+    is_active: Optional[bool] = None
+
+class SecretsBindingPublicAdmin(SecretsBindingCreate):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    model_aliases: Optional[Dict[str, Any]] = None
+
 class ModelAlias(BaseModel):
     model_config = ConfigDict(extra="allow")
     model_name: Optional[str] = None

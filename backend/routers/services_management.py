@@ -6,13 +6,49 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-
 from backend.db import get_db
 from backend.db.models.service import MCP as DBMCP, App as DBApp
 from backend.db.models.user import User as DBUser
 from backend.session import get_current_active_user
+from backend.secrets_store import store_mcp_credential, SecretStoreError
+
+
+
+
 
 router = APIRouter(tags=["Services Management"])
+
+
+def _persist_reference_only_secret(
+    db: Session,
+    owner_username: Optional[str],
+    display_name: str,
+    literal_key: Optional[str],
+) -> Optional[str]:
+    """Move a supplied literal credential into the tenant secret store.
+
+    The mesh contract forbids storing a literal credential on a service row
+    (LOLLMS_MESH_ARCHITECTURE §3.2/§7): the row carries a *reference* that the
+    tools binding resolves at transport time. Returns the ``secret_ref`` to
+    persist, or ``None`` when no literal was supplied.
+
+    Raises HTTP 400 when a literal is supplied but cannot be vaulted (no
+    verified owner / locked vault) — never silently falling back to plaintext.
+    """
+    if not literal_key:
+        return None
+    if not owner_username:
+        raise HTTPException(
+            status_code=400,
+            detail=("A literal credential can only be stored for an owned "
+                    "service; supply secret_ref instead."),
+        )
+    try:
+        return store_mcp_credential(db, owner_username, display_name, literal_key)
+    except SecretStoreError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 
 
 # --------------------------------------------------------------------------- #
@@ -25,6 +61,9 @@ class ServiceBase(BaseModel):
     icon: Optional[str] = None
     authentication_type: Optional[str] = None
     authentication_key: Optional[str] = None
+    secret_ref: Optional[str] = None
+    secret_profile: Optional[str] = None
+    secret_header_name: Optional[str] = None
     sso_redirect_uri: Optional[str] = None
     sso_user_infos_to_share: Optional[List[str]] = None
     client_id: Optional[str] = None
@@ -42,6 +81,9 @@ class MCPUpdate(BaseModel):
     active: Optional[bool] = None
     authentication_type: Optional[str] = None
     authentication_key: Optional[str] = None
+    secret_ref: Optional[str] = None
+    secret_profile: Optional[str] = None
+    secret_header_name: Optional[str] = None
     sso_redirect_uri: Optional[str] = None
     sso_user_infos_to_share: Optional[List[str]] = None
 
@@ -71,6 +113,9 @@ class MCPOut(BaseModel):
     icon: Optional[str] = None
     client_id: Optional[str] = None
     authentication_type: Optional[str] = None
+    secret_ref: Optional[str] = None
+    secret_profile: Optional[str] = None
+    secret_header_name: Optional[str] = None
     sso_redirect_uri: Optional[str] = None
     sso_user_infos_to_share: Optional[List[str]] = None
 
@@ -140,12 +185,19 @@ def list_mcps(
 
 @router.post("/api/mcps", response_model=MCPOut)
 def create_mcp(
-    mcp_data: MCPCreate,
-    current_user: DBUser = Depends(get_current_active_user),
+    mcp_data: MCPCreate,current_user: DBUser = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     """Register a new personal MCP for the caller."""
     client_id = mcp_data.client_id or _unique_client_id(db, DBMCP, mcp_data.name)
+
+    # Reference-only auth: a supplied literal credential is vaulted per tenant
+
+
+    # and the row keeps only its `secret_ref` (never plaintext on the row).
+    secret_ref = mcp_data.secret_ref or _persist_reference_only_secret(
+        db, current_user.username, mcp_data.name, mcp_data.authentication_key
+    )
 
     new_mcp = DBMCP(
         name=mcp_data.name,
@@ -153,7 +205,10 @@ def create_mcp(
         description=mcp_data.description,
         icon=mcp_data.icon,
         authentication_type=mcp_data.authentication_type,
-        authentication_key=mcp_data.authentication_key,
+        authentication_key=None,
+        secret_ref=secret_ref,
+        secret_profile=mcp_data.secret_profile,
+        secret_header_name=mcp_data.secret_header_name,
         sso_redirect_uri=mcp_data.sso_redirect_uri,
         sso_user_infos_to_share=mcp_data.sso_user_infos_to_share,
         client_id=client_id,
@@ -161,6 +216,8 @@ def create_mcp(
         type='user',  # Must be 'user' to appear under personal MCPs.
         active=True,
     )
+
+
 
     db.add(new_mcp)
     db.commit()
@@ -176,17 +233,33 @@ def update_mcp(
     db: Session = Depends(get_db),
 ):
     mcp = db.query(DBMCP).filter(DBMCP.id == mcp_id).first()
-    if not mcp:
-        raise HTTPException(status_code=404, detail="MCP not found")
+    if not mcp:raise HTTPException(status_code=404, detail="MCP not found")
 
     _assert_can_manage(mcp.owner_user_id, current_user, "MCP")
 
-    for key, value in mcp_update.model_dump(exclude_unset=True).items():
+    payload = mcp_update.model_dump(exclude_unset=True)
+
+
+
+    # A literal credential on update is vaulted per tenant; the row stores only
+    # an opaque `secret_ref` (mesh contract §3.2/§7 — never plaintext on a row).
+    literal_key = payload.pop("authentication_key", None)
+    if literal_key:
+        owner = db.query(DBUser).filter(DBUser.id == mcp.owner_user_id).first()
+        owner_username = owner.username if owner else current_user.username
+        payload["secret_ref"] = _persist_reference_only_secret(
+            db, owner_username, mcp.name, literal_key
+        )
+        payload["authentication_key"] = None
+
+    for key, value in payload.items():
         setattr(mcp, key, value)
 
     db.commit()
     db.refresh(mcp)
     return mcp
+
+
 
 
 @router.delete("/api/mcps/{mcp_id}", status_code=status.HTTP_204_NO_CONTENT)

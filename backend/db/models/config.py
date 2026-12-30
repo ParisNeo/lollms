@@ -104,3 +104,21 @@ class RAGBinding(Base):
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
     model_aliases = Column(JSON)
 
+class SecretsBinding(Base):
+    """Secret-provider binding (lollms_client secret_bindings family).
+
+    Stores only *references* / backend configuration (vault path, keyring
+    service name, …) — never a credential value. The secret values live in
+    the backend chosen by `name` (env_file / vault_file / os_keyring).
+    """
+    __tablename__ = 'secrets_bindings'
+    id = Column(Integer, primary_key=True, index=True)
+    alias = Column(String, unique=True, index=True, nullable=False)
+    name = Column(String, nullable=False)
+    config = Column(JSON)
+    default_model_name = Column(String, nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    model_aliases = Column(JSON)
+

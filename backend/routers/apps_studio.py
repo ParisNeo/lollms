@@ -1296,9 +1296,11 @@ def _asset_bytes_available(owner: str, discussion, asset: str) -> bool:
     """
     True when a registered binary asset can actually be served right now.
 
-    Checks the canonical served path and both recovery sources the serve path
-    understands (the quarantine folder, then the project workdir), so the flag
-    agrees with what a request for the asset would really return.
+    Mirrors ``serve_app``'s exact resolution order -- canonical served path,
+    the quarantine folder, then the project-workdir fallback -- so the file
+    tree's MISSING flag agrees with what a request for the asset would really
+    return. A nested asset that is only reachable through the workdir fallback
+    is genuinely servable (the game renders it), so it must not be flagged.
     """
     try:
         root = _files_root(owner, str(discussion.id))
@@ -1306,7 +1308,9 @@ def _asset_bytes_available(owner: str, discussion, asset: str) -> bool:
         direct = (root / relative).resolve()
         if direct.is_relative_to(root.resolve()) and direct.is_file():
             return True
-        return _resolve_quarantined_asset(root, relative) is not None
+        if _resolve_quarantined_asset(root, relative) is not None:
+            return True
+        return _resolve_within_workdir(root.parent, relative) is not None
     except HTTPException:
         return False
     except Exception as exc:

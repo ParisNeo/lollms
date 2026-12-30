@@ -35,10 +35,11 @@ from backend.db.models.config import (
     LLMBinding as DBLLMBinding, 
     TTIBinding as DBTTIBinding, 
     TTSBinding as DBTTSBinding, 
-    STTBinding as DBSTTBinding,
-    TTVBinding as DBTTVBinding,
-    TTMBinding as DBTTMBinding,
-    RAGBinding as DBRAGBinding
+    STTBinding as DBSTTBinding, 
+    TTVBinding as DBTTVBinding, 
+    TTMBinding as DBTTMBinding, 
+    RAGBinding as DBRAGBinding,
+    SecretsBinding as DBSecretsBinding
 )
 from backend.models import UserAuthDetails, ForceSettingsPayload, ModelInfo, TaskInfo
 from backend.models.admin import (
@@ -48,6 +49,7 @@ from backend.models.admin import (
     STTBindingCreate, STTBindingUpdate, STTBindingPublicAdmin,
     TTVBindingCreate, TTVBindingUpdate, TTVBindingPublicAdmin,
     TTMBindingCreate, TTMBindingUpdate, TTMBindingPublicAdmin,
+    SecretsBindingCreate, SecretsBindingUpdate, SecretsBindingPublicAdmin,
     ModelAliasUpdate, TtiModelAliasUpdate, TtsModelAliasUpdate, SttModelAliasUpdate,
     TtvModelAliasUpdate, TtmModelAliasUpdate,
     ModelAliasDelete, BindingModel, ModelNamePayload
@@ -441,6 +443,7 @@ _MODALITY_BINDING_SPEC = {
     "ttv": ("ttv_binding_name", "ttv"),
     "ttm": ("ttm_binding_name", "ttm"),
     "rag": ("rag_binding_name", "rag"),
+    "secrets": ("secret_binding_name", "secrets"),
 }
 
 
@@ -3615,3 +3618,173 @@ async def install_ttm_binding_zoo(
         owner_username=current_admin.username
     )
     return task
+
+
+# =========================================================================== #
+# Secret-provider bindings (lollms_client secret_bindings family)
+#
+# The secrets modality follows the exact same two-tier profile shape as the
+# other bindings (binding profile = backend + config; model profile = the
+# named MCP secret matrix), but its backends are discovered through the
+# dedicated `LollmsSecretBindingManager` (lollms_client's generic
+# `list_bindings("secrets")` does not yet know this family).
+# =========================================================================== #
+
+def _secrets_binding_manager():
+    """Lazily construct the lollms_client secret-binding manager."""
+    from lollms_client.secret_bindings import LollmsSecretBindingManager
+    return LollmsSecretBindingManager()
+
+
+def _secrets_binding_descriptions() -> Dict[str, Dict[str, Any]]:
+    """Return {backend_name: description.yaml} for every secret backend."""
+    mgr = _secrets_binding_manager()
+    out: Dict[str, Dict[str, Any]] = {}
+    for name in mgr.get_available_bindings():
+        desc = mgr.get_binding_description(name)
+        out[name] = _normalize_binding_desc(name, desc or {}, "secrets")
+    return out
+
+
+@bindings_management_router.get("/secrets-bindings/available_types", response_model=List[Dict])
+async def get_available_secrets_binding_types():
+    try:
+        return list(_secrets_binding_descriptions().values())
+    except Exception as e:
+        trace_exception(e)
+        raise HTTPException(status_code=500, detail=f"Failed to get available secret binding types: {e}")
+
+
+@bindings_management_router.get("/secrets-bindings", response_model=List[SecretsBindingPublicAdmin])
+async def get_all_secrets_bindings(db: Session = Depends(get_db)):
+    return db.query(DBSecretsBinding).all()
+
+
+@bindings_management_router.post("/secrets-bindings", response_model=SecretsBindingPublicAdmin, status_code=201)
+async def create_secrets_binding(
+    binding_data: SecretsBindingCreate,
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    if db.query(DBSecretsBinding).filter(DBSecretsBinding.alias == binding_data.alias).first():
+        raise HTTPException(status_code=400, detail="A secrets binding with this alias already exists.")
+
+    if binding_data.config:
+        binding_data.config = _process_binding_config(binding_data.name, binding_data.config, "secrets")
+
+    new_binding = DBSecretsBinding(**binding_data.model_dump())
+    try:
+        db.add(new_binding)
+        db.commit()
+        db.refresh(new_binding)
+        invalidate_model_cache(db)
+        manager.broadcast_sync({"type": "bindings_updated"})
+        return new_binding
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="A secrets binding with this alias already exists.")
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+
+
+@bindings_management_router.put("/secrets-bindings/{binding_id}", response_model=SecretsBindingPublicAdmin)
+async def update_secrets_binding(
+    binding_id: int,
+    binding_update: SecretsBindingUpdate,
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    binding = db.query(DBSecretsBinding).filter(DBSecretsBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="Secrets Binding not found.")
+
+    update_data = binding_update.model_dump(exclude_unset=True)
+    if "config" in update_data and update_data["config"]:
+        update_data["config"] = _process_binding_config(
+            update_data.get("name", binding.name), update_data["config"], "secrets"
+        )
+    for key, value in update_data.items():
+        setattr(binding, key, value)
+    try:
+        db.commit()
+        db.refresh(binding)
+        invalidate_model_cache(db)
+        manager.broadcast_sync({"type": "bindings_updated"})
+        return binding
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="A secrets binding with this alias already exists.")
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+
+
+@bindings_management_router.delete("/secrets-bindings/{binding_id}", response_model=Dict[str, str])
+async def delete_secrets_binding(
+    binding_id: int,
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    binding_to_delete = db.query(DBSecretsBinding).filter(DBSecretsBinding.id == binding_id).first()
+    if not binding_to_delete:
+        raise HTTPException(status_code=404, detail="Secrets Binding not found.")
+
+    try:
+        db.delete(binding_to_delete)
+        db.commit()
+        invalidate_model_cache(db)
+        manager.broadcast_sync({"type": "bindings_updated"})
+        return {"message": "Secrets Binding deleted successfully."}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Database error: {e}")
+
+
+@bindings_management_router.post("/secrets-bindings/{binding_id}/execute_command", response_model=TaskInfo, status_code=202)
+async def execute_secrets_binding_command(
+    binding_id: int,
+    payload: BindingCommandRequest,
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    """Run a secret-backend command (unlock / lock / list_profiles / test_profile / rotate_key)."""
+    binding = db.query(DBSecretsBinding).filter(DBSecretsBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="Secrets Binding not found.")
+
+    binding_data = {
+        "id": binding.id,
+        "name": binding.name,
+        "alias": binding.alias,
+        "config": binding.config,
+        "default_model_name": binding.default_model_name,
+        "model_aliases": binding.model_aliases
+    }
+    task = task_manager.submit_task(
+        name=f"Execute {payload.command_name} on {binding.alias}",
+        target=_execute_binding_command_task,
+        args=("secrets", binding_data, payload.command_name, payload.parameters, current_admin.username, payload.profile_alias, payload.profile),
+        description=f"Executing {payload.command_name} on secrets binding {binding.alias}",
+        owner_username=current_admin.username
+    )
+    return task
+
+
+@bindings_management_router.post("/secrets-bindings/{binding_id}/resolve_command_param", response_model=Dict[str, Any])
+async def resolve_secrets_command_param(
+    binding_id: int,
+    payload: Dict[str, Any],
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    """Resolve dynamic ``options_from``/``default_from`` for a secrets command parameter."""
+    binding = db.query(DBSecretsBinding).filter(DBSecretsBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="Secrets Binding not found.")
+    binding_data = {
+        "id": binding.id, "name": binding.name, "alias": binding.alias,
+        "config": binding.config, "default_model_name": binding.default_model_name,
+        "model_aliases": binding.model_aliases,
+    }
+    return _resolve_command_parameter_safe(binding_data, "secrets", payload)

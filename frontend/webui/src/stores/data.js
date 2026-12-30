@@ -30,6 +30,8 @@ export const useDataStore = defineStore('data', () => {
     const activePersonalityPreference = ref(null);
     const userMcps = ref([]);
     const systemMcps = ref([]);
+    const predefinedMcps = ref([]);
+    const predefinedMcpsMeta = ref({ oauth_configured: false, secrets_backend_available: false, secrets_backend_error: null });
     const mcpTools = ref([]);
     const userApps = ref([]);
     const systemApps = ref([]);
@@ -715,6 +717,45 @@ export const useDataStore = defineStore('data', () => {
         useUiStore().addNotification('MCP deleted.', 'success');
     }
     
+    async function fetchPredefinedMcps() {
+        try {
+            const response = await apiClient.get('/api/predefined-mcps');
+            predefinedMcps.value = response.data.items || [];
+            predefinedMcpsMeta.value = {
+                oauth_configured: !!response.data.oauth_configured,
+                secrets_backend_available: !!response.data.secrets_backend_available,
+                secrets_backend_error: response.data.secrets_backend_error || null,
+            };
+        } catch (error) {
+            predefinedMcps.value = [];
+        }
+    }
+
+    async function installPredefinedMcp(id) {
+        const response = await apiClient.post(`/api/predefined-mcps/${id}/install`);
+        await Promise.allSettled([fetchPredefinedMcps(), fetchMcps()]);
+        useUiStore().addNotification(`'${response.data.name}' enabled.`, 'success');
+        return response.data;
+    }
+
+    async function uninstallPredefinedMcp(id) {
+        await apiClient.delete(`/api/predefined-mcps/${id}`);
+        await Promise.allSettled([fetchPredefinedMcps(), fetchMcps()]);
+        useUiStore().addNotification('Predefined MCP removed.', 'success');
+    }
+
+    async function beginPredefinedMcpOAuth(id) {
+        const response = await apiClient.get(`/api/predefined-mcps/${id}/oauth/authorize`);
+        return response.data.authorize_url;
+    }
+
+    async function disconnectPredefinedMcp(id) {
+        await apiClient.post(`/api/predefined-mcps/${id}/disconnect`);
+        await fetchPredefinedMcps();
+        useUiStore().addNotification('Account disconnected.', 'success');
+    }
+
+
     async function fetchApps() {
         try {
             const response = await apiClient.get('/api/apps');
@@ -1136,6 +1177,8 @@ export const useDataStore = defineStore('data', () => {
         updatePersonality, deletePersonality, generatePersonalityFromPrompt, enhancePersonalityPrompt,
         generatePersonalityIcon, exportPersonality, importPersonality,
         fetchMcps, addMcp, updateMcp, deleteMcp,
+        predefinedMcps, predefinedMcpsMeta, fetchPredefinedMcps, installPredefinedMcp,
+        uninstallPredefinedMcp, beginPredefinedMcpOAuth, disconnectPredefinedMcp,
         fetchMcpTools, triggerMcpReload,
         refreshMcps, refreshRags,
         fetchApps, addApp, updateApp, deleteApp,

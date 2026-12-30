@@ -17,6 +17,8 @@
  */
 import { computed, ref } from 'vue';
 import AgentGlyph from './AgentGlyph.vue';
+import CodeBlock from './CodeBlock.vue';
+import { useUiStore } from '../../../stores/ui';
 import IconAnimateSpin from '../../../assets/icons/IconAnimateSpin.vue';
 import IconCheckCircle from '../../../assets/icons/IconCheckCircle.vue';
 import IconXMark from '../../../assets/icons/IconXMark.vue';
@@ -33,7 +35,13 @@ const props = defineProps({
     title: { type: String, default: 'Processing' },
     statusContent: { type: String, default: '' },
     isClosed: { type: Boolean, default: false },
-    status: { type: String, default: null } // 'success' | 'failure' | 'finished'
+    status: { type: String, default: null }, // 'success' | 'failure' | 'finished'
+    // Live artefact streaming payload (for type="artefact" blocks): the code
+    // body accumulated from MSG_TYPE_ARTEFACT_CHUNK events so it can be shown
+    // colourised while it is being written, plus its language and title.
+    artefactCode: { type: String, default: '' },
+    artefactLang: { type: String, default: '' },
+    artefactStreaming: { type: Boolean, default: false },
 });
 
 const isExpanded = ref(false);
@@ -66,6 +74,26 @@ const typeMeta = computed(() => {
 });
 
 const isToolFamily = computed(() => typeMeta.value.tone === 'tool');
+
+// Artefact-family blocks get the "open in sidebar" affordance and (while
+// streaming) a live colourised view of the code being written.
+const uiStore = useUiStore();
+const isArtefactFamily = computed(() => typeMeta.value.tone === 'artefact');
+const hasLiveCode = computed(() => String(props.artefactCode || '').length > 0);
+// Use the real artefact title (the raw processing `title`, e.g. "index.html")
+// rather than the humanised header label, to match the store's artefact keys.
+const artefactTitle = computed(() => String(props.title || '').trim());
+function openArtefactInSidebar() {
+    const title = artefactTitle.value;
+    if (!title) return;
+    if (typeof uiStore.openWorkspaceArtefact === 'function') {
+        uiStore.openWorkspaceArtefact(title);
+    } else {
+        uiStore.isDataZoneVisible = true;
+        uiStore.activeSplitArtefactTitle = title;
+        uiStore.dataZoneTab = 'workspace';
+    }
+}
 
 // Tool status glyph + state class: blue running, green success, red failure.
 const toolStatusKind = computed(() => {
@@ -108,6 +136,65 @@ const isSuccess = computed(() => {
            props.isClosed;
 });
 
+// ── SEARCH/REPLACE diff rendering ────────────────────────────────────────
+// Agent "Writing code… (operation: replace)" logs arrive as ONE text blob per
+// processing block; the body used to be dumped verbatim into a <pre>, so the
+// user stared at bare `<<<<<<< SEARCH … ======= … >>>>>>> REPLACE` markers.
+// The markers can even be split from their payload (the step splitter turns
+// a leading `<<<<<<< SE…` into a step text). So the whole cleaned log is
+// scanned as a line list before it is grouped into steps, and each line is
+// tagged with a diff role. Only the content lines are rendered — markers are
+// chrome. Unchanged lines stay neutral, removed = red, added = green.
+const SEARCH_RE = /^\s*<{3,}\s*SEARCH\s*$/i;
+const SPLIT_RE  = /^\s*={3,}\s*$/;
+const REPLACE_RE = /^\s*>{3,}\s*REPLACE\s*$/i;
+// Truncated markers (the log was cut mid-line): `<<<<<<< SE`, `>>>>>>> RE`.
+const SEARCH_PARTIAL_RE = /^\s*<{3,}\s*S(E(A(R(C(H)?)?)?)?)?\s*$/i;
+const REPLACE_PARTIAL_RE = /^\s*>{3,}\s*R(E(P(L(A(C(E)?)?)?)?)?)?\s*$/i;
+
+/**
+ * Assigns a diff role to every raw log line.
+ * Roles: 'ctx' (outside any block → neutral), 'del' (inside SEARCH → red),
+ * 'add' (after ======= → green), null (structural marker → hidden).
+ */
+function tagDiffLines(lines) {
+    let mode = 'ctx'; // 'ctx' | 'del' | 'add'
+    // A marker truncated mid-word (e.g. "<<<<<<< SE") leaves its tail ("ARCH")
+    // on the NEXT line — that continuation is marker chrome too, not content.
+    let swallowNext = false;
+    return lines.map((line) => {
+        const trimmed = line.trim();
+        if (swallowNext) {
+            swallowNext = false;
+            // Only swallow a short all-caps token (the marker's remaining word).
+            if (/^[A-Z]{1,6}$/.test(trimmed)) return { raw: line, role: null };
+        }
+        if (SEARCH_RE.test(trimmed)) {
+            mode = 'del';
+            return { raw: line, role: null };
+        }
+        if (SEARCH_PARTIAL_RE.test(trimmed)) {
+            mode = 'del';
+            swallowNext = true;
+            return { raw: line, role: null };
+        }
+        if (mode === 'del' && SPLIT_RE.test(trimmed)) {
+            mode = 'add';
+            return { raw: line, role: null };
+        }
+        if (REPLACE_RE.test(trimmed)) {
+            mode = 'ctx';
+            return { raw: line, role: null };
+        }
+        if (REPLACE_PARTIAL_RE.test(trimmed)) {
+            mode = 'ctx';
+            swallowNext = true;
+            return { raw: line, role: null };
+        }
+        return { raw: line, role: mode === 'ctx' ? 'ctx' : mode };
+    });
+}
+
 // Process lines into structured "Steps"
 const steps = computed(() => {
     if (!props.statusContent || !props.statusContent.trim()) return [];
@@ -116,10 +203,14 @@ const steps = computed(() => {
     if (!cleanContent) return [];
 
     const rawLines = cleanContent.split('\n').map(l => l.trimEnd()).filter(l => l.trim().length > 0);
+    const tagged = tagDiffLines(rawLines);
     const processedSteps = [];
     let currentStep = null;
 
-    rawLines.forEach((line) => {
+    tagged.forEach(({ raw: line, role }) => {
+        // Structural markers are chrome: never rendered, never start a step.
+        if (role === null) return;
+
         const trimmed = line.trim();
         const isBullet = trimmed.startsWith('*') || trimmed.startsWith('-') || trimmed.startsWith('•');
 
@@ -134,8 +225,31 @@ const steps = computed(() => {
         }
     });
 
+    // Attach a diff role list per step (the step text itself is always neutral:
+    // it carries the bullet/diff header like "Drafting document…").
+    processedSteps.forEach((step) => {
+        step.roles = tagDiffLines(step.subLines).map((l) => l.role || 'ctx');
+        step.hasDiff = step.roles.some((r) => r === 'del' || r === 'add');
+    });
+
     return processedSteps;
 });
+
+/**
+ * One output line as a diff row ('ctx' | 'del' | 'add'). Rendered inside the
+ * step's expandable output list; the class drives the red/green background.
+ */
+function diffRowClass(role) {
+    if (role === 'del') return 'pc-diff-row is-del';
+    if (role === 'add') return 'pc-diff-row is-add';
+    return 'pc-diff-row is-ctx';
+}
+
+function diffRowGutter(role) {
+    if (role === 'del') return '-';
+    if (role === 'add') return '+';
+    return ' ';
+}
 
 function copyAllLogs() {
     if (!props.statusContent) return;
@@ -183,6 +297,22 @@ function copyAllLogs() {
             <span v-else-if="isClosed" class="pc-pill ok">Done</span>
             <span v-else class="pc-pill live">Running</span>
 
+            <button
+                v-if="isArtefactFamily && artefactTitle"
+                type="button"
+                class="pc-open-sidebar"
+                title="Open in the workspace sidebar"
+                aria-label="Open artefact in sidebar"
+                @click.stop="openArtefactInSidebar"
+            >
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 4h6v6" />
+                    <path d="M20 4L10 14" />
+                    <path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5" />
+                </svg>
+                <span class="pc-open-sidebar-label">Open</span>
+            </button>
+
             <IconChevronRight class="pc-caret" :class="{ 'is-open': isExpanded }" />
         </button>
 
@@ -192,6 +322,10 @@ function copyAllLogs() {
         <!-- Timeline (expanded) -->
         <Transition name="pc-expand">
             <div v-if="isExpanded" class="pc-body">
+                <!-- Live artefact code (colourised) while it streams -->
+                <div v-if="isArtefactFamily && hasLiveCode" class="pc-live-code">
+                    <CodeBlock :language="artefactLang || 'plaintext'" :code="artefactCode" />
+                </div>
                 <div v-if="steps.length === 0" class="pc-empty">
                     {{ isClosed ? 'Process finished (no detailed log output).' : 'Waiting for execution events…' }}
                 </div>
@@ -214,9 +348,25 @@ function copyAllLogs() {
                             <details v-if="step.subLines.length > 0" class="pc-sublines" :open="step.subLines.length <= 6">
                                 <summary>
                                     <IconChevronRight class="pc-summary-caret" />
-                                    <span>{{ step.subLines.length }} output line{{ step.subLines.length === 1 ? '' : 's' }}</span>
+                                    <span>
+                                        {{ step.subLines.length }} output line{{ step.subLines.length === 1 ? '' : 's' }}
+                                        <template v-if="step.hasDiff"> (diff)</template>
+                                    </span>
                                 </summary>
-                                <pre class="pc-subpre">{{ step.subLines.join('\n') }}</pre>
+                                <!-- SEARCH/REPLACE blocks → structured diff (unchanged
+                                     neutral, removed red, added green). Plain logs keep
+                                     the original monospace <pre>. -->
+                                <div v-if="step.hasDiff" class="pc-diff">
+                                    <div
+                                        v-for="(line, li) in step.subLines"
+                                        :key="`d-${li}`"
+                                        :class="diffRowClass(step.roles[li])"
+                                    >
+                                        <span class="pc-diff-gutter" aria-hidden="true">{{ diffRowGutter(step.roles[li]) }}</span>
+                                        <span class="pc-diff-text">{{ line }}</span>
+                                    </div>
+                                </div>
+                                <pre v-else class="pc-subpre">{{ step.subLines.join('\n') }}</pre>
                             </details>
                         </div>
                     </li>
@@ -350,6 +500,35 @@ function copyAllLogs() {
 }
 .pc-caret.is-open { transform: rotate(90deg); }
 
+/* ── Open-in-sidebar button (artefact blocks) ───────────────────────────── */
+.pc-open-sidebar {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--tone, #7c3aed) 35%, var(--border-muted, #cbd5e1));
+    background: color-mix(in srgb, var(--tone, #7c3aed) 10%, transparent);
+    color: var(--tone, #7c3aed);
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+.pc-open-sidebar:hover {
+    background: var(--tone, #7c3aed);
+    color: #fff;
+}
+.pc-open-sidebar:focus-visible {
+    outline: 2px solid var(--brand-primary, #3b82f6);
+    outline-offset: 2px;
+}
+.pc-live-code {
+    margin-bottom: 10px;
+}
+
 /* ── Running sweep ──────────────────────────────────────────────────────── */
 .pc-sweep {
     position: relative;
@@ -457,6 +636,53 @@ function copyAllLogs() {
     word-break: break-word;
     max-height: 220px;
     overflow: auto;
+}
+
+/* ── Diff rendering (SEARCH/REPLACE blocks) ─────────────────────────────── */
+.pc-diff {
+    margin-top: 6px;
+    max-height: 220px;
+    overflow: auto;
+    border-radius: 8px;
+    border: 1px solid var(--border-muted, #cbd5e1);
+    background: var(--bg-card, #f8fafc);
+    font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.55;
+}
+.pc-diff-row {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 0 8px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text-main, #334155);
+}
+.pc-diff-row.is-ctx { background: transparent; }
+.pc-diff-row.is-del {
+    background: rgba(239, 68, 68, 0.14);
+    color: #b91c1c;
+    box-shadow: inset 3px 0 0 #ef4444;
+}
+.pc-diff-row.is-add {
+    background: rgba(16, 185, 129, 0.14);
+    color: #047857;
+    box-shadow: inset 3px 0 0 #10b981;
+}
+.pc-diff-gutter {
+    flex: 0 0 auto;
+    width: 10px;
+    text-align: center;
+    user-select: none;
+    opacity: 0.75;
+    font-weight: 700;
+}
+.pc-diff-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
 }
 
 /* ── Footer ─────────────────────────────────────────────────────────────── */

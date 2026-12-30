@@ -993,6 +993,32 @@ function formatTtft(ms) {
 // "thinking", "calling a tool" and "writing vs patching an artefact" apart
 // while the response is still streaming.
 const waitingActivity = computed(() => {
+    // Live warm-up narration (lollms_client MSG_TYPE_WARMUP) wins: it says
+    // exactly what preparation stage is running (memory / rag / web_search /
+    // context / tools / prompt / compression / model) and carries an optional
+    // progress hint for the bar.
+    const liveActivity = props.message.activity;
+    if (liveActivity && typeof liveActivity === 'object') {
+        const stageKey = String(liveActivity.stage || '').toLowerCase();
+        const phaseByStage = {
+            memory: 'warmup', rag: 'search', web_search: 'search',
+            context: 'step', tools: 'tool', prompt: 'step',
+            compression: 'step', model: 'warmup',
+        };
+        return {
+            phase: liveActivity.phase || phaseByStage[stageKey] || 'warmup',
+            detail: liveActivity.detail || '',
+            progress: typeof liveActivity.progress === 'number' ? liveActivity.progress : null,
+            // Warm-up narration metadata: lets the indicator draw a stage-pip
+            // row and sync its elapsed readout to the server's turn clock.
+            stage: liveActivity.stage || '',
+            completedStages: typeof liveActivity.completedStages === 'number'
+                ? liveActivity.completedStages
+                : 0,
+            elapsedS: typeof liveActivity.elapsedS === 'number' ? liveActivity.elapsedS : null,
+        };
+    }
+
     const events = Array.isArray(props.message.events) ? props.message.events : [];
 
     for (let i = events.length - 1; i >= 0; i--) {
@@ -1341,14 +1367,27 @@ function handleGrade(change) { discussionsStore.gradeMessage({ messageId: props.
 function handleExportCode() { discussionsStore.exportMessageCodeToZip({ content: props.message.content, title: discussionsStore.activeDiscussion?.title || 'discussion' }); }
 function handleBuildNewDiscussion(event) { event.stopPropagation(); discussionsStore.createDiscussionFromMessage({ discussionId: discussionsStore.currentDiscussionId, messageId: props.message.id }); }
 
+// Local, offline favicon: a deterministic coloured letter badge rendered as an
+// inline SVG data URI. Replaces the old Google S2 favicon service so the WebUI
+// never needs internet access for link source cards.
+const FAVICON_PALETTE = ['#2563eb', '#7c3aed', '#db2777', '#ea580c', '#16a34a', '#0891b2', '#4f46e5', '#ca8a04'];
 function getFavicon(url) {
     if (!url) return null;
+    let hostname;
     try {
-        const domain = new URL(url).hostname;
-        return `https://www.google.com/s2/favicons?sz=64&domain=${domain}`;
+        hostname = new URL(url).hostname.replace(/^www\./, '');
     } catch (e) {
         return null;
     }
+    if (!hostname) return null;
+    let hash = 0;
+    for (let i = 0; i < hostname.length; i++) hash = (hash * 31 + hostname.charCodeAt(i)) >>> 0;
+    const color = FAVICON_PALETTE[hash % FAVICON_PALETTE.length];
+    const letter = (hostname.match(/[a-z0-9]/i) || ['?'])[0].toUpperCase();
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">` +
+        `<rect width="32" height="32" rx="7" fill="${color}"/>` +
+        `<text x="16" y="23" font-family="system-ui,-apple-system,sans-serif" font-size="20" font-weight="700" fill="#fff" text-anchor="middle">${letter}</text></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
 
@@ -1822,6 +1861,10 @@ function getSimilarityColor(score) { if (score === undefined || score === null) 
                             <WaitingIndicator
                                 :detail="isWaitingDetail"
                                 :phase="waitingActivity ? waitingActivity.phase : ''"
+                                :progress="(waitingActivity && typeof waitingActivity.progress === 'number') ? waitingActivity.progress : null"
+                                :stage="(waitingActivity && waitingActivity.stage) ? waitingActivity.stage : ''"
+                                :completed-stages="(waitingActivity && typeof waitingActivity.completedStages === 'number') ? waitingActivity.completedStages : 0"
+                                :server-elapsed="(waitingActivity && typeof waitingActivity.elapsedS === 'number') ? waitingActivity.elapsedS : null"
                             />
                         </div>
                     </div>

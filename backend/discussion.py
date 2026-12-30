@@ -1,4 +1,4 @@
-# backend/discussion.py
+﻿# backend/discussion.py
 from pathlib import Path
 import platform
 import json
@@ -10,6 +10,32 @@ from backend.db import get_db
 from backend.db.models.user import User as DBUser
 from backend.db.models.config import LLMBinding as DBLLMBinding
 from backend.discussion_manager import get_user_discussion_manager
+
+
+
+
+
+def _set_discussion_user_isolation(discussion, user_id: str) -> None:
+
+
+    """Route a discussion's USER-scope memory to *user_id* (MEMORY_AREAS Â§3).
+
+    ``user_id`` MUST be the authority-validated caller (session/JWT), never a
+    request-body value. Strict isolation refuses USER access without an id.
+    """
+    if discussion is None or not user_id:
+        return
+    try:
+        setter = getattr(discussion, "set_user_id", None)
+        if callable(setter):
+            setter(user_id)
+        else:
+            object.__setattr__(discussion, "user_id", user_id)
+        object.__setattr__(discussion, "strict_user_isolation", True)
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"Warning: could not apply user memory isolation: {exc}")
+
+
 
 # --- Register Custom Artefact Types for LoLLMs Platform ---
 ArtefactType.register_custom_type("note", label="Research Note")
@@ -98,7 +124,6 @@ def get_user_discussion(
 
     if not max_context_size or max_context_size <= 1:
         max_context_size = 32000
-
     discussion = dm.get_discussion(
         lollms_client=lc,
         discussion_id=discussion_id,
@@ -107,8 +132,14 @@ def get_user_discussion(
     )
 
     if discussion:
+        # Route USER-scope memory to the verified caller (MEMORY_AREAS doc Â§3).
+        # The handle from the data manager carries no user id, so it would
+        # otherwise read/write the shared USER memory store.
+        _set_discussion_user_isolation(discussion, username)
         if hasattr(discussion, 'load_messages'):
             discussion.load_messages()
+
+
 
         discussion.lollms_client = lc
         discussion.max_context_size = max_context_size
@@ -171,8 +202,12 @@ def get_user_discussion(
             id=discussion_id,
             max_context_size=max_context_size,
             autosave=True,
+            user_id=username,
+            strict_user_isolation=True,
             discussion_metadata={"title": f"New Discussion {discussion_id[:8]}"},
         )
+
+
         if load_memory:
             db = next(get_db())
             try:

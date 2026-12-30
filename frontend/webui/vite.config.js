@@ -9,6 +9,13 @@ const __dirname = path.dirname(__filename);
 
 const PINIA_ESM = path.resolve(__dirname, './node_modules/pinia/dist/pinia.mjs');
 
+// Where the dev server forwards `/pyodide/*` and `/npm/*`. The FastAPI backend
+// serves those routes itself (see backend/routers/ui.py), so the default is the
+// backend origin — no extra process required. Override with VITE_CDN_TARGET
+// (e.g. http://127.0.0.1:9777) to test against cdn/server.mjs.
+const CDN_TARGET = process.env.VITE_CDN_TARGET || 'http://127.0.0.1:9642';
+const API_TARGET = process.env.VITE_API_TARGET || 'http://127.0.0.1:9642';
+
 // The bundle must contain EXACTLY ONE pinia runtime: each copy owns its own
 // `activePinia` variable and `piniaSymbol`, so `useStore()` from copy B reads
 // an unset active pinia and throws
@@ -45,26 +52,31 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      // Self-hosted CDN (cdn/server.mjs) — Pyodide and any other heavy asset
-      // resolved through `window.__LOLLMS_CDN__` (= page origin).
+      // Heavy runtime assets (Pyodide, allow-listed npm files) resolve through
+      // `window.__LOLLMS_CDN__` (= page origin), so `/pyodide/*` and `/npm/*`
+      // must answer on the dev server. The FastAPI backend already exposes
+      // both routes with the same layout (backend/routers/ui.py), so proxying
+      // here to the backend removes the need to run a second process
+      // (cdn/server.mjs) during development. Set VITE_CDN_TARGET to use the
+      // standalone CDN instead.
       '/pyodide': {
-        target: 'http://127.0.0.1:9777',
+        target: CDN_TARGET,
         changeOrigin: true,
       },
       '/npm': {
-        target: 'http://127.0.0.1:9777',
+        target: CDN_TARGET,
         changeOrigin: true,
       },
       '/api': {
-        target: 'http://127.0.0.1:9642',
+        target: API_TARGET,
         changeOrigin: true,
       },
       '/ws': {
-        target: 'ws://127.0.0.1:9642',
+        target: API_TARGET.replace(/^http/, 'ws'),
         ws: true,
       },
       '/user_assets': {
-        target: 'http://127.0.0.1:9642',
+        target: API_TARGET,
         changeOrigin: true,
       },
     },

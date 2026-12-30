@@ -91,13 +91,6 @@ function _encodePath(path) {
         return serveUrl(app, app.entry || 'index.html');
     }
 
-    function _applyBundle(data) {
-        activeApp.value = data;
-        canEdit.value = !!data.can_edit;
-        files.value = data.contents && typeof data.contents === 'object' ? { ...data.contents } : {};
-        fileList.value = Array.isArray(data.files) ? data.files : [];
-        dirtyPaths.value = new Set();
-    }
     // â”€â”€ Project list â”€â”€
 
     async function fetchApps() {
@@ -245,13 +238,22 @@ function _encodePath(path) {
     }
     // â”€â”€ Active app â”€â”€
 
-    async function loadApp(appId) {
+    /**
+     * Fetch the app bundle.
+     *
+     * `silent` skips the `isLoadingApp` flag so the workspace stays mounted and
+     * only the file list + contents swap in place. Background refreshes (after
+     * an assistant turn, after saving) used to raise the flag, which made the
+     * workspace render its full-screen spinner branch and remount the editor,
+     * the tree and the preview iframe on every turn.
+     */
+    async function loadApp(appId, { silent = false } = {}) {
         if (!appId) return null;
         activeAppId.value = appId;
-        isLoadingApp.value = true;
+        if (!silent) isLoadingApp.value = true;
         try {
             const { data } = await apiClient.get(`/api/apps-studio/apps/${appId}`);
-            _applyBundle(data);
+            _applyBundle(data, { preserveDirty: silent });
             return data;
         } catch (e) {
             // A non-admin opening a system (zoo) app gets 403 from the code
@@ -268,8 +270,47 @@ function _encodePath(path) {
             activeApp.value = null;
             return null;
         } finally {
-            isLoadingApp.value = false;
+            if (!silent) isLoadingApp.value = false;
         }
+    }
+
+    /**
+     * Re-read the app files. Silent by default: a refresh must never unmount
+     * the workspace (the tree, editor and preview iframe stay live), it only
+     * swaps the artefact list and the file contents.
+     */
+    async function refreshFiles(appId = null, { silent = true } = {}) {
+        const target = appId || activeAppId.value;
+        if (!target) return null;
+        return loadApp(target, { silent });
+    }
+
+    /**
+     * Apply a fetched bundle to the store.
+     *
+     * With `preserveDirty` the user's unsaved edits win over the server copy
+     * and the dirty set survives, so a background refresh after a turn can
+     * never discard what the user is typing in the editor.
+     */
+    function _applyBundle(data, { preserveDirty = false } = {}) {
+        activeApp.value = data;
+        canEdit.value = !!data.can_edit;
+        const incoming = data.contents && typeof data.contents === 'object' ? { ...data.contents } : {};
+        if (preserveDirty && dirtyPaths.value.size) {
+            const nextFiles = { ...incoming };
+            const nextDirty = new Set();
+            for (const path of dirtyPaths.value) {
+                if (!(path in files.value)) continue;
+                nextFiles[path] = files.value[path];
+                nextDirty.add(path);
+            }
+            files.value = nextFiles;
+            dirtyPaths.value = nextDirty;
+        } else {
+            files.value = incoming;
+            dirtyPaths.value = new Set();
+        }
+        fileList.value = Array.isArray(data.files) ? data.files : [];
     }
 
     /**
@@ -555,19 +596,6 @@ function _encodePath(path) {
             _notify(e?.response?.data?.detail || `Could not restore ${path}.`, 'error');
             throw e;
         }
-    }
-    /**
-     * Re-read the project from the server.
-     *
-     * The companion's assistant writes through the artefact system, so after a
-     * generation the local `files`/`fileList` state is stale by construction.
-     * Everything that mutates app files outside this store must funnel through
-     * here to keep the editor and the served tree in sync.
-     */
-    async function refreshFiles(appId = null) {
-        const target = appId || activeAppId.value;
-        if (!target) return null;
-        return loadApp(target);
     }
     // ── Pre-flight checks ───────────────────────────────────────────────────
     // ── Runtime console ─────────────────────────────────────────────────────

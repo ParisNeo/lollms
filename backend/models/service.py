@@ -225,6 +225,9 @@ class MCPBase(BaseModel):
     type: Optional[str] = "user"
     authentication_type: Optional[str] = "none"
     authentication_key: Optional[str] = ""
+    secret_ref: Optional[str] = None
+    secret_profile: Optional[str] = None
+    secret_header_name: Optional[str] = None
     sso_redirect_uri: Optional[str] = None
     sso_user_infos_to_share: List[str] = Field(default_factory=list)
 
@@ -245,9 +248,11 @@ class MCPUpdate(BaseModel):
     type: Optional[str] = "user"
     authentication_type: Optional[str] = "none"
     authentication_key: Optional[str] = ""
+    secret_ref: Optional[str] = None
+    secret_profile: Optional[str] = None
+    secret_header_name: Optional[str] = None
     sso_redirect_uri: Optional[str] = None
     sso_user_infos_to_share: Optional[List[str]] = None
-
 class MCPPublic(MCPBase):
     model_config = ConfigDict(from_attributes=True)
     id: str

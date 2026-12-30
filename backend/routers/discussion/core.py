@@ -1,4 +1,4 @@
-# Standard Library Imports
+﻿# Standard Library Imports
 import asyncio
 import uuid
 from typing import Dict, List, Optional, Any, Tuple
@@ -52,6 +52,8 @@ def build_core_router(router: APIRouter):
                 lollms_client=lc,
                 db_manager=dm,
                 id=new_discussion_id,
+                user_id=current_user.username,
+                strict_user_isolation=True,
                 discussion_metadata={"title": title}
             )
 
@@ -445,6 +447,8 @@ def build_core_router(router: APIRouter):
             lollms_client=lc,
             db_manager=dm,
             id=new_discussion_id,
+            user_id=current_user.username,
+            strict_user_isolation=True,
             discussion_metadata={"title": new_title}
         )
 

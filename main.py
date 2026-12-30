@@ -125,6 +125,7 @@ from backend.routers.scim import scim_router
 from backend.routers.extensions.app_utils import cleanup_and_autostart_apps, synchronize_filesystem_and_db
 from backend.routers.zoos.apps_zoo import apps_zoo_router
 from backend.routers.zoos.mcps_zoo import mcps_zoo_router
+from backend.routers.predefined_mcps import router as predefined_mcps_router
 from backend.routers.zoos.prompts_zoo import prompts_zoo_router
 from backend.routers.zoos.personalities_zoo import personalities_zoo_router
 from backend.routers.zoos.skills_zoo import skills_zoo_router
@@ -1086,6 +1087,7 @@ for _router in (
     discussion_tools_router, social_router, users_router, dm_ws_router, api_keys_router,
     openai_v1_router, ollama_v1_router, lollms_config_router, files_router, ui_router,
     sso_router, sso_client_router, scim_router, apps_zoo_router, mcps_zoo_router,
+predefined_mcps_router,
     prompts_zoo_router, personalities_zoo_router, skills_zoo_router, tasks_router,
     help_router, prompts_router, memories_router, news_router, upload_router, assets_router,
     build_discussions_router(),
