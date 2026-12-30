@@ -179,6 +179,34 @@
                                 </div>
                             </div>
 
+                            <!-- Saved artefacts (persisted in the flow's discussion space) -->
+                            <div v-if="executionArtefacts.length > 0" class="bg-white dark:bg-gray-800 rounded-2xl border dark:border-gray-700 overflow-hidden">
+                                <div class="px-4 py-2.5 bg-gray-50 dark:bg-gray-800/50 border-b dark:border-gray-700 flex items-center justify-between">
+                                    <span class="text-[10px] font-black uppercase tracking-widest text-gray-400 flex items-center gap-2">
+                                        <IconCheckCircle class="w-4 h-4 text-emerald-500" />
+                                        Saved artefacts ({{ executionArtefacts.length }})
+                                    </span>
+                                    <span v-if="flowDiscussionId" class="text-[10px] font-mono text-gray-400">Discussion: {{ flowDiscussionId }}</span>
+                                </div>
+                                <ul class="divide-y divide-gray-100 dark:divide-gray-700">
+                                    <li v-for="art in executionArtefacts" :key="art.id" class="px-4 py-2.5 flex items-center gap-3">
+                                        <span class="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/40 text-indigo-600 shrink-0">{{ art.kind }}</span>
+                                        <div class="min-w-0 grow">
+                                            <p class="text-xs font-semibold truncate text-gray-700 dark:text-gray-200" :title="art.name">{{ art.name }}</p>
+                                            <p class="text-[10px] text-gray-400 font-mono truncate">{{ art.node_label || art.node_id }} · {{ art.size }} B</p>
+                                        </div>
+                                        <a
+                                            :href="art.download_url"
+                                            :download="art.filename"
+                                            class="btn btn-secondary btn-sm gap-1.5 shrink-0"
+                                            title="Download artefact"
+                                        >
+                                            <IconArrowDownTray class="w-4 h-4" /> Download
+                                        </a>
+                                    </li>
+                                </ul>
+                            </div>
+
                             <!-- Success/Results Grid -->
                             <div v-if="executionResult" class="grid grid-cols-1 gap-6">
                                 <div v-for="node in displayNodes" :key="node.id" class="bg-white dark:bg-gray-800 rounded-3xl border dark:border-gray-700 overflow-hidden shadow-sm hover:shadow-md transition-shadow">
@@ -566,6 +594,8 @@ async function runFlow() {
     if (isRunning.value) return;
     isRunning.value = true;
     executionResult.value = null;
+    executionArtefacts.value = [];
+    flowDiscussionId.value = '';
     executionError.value = null;
     overallProgress.value = 0;
     runLogs.value = [];
@@ -593,7 +623,12 @@ function monitorTask(id) {
             runLogs.value = task.logs;
         }
         if (task.status === 'completed') {
-            executionResult.value = task.result;
+            const result = task.result;
+            executionResult.value = result && result.results ? result : result;
+            executionArtefacts.value = Array.isArray(result?.artefacts) ? result.artefacts : [];
+            flowDiscussionId.value = result?.flow_id
+                ? `flow_${result.flow_id}`
+                : (result?.discussion_id || '');
             isRunning.value = false; unwatch();
         } else if (['failed', 'cancelled'].includes(task.status)) {
             executionError.value = task.error || "Workflow failed.";
@@ -602,9 +637,15 @@ function monitorTask(id) {
     }, { immediate: true, deep: true });
 }
 
+const executionArtefacts = ref([]);
+const flowDiscussionId = ref('');
+
 function getNodeResult(nodeId) {
-    if (!executionResult.value) return null;
-    return executionResult.value[nodeId];
+    const res = executionResult.value;
+    if (!res) return null;
+    // Task result is { flow_id, run_id, results, artefacts }; tolerate legacy maps.
+    const nodeMap = res.results && typeof res.results === 'object' ? res.results : res;
+    return nodeMap[nodeId] || null;
 }
 
 function openFullScreen(src) {

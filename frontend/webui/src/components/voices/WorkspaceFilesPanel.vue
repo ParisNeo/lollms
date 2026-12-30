@@ -56,6 +56,17 @@
           </span>
           <template v-if="selected">
             <button class="btn btn-secondary btn-xs" @click="playSelected" v-if="isHtml(selected)">▶ Play</button>
+            <button
+              v-if="isAudio(selected)"
+              class="btn btn-primary btn-xs flex items-center gap-1"
+              :disabled="transcribing"
+              title="Transcribe this audio file with timestamps"
+              @click="transcribeSelected"
+            >
+              <IconAnimateSpin v-if="transcribing" class="w-3 h-3 animate-spin" />
+              <IconMicrophone v-else class="w-3 h-3" />
+              <span>{{ transcribing ? 'Transcribing…' : 'Transcribe with Timestamps' }}</span>
+            </button>
             <button class="btn btn-secondary btn-xs" :disabled="busy" @click="downloadSelected">Download</button>
             <button
               v-if="!isBinary(selected)"
@@ -113,6 +124,7 @@ import IconFolder from '../../assets/icons/IconFolder.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconDocumentText from '../../assets/icons/IconDocumentText.vue';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
+import IconMicrophone from '../../assets/icons/IconMicrophone.vue';
 
 const props = defineProps({
   /** Backing discussion / visualizer project id. */
@@ -120,7 +132,7 @@ const props = defineProps({
   /** Files (latest artefact per title), newest first. */
   files: { type: Array, default: () => [] },
 });
-const emit = defineEmits(['download-bundle', 'play-html']);
+const emit = defineEmits(['download-bundle', 'play-html', 'transcribe-audio']);
 
 const discussionsStore = useDiscussionsStore();
 const uiStore = useUiStore();
@@ -133,6 +145,7 @@ const savedContent = ref('');
 const loadingContent = ref(false);
 const saving = ref(false);
 const busy = ref(false);
+const transcribing = ref(false);
 const previewUrl = ref(null);
 const previewFailed = ref(false);
 
@@ -355,6 +368,32 @@ function playSelected() {
   if (!selected.value) return;
   emit('play-html', selected.value);
 }
+
+/**
+ * Ask the parent (TextVisualizer) to transcribe the currently selected audio
+ * file with timestamps. The parent owns the STT pipeline + artefact persistence,
+ * so we only resolve the selection here and keep the button in a busy state
+ * until the parent signals completion via the `transcribe-audio` promise.
+ */
+async function transcribeSelected() {
+  if (!selected.value || !isAudio(selected.value) || transcribing.value) return;
+  transcribing.value = true;
+  try {
+    // Emit a title; the promise resolves when the parent finishes the run.
+    const result = await new Promise((resolve) => {
+      emit('transcribe-audio', { title: selected.value, resolve });
+    });
+    if (result && result.transcriptTitle) {
+      // Surface the freshly generated transcript so the user sees the result.
+      await selectFile(result.transcriptTitle);
+    }
+  } catch (e) {
+    console.warn('Could not transcribe audio file:', e);
+  } finally {
+    transcribing.value = false;
+  }
+}
+
 
 // Keep the selection valid when the file list changes (e.g. a new build).
 watch(

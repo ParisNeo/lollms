@@ -30,6 +30,7 @@ CAT_AI = "AI"
 CAT_MEDIA = "Media"
 CAT_DATA = "Data"
 CAT_LOGIC = "Logic"
+CAT_ARTEFACTS = "Artefacts"
 
 
 def _node(
@@ -632,6 +633,124 @@ class CustomNode:
                 out = res
             results.append(out)
         return {'results': results}
+""",
+    ),
+    # -------------------------------------------------------------- Artefacts
+    _node(
+        "artefact_save", "Save Artefact", CAT_ARTEFACTS,
+        "Persist a text/JSON value as a named artefact in the flow's discussion "
+        "space. Returns the artefact metadata and passes the value through.",
+        "bg-indigo-100 dark:bg-indigo-900 border-indigo-500",
+        [
+            {"name": "value", "type": "any"},
+            {"name": "name", "type": "string"},
+        ],
+        [{"name": "value", "type": "any"}, {"name": "artefact_id", "type": "string"}],
+        """
+class CustomNode:
+    def execute(self, inputs, context):
+        value = inputs.get('value')
+        name = str(inputs.get('name') or 'flow artefact').strip() or 'flow artefact'
+        if value is None or value == '':
+            return {'value': value, 'artefact_id': ''}
+        meta = context.save_artefact(name, value)
+        return {'value': value, 'artefact_id': (meta or {}).get('id', '')}
+""",
+    ),
+    _node(
+        "artefact_build_text", "Build Text Artefact", CAT_ARTEFACTS,
+        "Assemble a titled Markdown document from a title, body text and an "
+        "optional list of sections — saved as a `.md` artefact.",
+        "bg-indigo-100 dark:bg-indigo-900 border-indigo-500",
+        [
+            {"name": "title", "type": "string"},
+            {"name": "body", "type": "string"},
+            {"name": "sections", "type": "list"},
+        ],
+        [{"name": "text", "type": "string"}, {"name": "artefact_id", "type": "string"}],
+        """
+class CustomNode:
+    def execute(self, inputs, context):
+        title = str(inputs.get('title') or 'Document').strip() or 'Document'
+        body = str(inputs.get('body') or '').strip()
+        sections = inputs.get('sections')
+        if isinstance(sections, str):
+            sections = [line.strip() for line in sections.splitlines() if line.strip()]
+        if not isinstance(sections, (list, tuple)):
+            sections = []
+        parts = ['# ' + title, '']
+        if body:
+            parts.append(body)
+        for index, section in enumerate(sections, start=1):
+            parts.append('\\n## ' + str(index) + '\\n' + str(section))
+        text = '\\n'.join(parts).strip() + '\\n'
+        meta = context.save_artefact(title + '.md', text, kind='markdown')
+        return {'text': text, 'artefact_id': (meta or {}).get('id', '')}
+""",
+    ),
+    _node(
+        "artefact_build_image", "Build Image Artefact", CAT_ARTEFACTS,
+        "Save one or more images (data URLs) as artefacts in the flow's "
+        "discussion space, optionally bundling a list into an album.",
+        "bg-indigo-100 dark:bg-indigo-900 border-indigo-500",
+        [
+            {"name": "image", "type": "image"},
+            {"name": "images", "type": "list"},
+            {"name": "name", "type": "string"},
+        ],
+        [{"name": "image", "type": "image"}, {"name": "artefact_id", "type": "string"}],
+        """
+class CustomNode:
+    def execute(self, inputs, context):
+        base_name = str(inputs.get('name') or 'image').strip() or 'image'
+        single = inputs.get('image')
+        many = inputs.get('images')
+        if isinstance(many, str):
+            many = [line.strip() for line in many.splitlines() if line.strip()]
+        if not isinstance(many, (list, tuple)):
+            many = []
+        candidates = []
+        if single:
+            candidates.append(single)
+        candidates.extend([m for m in many if m])
+        if not candidates:
+            return {'image': '', 'artefact_id': ''}
+        ids = []
+        last = ''
+        for index, data_url in enumerate(candidates, start=1):
+            suffix = '' if len(candidates) == 1 else ' ' + str(index)
+            meta = context.save_artefact(base_name + suffix, data_url, kind='image')
+            if meta and meta.get('id'):
+                ids.append(meta['id'])
+            last = data_url
+        return {'image': last, 'artefact_id': ids[0] if ids else ''}
+""",
+    ),
+    _node(
+        "artefact_build_file", "Build File Artefact", CAT_ARTEFACTS,
+        "Bundle text or a list of lines into a downloadable file artefact "
+        "(extension chosen from `filename`).",
+        "bg-indigo-100 dark:bg-indigo-900 border-indigo-500",
+        [
+            {"name": "filename", "type": "string"},
+            {"name": "content", "type": "any"},
+        ],
+        [{"name": "text", "type": "string"}, {"name": "artefact_id", "type": "string"}],
+        """
+class CustomNode:
+    def execute(self, inputs, context):
+        filename = str(inputs.get('filename') or 'output.txt').strip() or 'output.txt'
+        content = inputs.get('content')
+        if isinstance(content, (list, tuple)):
+            text = '\\n'.join(str(item) for item in content)
+        elif isinstance(content, dict):
+            text = context.dump_json(content)
+        else:
+            text = str(content or '')
+        if not text.strip():
+            return {'text': '', 'artefact_id': ''}
+        meta = context.save_artefact(filename, text)
+        return {'text': text, 'artefact_id': (meta or {}).get('id', '')}
 """,
     ),
 ]

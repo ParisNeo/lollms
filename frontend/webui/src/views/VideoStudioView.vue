@@ -1,10 +1,11 @@
+﻿
 <template>
     <!-- Header portals mirror the Image Studio pattern -->
     <Teleport to="#global-header-title-target" v-if="hasHeaderTarget">
-        <div class="flex items-center gap-2 pointer-events-auto bg-gray-100/80 dark:bg-gray-800/80 px-3 py-1.5 rounded-xl border dark:border-gray-700/50 backdrop-blur-md transition-all shadow-inner">
+        <div class="flex items-center gap-2 pointer-events-auto bg-bg-card/80 px-3 py-1.5 rounded-xl border border-border-main backdrop-blur-md transition-all shadow-inner">
             <div class="flex flex-col min-w-0">
                 <span class="text-[9px] font-black uppercase tracking-widest text-primary leading-none">Video Studio</span>
-                <h2 class="font-bold text-gray-800 dark:text-gray-200 text-xs truncate max-w-[220px]">
+                <h2 class="font-bold text-text-main text-xs truncate max-w-[220px]">
                     {{ activeProject?.title || 'No project selected' }}
                 </h2>
             </div>
@@ -13,7 +14,7 @@
 
     <Teleport to="#global-header-actions-target" v-if="hasHeaderTarget">
         <div class="flex items-center gap-2 pointer-events-auto">
-            <button @click="refresh" class="btn-icon p-1.5 text-gray-500 hover:text-blue-600" title="Refresh">
+            <button @click="refresh" class="btn-icon p-1.5 text-text-dim hover:text-primary" title="Refresh">
                 <IconRefresh class="w-4 h-4" :class="{ 'animate-spin': isLoading }" />
             </button>
             <button @click="newProject" class="btn btn-secondary px-3 py-2 text-xs font-bold flex items-center gap-1">
@@ -23,69 +24,82 @@
         </div>
     </Teleport>
 
-    <div class="h-full flex flex-col bg-gray-50 dark:bg-gray-950 overflow-hidden">
+    <div class="nle h-full flex flex-col overflow-hidden bg-bg-app">
         <!-- No TTV notice -->
         <div v-if="!capabilities.ttv_available" class="p-6">
-            <div class="max-w-xl mx-auto text-center p-8 rounded-2xl bg-white dark:bg-gray-900 border dark:border-gray-800 shadow-sm">
-                <IconVideoCamera class="w-12 h-12 mx-auto mb-4 text-gray-400" />
-                <h2 class="text-lg font-bold text-gray-800 dark:text-gray-200 mb-2">Text-to-Video is not configured</h2>
-                <p class="text-sm text-gray-500 dark:text-gray-400">
-                    Ask your administrator to activate a Text-to-Video (TTV) binding (e.g. <code class="text-xs bg-gray-100 dark:bg-gray-800 px-1 py-0.5 rounded">vllm_omni</code>) before creating video projects.
+            <div class="max-w-xl mx-auto text-center p-8 rounded-2xl bg-bg-card border border-border-main shadow-sm">
+                <IconVideoCamera class="w-12 h-12 mx-auto mb-4 text-text-dim" />
+                <h2 class="text-lg font-bold text-text-main mb-2">Text-to-Video is not configured</h2>
+                <p class="text-sm text-text-dim">
+                    Ask your administrator to activate a Text-to-Video (TTV) binding (e.g. <code class="text-xs bg-bg-hover px-1 py-0.5 rounded">vllm_omni</code>) before creating video projects.
                 </p>
             </div>
         </div>
 
-        <div v-else class="grow min-h-0 flex overflow-hidden">
-            <!-- ── CONTROLS DOCK (mirrors Image Studio pattern) ── -->
+        <div v-else class="grow min-h-0 flex overflow-hidden relative">
+            <!-- â•â• Mobile drawer backdrop â•â• -->
+            <div v-if="showMobileSidebar" @click="showMobileSidebar = false" class="absolute inset-0 bg-black/50 z-20 lg:hidden backdrop-blur-sm"></div>
+
+            <!-- â•â• LEFT: PROJECT BIN + INSPECTOR â•â• -->
             <aside
-                class="absolute inset-y-0 left-0 z-30 w-[360px] shrink-0 bg-white dark:bg-gray-900 border-r dark:border-gray-800 transform transition-transform duration-300 ease-in-out lg:relative lg:translate-x-0 flex flex-col shadow-2xl"
+                class="nle-panel absolute inset-y-0 left-0 z-30 w-[340px] shrink-0 transform transition-transform duration-300 ease-in-out lg:relative lg:translate-x-0 flex flex-col shadow-2xl"
                 :class="showMobileSidebar ? 'translate-x-0' : '-translate-x-full'"
             >
-                <div class="p-3 border-b dark:border-gray-800 bg-gray-50/50 dark:bg-gray-900/50 flex items-center justify-between shrink-0">
-                    <div class="flex flex-col min-w-0">
-                        <span class="text-[10px] font-black uppercase tracking-widest text-gray-400">Project Settings</span>
-                        <span class="text-[10px] text-gray-500 truncate">
-                            {{ activeProject ? `#${activeProject.title}` : 'No project selected' }}
-                        </span>
-                    </div>
-                    <button @click="showMobileSidebar = false" class="lg:hidden p-1.5 hover:bg-gray-200 dark:hover:bg-gray-700 rounded-lg">
-                        <IconXMark class="w-5 h-5 text-gray-500" />
+                <!-- Panel tab bar -->
+                <div class="nle-tabbar shrink-0">
+                    <button @click="showMobileSidebar = false" class="lg:hidden mr-1 p-1 hover:bg-bg-hover rounded">
+                        <IconXMark class="w-4 h-4 text-text-dim" />
+                    </button>
+                    <button
+                        v-for="tab in LEFT_TABS"
+                        :key="tab.id"
+                        @click="selectLeftTab(tab.id)"
+                        class="nle-tab nle-tab--btn"
+                        :class="leftTab === tab.id ? 'nle-tab--active' : ''"
+                    >
+                        {{ tab.label }}
+                        <span v-if="tab.count" class="nle-tab-count">{{ tab.count }}</span>
                     </button>
                 </div>
 
-                <div v-if="!activeProject" class="grow flex items-center justify-center p-6 text-center text-xs text-gray-400">
+                <div v-if="!activeProject" class="grow flex items-center justify-center p-6 text-center text-xs text-text-dim">
                     Select a project from the sidebar to edit its settings.
                 </div>
 
-                <div v-else class="grow min-h-0 overflow-y-auto custom-scrollbar p-4 space-y-4">
-                    <div>
-                        <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Title</label>
-                        <input v-model="edit.title" @change="saveProject" class="input-field w-full text-sm" />
-                    </div>
-
-                    <div>
-                        <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Source Type</label>
-                        <div class="grid grid-cols-3 gap-1">
-                            <button
-                                v-for="mode in sourceModes"
-                                :key="mode.value"
-                                @click="changeSourceType(mode.value)"
-                                class="py-1.5 text-[10px] font-bold uppercase rounded-lg border transition-all"
-                                :class="edit.source_type === mode.value
-                                    ? 'bg-blue-500 text-white border-blue-500'
-                                    : 'bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-gray-700'"
-                            >
-                                {{ mode.label }}
-                            </button>
+                <!-- â”€â”€ EFFECTS CONTROLS TAB â”€â”€ -->
+                <div v-else-if="leftTab === 'effects'" class="grow min-h-0 overflow-y-auto nle-scroll p-3 space-y-4">
+                    <!-- â”€â”€ PROJECT â”€â”€ -->
+                    <section>
+                        <p class="nle-section-title">Project</p>
+                        <div class="space-y-2">
+                            <div>
+                                <label class="nle-label">Title</label>
+                                <input v-model="edit.title" @change="saveProject" class="input-field w-full text-sm" />
+                            </div>
+                            <div>
+                                <label class="nle-label">Source Type</label>
+                                <div class="grid grid-cols-3 gap-1">
+                                    <button
+                                        v-for="mode in sourceModes"
+                                        :key="mode.value"
+                                        @click="changeSourceType(mode.value)"
+                                        class="nle-seg"
+                                        :class="edit.source_type === mode.value ? 'nle-seg--active' : ''"
+                                    >
+                                        {{ mode.label }}
+                                    </button>
+                                </div>
+                            </div>
                         </div>
-                    </div>
+                    </section>
 
-                    <div>
+                    <!-- â”€â”€ PROMPT â”€â”€ -->
+                    <section>
                         <div class="flex items-center justify-between mb-1">
-                            <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400">Prompt</label>
+                            <p class="nle-section-title !mb-0">Prompt</p>
                             <button
                                 @click="edit.prompt = ''; saveProject()"
-                                class="text-[9px] font-bold text-gray-400 hover:text-red-500 px-1.5 py-0.5 rounded transition-colors uppercase"
+                                class="text-[9px] font-bold text-text-dim hover:text-red-500 px-1.5 py-0.5 rounded transition-colors uppercase"
                             >
                                 Clear
                             </button>
@@ -97,10 +111,7 @@
                             class="input-field w-full text-sm resize-none"
                             placeholder="Describe the video action, camera movement, mood..."
                         ></textarea>
-                    </div>
-
-                    <div>
-                        <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Negative Prompt</label>
+                        <label class="nle-label mt-2">Negative Prompt</label>
                         <textarea
                             v-model="edit.negative_prompt"
                             @change="saveProject"
@@ -108,187 +119,226 @@
                             class="input-field w-full text-xs resize-none"
                             placeholder="blurry, distorted, low quality..."
                         ></textarea>
-                    </div>
+                    </section>
 
-                    <div>
-                        <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Format</label>
-                        <select v-model="selectedResolution" class="input-field w-full text-xs font-mono">
-                            <option v-for="preset in RESOLUTION_PRESETS" :key="preset.value" :value="preset.value">
-                                {{ preset.label }}
-                            </option>
-                            <option value="custom">Custom size…</option>
-                        </select>
-
-                        <div v-if="selectedResolution === 'custom'" class="grid grid-cols-2 gap-2 mt-2">
+                    <!-- â”€â”€ SEQUENCE â”€â”€ -->
+                    <section>
+                        <p class="nle-section-title">Sequence</p>
+                        <div class="space-y-2">
                             <div>
-                                <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Width</label>
-                                <input v-model.number="edit.width" @change="saveProject" type="number" min="64" max="1920" class="input-field w-full text-xs font-mono" />
+                                <label class="nle-label">Format</label>
+                                <select v-model="selectedResolution" class="input-field w-full text-xs font-mono">
+                                    <option v-for="preset in RESOLUTION_PRESETS" :key="preset.value" :value="preset.value">
+                                        {{ preset.label }}
+                                    </option>
+                                    <option value="custom">Custom sizeâ‹¯</option>
+                                </select>
                             </div>
+                            <div v-if="selectedResolution === 'custom'" class="grid grid-cols-2 gap-2">
+                                <div>
+                                    <label class="nle-label">Width</label>
+                                    <input v-model.number="edit.width" @change="saveProject" type="number" min="64" max="1920" class="input-field w-full text-xs font-mono" />
+                                </div>
+                                <div>
+                                    <label class="nle-label">Height</label>
+                                    <input v-model.number="edit.height" @change="saveProject" type="number" min="64" max="1080" class="input-field w-full text-xs font-mono" />
+                                </div>
+                            </div>
+
+                            <div class="grid grid-cols-4 gap-2">
+                                <div>
+                                    <label class="nle-label">Frames</label>
+                                    <input v-model.number="edit.num_frames" @change="saveProject" type="number" min="8" max="240" class="input-field w-full text-xs font-mono" />
+                                </div>
+                                <div>
+                                    <label class="nle-label">FPS</label>
+                                    <input v-model.number="edit.fps" @change="saveProject" type="number" min="1" max="60" class="input-field w-full text-xs font-mono" />
+                                </div>
+                                <div>
+                                    <label class="nle-label">Steps</label>
+                                    <input v-model.number="edit.num_inference_steps" @change="saveProject" type="number" class="input-field w-full text-xs font-mono" placeholder="auto" />
+                                </div>
+                                <div>
+                                    <label class="nle-label">Seed</label>
+                                    <input v-model.number="edit.seed" @change="saveProject" type="number" class="input-field w-full text-xs font-mono" placeholder="rnd" />
+                                </div>
+                            </div>
+
                             <div>
-                                <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Height</label>
-                                <input v-model.number="edit.height" @change="saveProject" type="number" min="64" max="1080" class="input-field w-full text-xs font-mono" />
+                                <label class="nle-label">Guidance Scale</label>
+                                <input v-model.number="edit.guidance_scale" @change="saveProject" type="number" step="0.1" class="input-field w-full text-xs" placeholder="model default" />
                             </div>
                         </div>
+                    </section>
+
+                    <!-- â”€â”€ ANCHOR FRAMES â”€â”€ -->
+                    <section v-if="edit.source_type !== 't2v'">
+                        <p class="nle-section-title">Anchor Frames</p>
+                        <div class="space-y-3">
+                            <div>
+                                <label class="nle-label">First Frame</label>
+                                <div class="flex items-center gap-2">
+                                    <label class="btn btn-secondary btn-sm cursor-pointer">
+                                        <IconArrowUpTray class="w-3 h-3" />
+                                        <span>Upload</span>
+                                        <input type="file" accept="image/*" @change="onUploadFirst" class="hidden" />
+                                    </label>
+                                    <button
+                                        v-if="capabilities.tti_available"
+                                        @click="openTtiModal('first')"
+                                        class="btn btn-secondary btn-sm"
+                                    >
+                                        <IconSparkles class="w-3 h-3" />
+                                        <span>Generate</span>
+                                    </button>
+                                </div>
+                                <div v-if="firstImageBlobUrl" class="mt-2 rounded-md overflow-hidden border border-border-main bg-bg-app">
+                                    <img :src="firstImageBlobUrl" alt="First frame" class="w-full max-h-40 object-contain" />
+                                </div>
+                            </div>
+
+                            <div v-if="edit.source_type === 'flf'">
+                                <label class="nle-label">Last Frame</label>
+                                <div class="flex items-center gap-2">
+                                    <label class="btn btn-secondary btn-sm cursor-pointer">
+                                        <IconArrowUpTray class="w-3 h-3" />
+                                        <span>Upload</span>
+                                        <input type="file" accept="image/*" @change="onUploadLast" class="hidden" />
+                                    </label>
+                                    <button
+                                        v-if="capabilities.tti_available"
+                                        @click="openTtiModal('last')"
+                                        class="btn btn-secondary btn-sm"
+                                    >
+                                        <IconSparkles class="w-3 h-3" />
+                                        <span>Generate</span>
+                                    </button>
+                                </div>
+                                <div v-if="lastImageBlobUrl" class="mt-2 rounded-md overflow-hidden border border-border-main bg-bg-app">
+                                    <img :src="lastImageBlobUrl" alt="Last frame" class="w-full max-h-40 object-contain" />
+                                </div>
+                            </div>
+                        </div>
+                    </section>
+
+                </div>
+
+                <!-- â”€â”€ IMAGES BIN TAB â”€â”€ -->
+                <div v-else-if="leftTab === 'images'" class="grow min-h-0 flex flex-col">
+                    <div class="flex items-center justify-between gap-2 px-3 py-2 border-b border-border-main shrink-0">
+                        <p class="nle-section-title !mb-0">Project Images ({{ imageLibrary.length }})</p>
+                        <label class="btn btn-secondary btn-sm cursor-pointer">
+                            <IconPlus class="w-3 h-3" />
+                            <span>Add</span>
+                            <input type="file" accept="image/*" multiple @change="onAddLibraryImages" class="hidden" />
+                        </label>
                     </div>
 
-                    <div class="grid grid-cols-2 gap-2">
-                        <div>
-                            <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Frames</label>
-                            <input v-model.number="edit.num_frames" @change="saveProject" type="number" min="8" max="240" class="input-field w-full text-xs font-mono" />
-                        </div>
-                        <div>
-                            <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">FPS</label>
-                            <input v-model.number="edit.fps" @change="saveProject" type="number" min="1" max="60" class="input-field w-full text-xs font-mono" />
-                        </div>
-                        <div>
-                            <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Steps</label>
-                            <input v-model.number="edit.num_inference_steps" @change="saveProject" type="number" class="input-field w-full text-xs font-mono" placeholder="auto" />
-                        </div>
-                        <div>
-                            <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Seed</label>
-                            <input v-model.number="edit.seed" @change="saveProject" type="number" class="input-field w-full text-xs font-mono" placeholder="random" />
-                        </div>
-                    </div>
-
-                    <div>
-                        <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Guidance Scale</label>
-                        <input v-model.number="edit.guidance_scale" @change="saveProject" type="number" step="0.1" class="input-field w-full text-xs" placeholder="model default" />
-                    </div>
-
-                    <div v-if="edit.source_type !== 't2v'" class="pt-3 border-t dark:border-gray-800 space-y-3">
-                        <div>
-                            <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">First Frame</label>
-                            <div class="flex items-center gap-2">
-                                <label class="btn btn-secondary btn-xs flex items-center gap-1 cursor-pointer">
-                                    <IconArrowUpTray class="w-3 h-3" />
-                                    <span>Upload</span>
-                                    <input type="file" accept="image/*" @change="onUploadFirst" class="hidden" />
-                                </label>
-                                <button
-                                    v-if="capabilities.tti_available"
-                                    @click="openTtiModal('first')"
-                                    class="btn btn-secondary btn-xs flex items-center gap-1"
-                                >
-                                    <IconSparkles class="w-3 h-3" />
-                                    <span>Generate</span>
-                                </button>
-                            </div>
-                            <!-- Preview: shows the actual first-frame on disk so the
-                                 user can verify the upload / generation succeeded. -->
-                            <div v-if="firstImageBlobUrl" class="mt-2 rounded-lg overflow-hidden border dark:border-gray-700 bg-black/20">
-                                <img :src="firstImageBlobUrl" alt="First frame" class="w-full max-h-40 object-contain" />
-                            </div>
-                        </div>
-
-                        <div v-if="edit.source_type === 'flf'">
-                            <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Last Frame</label>
-                            <div class="flex items-center gap-2">
-                                <label class="btn btn-secondary btn-xs flex items-center gap-1 cursor-pointer">
-                                    <IconArrowUpTray class="w-3 h-3" />
-                                    <span>Upload</span>
-                                    <input type="file" accept="image/*" @change="onUploadLast" class="hidden" />
-                                </label>
-                                <button
-                                    v-if="capabilities.tti_available"
-                                    @click="openTtiModal('last')"
-                                    class="btn btn-secondary btn-xs flex items-center gap-1"
-                                >
-                                    <IconSparkles class="w-3 h-3" />
-                                    <span>Generate</span>
-                                </button>
-                            </div>
-                            <div v-if="lastImageBlobUrl" class="mt-2 rounded-lg overflow-hidden border dark:border-gray-700 bg-black/20">
-                                <img :src="lastImageBlobUrl" alt="Last frame" class="w-full max-h-40 object-contain" />
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- ── MEDIA LIBRARY ──────────────────────────────────────── -->
-                    <div class="pt-3 border-t dark:border-gray-800 space-y-3">
-                        <div class="flex items-center justify-between">
-                            <span class="text-[10px] font-black uppercase tracking-widest text-gray-400">Images ({{ imageLibrary.length }})</span>
-                            <label class="text-[10px] font-bold text-blue-500 hover:underline cursor-pointer uppercase">
-                                + Add
-                                <input type="file" accept="image/*" multiple @change="onAddLibraryImages" class="hidden" />
-                            </label>
-                        </div>
-                        <div v-if="imageLibrary.length === 0" class="text-[11px] text-gray-400 italic">No images yet. Add reference frames or photos here.</div>
+                    <div class="grow min-h-0 overflow-y-auto nle-scroll p-3">
+                        <p v-if="imageLibrary.length === 0" class="text-[10px] text-text-dim italic py-6 text-center">
+                            No images yet. Add reference frames or photos here.
+                        </p>
                         <div v-else class="grid grid-cols-3 gap-1.5">
                             <div
                                 v-for="im in imageLibrary"
                                 :key="im.id"
-                                class="relative group rounded-lg overflow-hidden border dark:border-gray-700 bg-black/20 aspect-square"
+                                class="group relative aspect-square rounded-md overflow-hidden border border-border-main bg-bg-app"
                             >
                                 <img
                                     v-if="imageBlobs[im.id]"
                                     :src="imageBlobs[im.id]"
                                     class="w-full h-full object-cover"
-                                    :alt="im.prompt || 'library image'"
+                                    loading="lazy"
+                                    alt=""
+                                    @error="onThumbError(imageBlobs, im.id)"
                                 />
-                                <div v-else class="w-full h-full flex items-center justify-center text-[9px] text-gray-400 bg-gray-200 dark:bg-gray-800">
-                                    Loading…
+                                <div v-else class="w-full h-full flex items-center justify-center">
+                                    <IconVideoCamera class="w-4 h-4 text-text-dim" />
                                 </div>
-                                <div class="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-1 p-1">
-                                    <button v-if="edit.source_type !== 't2v'" @click.stop="useImageAsAnchor(im.id, 'first')" class="text-[9px] font-black uppercase text-blue-200 hover:text-white">Use as First</button>
-                                    <button v-if="edit.source_type === 'flf'" @click.stop="useImageAsAnchor(im.id, 'last')" class="text-[9px] font-black uppercase text-blue-200 hover:text-white">Use as Last</button>
-                                    <button @click.stop="deleteLibraryImage(im.id)" class="text-[9px] font-black uppercase text-red-300 hover:text-white">Remove</button>
+
+                                <button
+                                    v-if="thumbFailed[im.id]"
+                                    @click.stop="retryImageThumb(im.id)"
+                                    class="absolute inset-0 flex items-center justify-center bg-black/60 text-[8px] font-black uppercase text-white"
+                                    title="Retry loading thumbnail"
+                                >
+                                    Retry
+                                </button>
+
+                                <div class="absolute inset-0 bg-black/70 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-1 p-1">
+                                    <button @click.stop="useImageAsAnchor(im.id, 'first')" class="text-[8px] font-black uppercase text-blue-200 hover:text-white">Use as First</button>
+                                    <button v-if="edit.source_type === 'flf'" @click.stop="useImageAsAnchor(im.id, 'last')" class="text-[8px] font-black uppercase text-purple-200 hover:text-white">Use as Last</button>
+                                    <button @click.stop="deleteLibraryImage(im.id)" class="text-[8px] font-black uppercase text-red-300 hover:text-white">Remove</button>
                                 </div>
-                                <span v-if="im.role === 'anchor_first'" class="absolute top-1 left-1 px-1 rounded bg-blue-600 text-white text-[8px] font-black">F</span>
-                                <span v-if="im.role === 'anchor_last'" class="absolute top-1 right-1 px-1 rounded bg-purple-600 text-white text-[8px] font-black">L</span>
+                                <span v-if="im.role === 'anchor_first'" class="absolute top-1 left-1 px-1 rounded bg-primary text-text-on-primary text-[8px] font-black">F</span>
+                                <span v-if="im.role === 'anchor_last'" class="absolute top-1 right-1 px-1 rounded bg-accent text-text-on-primary text-[8px] font-black">L</span>
                             </div>
                         </div>
                     </div>
+                </div>
 
-                    <!-- ── VIDEO TAKES (TILE GALLERY) ────────────────────────── -->
-                    <div class="pt-3 border-t dark:border-gray-800 space-y-2">
-                        <div class="flex items-center justify-between">
-                            <span class="text-[10px] font-black uppercase tracking-widest text-gray-400">Takes ({{ videoLibrary.length }})</span>
-                            <span class="text-[9px] text-gray-400 italic">Click to preview · + to add to timeline</span>
-                        </div>
-                        <div v-if="videoLibrary.length === 0" class="text-[11px] text-gray-400 italic">No rendered videos yet. Render takes to fill this gallery.</div>
-                        <div v-else class="grid grid-cols-2 gap-2">
+                <!-- â”€â”€ TAKES GALLERY TAB â”€â”€ -->
+                <div v-else-if="leftTab === 'takes'" class="grow min-h-0 flex flex-col">
+                    <div class="flex items-center justify-between gap-2 px-3 py-2 border-b border-border-main shrink-0">
+                        <p class="nle-section-title !mb-0">Takes ({{ videoLibrary.length }})</p>
+                        <span class="text-[9px] text-text-dim italic">Click to preview Â· + to add</span>
+                    </div>
+
+                    <div class="grow min-h-0 overflow-y-auto nle-scroll p-3">
+                        <p v-if="videoLibrary.length === 0" class="text-[10px] text-text-dim italic py-6 text-center">
+                            No rendered videos yet. Render takes to fill this gallery.
+                        </p>
+                        <div v-else class="grid grid-cols-2 gap-1.5">
                             <div
                                 v-for="(v, idx) in videoLibrary"
                                 :key="v.id"
-                                class="group relative aspect-video rounded-lg overflow-hidden border-2 transition-all cursor-pointer"
+                                class="group relative aspect-video rounded-md overflow-hidden border-2 transition-all cursor-pointer"
                                 :class="previewVideoId === v.id
-                                    ? 'border-blue-500 ring-2 ring-blue-500/30'
-                                    : 'border-gray-200 dark:border-gray-800 hover:border-gray-300 dark:hover:border-gray-600'"
+                                    ? 'border-primary ring-2 ring-primary/30'
+                                    : 'border-border-main hover:border-primary/50'"
                                 @click="previewTake(v.id)"
                             >
                                 <img
                                     v-if="videoThumbBlobs[v.id]"
                                     :src="videoThumbBlobs[v.id]"
                                     class="w-full h-full object-cover"
+                                    loading="lazy"
                                     :alt="`Take ${videoLibrary.length - idx}`"
+                                    @error="onThumbError(videoThumbBlobs, v.id)"
                                 />
-                                <div v-else class="w-full h-full flex items-center justify-center bg-gray-200 dark:bg-gray-800">
-                                    <IconVideoCamera class="w-6 h-6 text-gray-400 opacity-50" />
+                                <div v-else class="w-full h-full flex items-center justify-center bg-bg-elevated">
+                                    <IconVideoCamera class="w-6 h-6 text-text-dim opacity-50" />
                                 </div>
 
-                                <!-- Order + type badge -->
+                                <button
+                                    v-if="thumbFailed[v.id]"
+                                    @click.stop="retryVideoThumb(v.id)"
+                                    class="absolute inset-0 flex items-center justify-center bg-black/60 text-[8px] font-black uppercase text-white"
+                                    title="Retry loading thumbnail"
+                                >
+                                    Retry
+                                </button>
+
                                 <div class="absolute top-1 left-1 flex items-center gap-1">
                                     <span class="px-1.5 py-0.5 rounded bg-black/70 text-white text-[8px] font-mono font-black backdrop-blur">
                                         #{{ videoLibrary.length - idx }}
                                     </span>
-                                    <span class="px-1.5 py-0.5 rounded bg-blue-600/80 text-white text-[8px] font-black uppercase backdrop-blur">
+                                    <span class="px-1.5 py-0.5 rounded bg-primary/90 text-text-on-primary text-[8px] font-black uppercase backdrop-blur">
                                         {{ (v.source_type || 'render').slice(0, 4) }}
                                     </span>
                                 </div>
 
-                                <!-- Timeline toggle -->
                                 <button
                                     @click.stop="selectedVideoIds.includes(v.id) ? removeFromTimeline(v.id) : addToTimeline(v.id)"
-                                    class="absolute top-1 right-1 w-6 h-6 rounded-full flex items-center justify-center text-white text-[11px] font-black shadow-lg transition-all"
+                                    class="absolute top-1 right-1 w-5 h-5 rounded-full flex items-center justify-center text-white text-[11px] font-black shadow-lg transition-all"
                                     :class="selectedVideoIds.includes(v.id)
-                                        ? 'bg-blue-600 hover:bg-blue-700'
-                                        : 'bg-black/60 hover:bg-blue-600'"
+                                        ? 'bg-primary hover:bg-primary-hover'
+                                        : 'bg-black/70 hover:bg-primary'"
                                     :title="selectedVideoIds.includes(v.id) ? 'Remove from timeline' : 'Add to timeline'"
                                 >
-                                    {{ selectedVideoIds.includes(v.id) ? '−' : '+' }}
+                                    {{ selectedVideoIds.includes(v.id) ? 'âˆ’' : '+' }}
                                 </button>
 
-                                <!-- Delete on hover -->
                                 <button
                                     @click.stop="deleteLibraryVideo(v.id)"
                                     class="absolute bottom-1 right-1 p-1 rounded bg-red-600/80 hover:bg-red-600 text-white opacity-0 group-hover:opacity-100 transition-opacity"
@@ -299,206 +349,264 @@
                             </div>
                         </div>
                     </div>
-
-                    <!-- ── COMPOSER / TIMELINE ────────────────────────────────── -->
-                    <div v-if="videoLibrary.length >= 2" class="pt-3 border-t dark:border-gray-800 space-y-2">
-                        <div class="flex items-center justify-between">
-                            <span class="text-[10px] font-black uppercase tracking-widest text-gray-400">Timeline</span>
-                            <span class="text-[9px] text-gray-400 font-mono">{{ selectedVideoIds.length }} clip{{ selectedVideoIds.length === 1 ? '' : 's' }}</span>
-                        </div>
-
-                        <div v-if="selectedVideoIds.length === 0" class="text-[11px] text-gray-400 italic p-2 rounded-lg bg-gray-100/60 dark:bg-gray-800/40">
-                            Add takes from the gallery above (tap <strong>+</strong>) to build a film timeline.
-                        </div>
-
-                        <!-- Horizontal timeline strip with move/remove controls -->
-                        <div v-else class="flex items-center gap-1.5 overflow-x-auto custom-scrollbar p-2 rounded-lg bg-gradient-to-r from-gray-100 to-gray-50 dark:from-gray-800/60 dark:to-gray-900/60 border dark:border-gray-800">
-                            <template v-for="(vid, i) in selectedVideoIds" :key="vid">
-                                <div class="shrink-0 w-24 relative group">
-                                    <div class="aspect-video rounded border-2 border-blue-500 overflow-hidden bg-black/50">
-                                        <img
-                                            v-if="videoThumbBlobs[vid]"
-                                            :src="videoThumbBlobs[vid]"
-                                            class="w-full h-full object-cover"
-                                            alt=""
-                                        />
-                                        <div v-else class="w-full h-full flex items-center justify-center">
-                                            <IconVideoCamera class="w-4 h-4 text-gray-400" />
-                                        </div>
-                                    </div>
-                                    <span class="absolute top-0.5 left-0.5 px-1 py-0.5 rounded bg-blue-600 text-white text-[8px] font-black">
-                                        {{ i + 1 }}
-                                    </span>
-                                    <div class="absolute inset-x-0 bottom-0 flex justify-between p-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                                        <button
-                                            @click="moveTimelineItem(i, -1)"
-                                            :disabled="i === 0"
-                                            class="w-4 h-4 rounded bg-black/70 text-white text-[9px] font-black disabled:opacity-30 hover:bg-blue-600"
-                                            title="Move left"
-                                        >◀</button>
-                                        <button
-                                            @click="removeFromTimeline(vid)"
-                                            class="w-4 h-4 rounded bg-red-600/80 text-white text-[9px] font-black hover:bg-red-600"
-                                            title="Remove"
-                                        >×</button>
-                                        <button
-                                            @click="moveTimelineItem(i, 1)"
-                                            :disabled="i === selectedVideoIds.length - 1"
-                                            class="w-4 h-4 rounded bg-black/70 text-white text-[9px] font-black disabled:opacity-30 hover:bg-blue-600"
-                                            title="Move right"
-                                        >▶</button>
-                                    </div>
-                                </div>
-                                <span v-if="i < selectedVideoIds.length - 1" class="text-gray-400 text-[10px] shrink-0">→</span>
-                            </template>
-                        </div>
-
-                        <div class="flex items-center gap-2">
-                            <label class="text-[9px] font-black uppercase text-gray-400 tracking-widest">Transition</label>
-                            <select v-model="composeTransition" class="input-field !py-1 !text-[10px] flex-1">
-                                <option value="none">Hard cut</option>
-                                <option value="crossfade">Crossfade</option>
-                            </select>
-                        </div>
-
-                        <button
-                            @click="composeTimeline"
-                            :disabled="selectedVideoIds.length < 2 || isComposing"
-                            class="btn btn-primary w-full py-2 text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-1 shadow-md"
-                        >
-                            <IconAnimateSpin v-if="isComposing" class="w-3 h-3 animate-spin" />
-                            <span>{{ isComposing ? 'Composing…' : `Compose Film (${selectedVideoIds.length})` }}</span>
-                        </button>
-
-                        <div v-if="activeProject?.composition" class="pt-1 flex items-center justify-between gap-2">
-                            <span class="text-[9px] text-emerald-600 dark:text-emerald-400 font-black uppercase">✓ Film ready</span>
-                            <div class="flex items-center gap-1">
-                                <button @click="playComposition" class="btn btn-secondary btn-xs text-[9px] flex items-center gap-1">
-                                    <IconPlayCircle class="w-3 h-3" /> Play
-                                </button>
-                                <button @click="downloadComposition" class="btn btn-secondary btn-xs text-[9px]">Download</button>
-                                <button @click="deleteComposition" class="btn btn-secondary btn-xs text-[9px] text-red-500">Clear</button>
-                            </div>
-                        </div>
-                    </div>
                 </div>
 
-                <div class="p-4 border-t dark:border-gray-800 bg-gray-50/50 dark:bg-gray-900/50 shrink-0">
+                <!-- Dock footer: Render button -->
+                <div class="p-3 border-t border-border-main bg-bg-card shrink-0">
                     <button
                         @click="renderCurrent"
-                        class="btn btn-primary w-full py-3 text-xs font-black uppercase tracking-widest shadow-xl shadow-blue-500/20 flex items-center justify-center gap-2"
+                        class="btn btn-primary w-full !py-2.5 text-xs font-black uppercase tracking-widest flex items-center justify-center gap-2 shadow-md"
                         :disabled="isRendering || !activeProject"
                     >
                         <IconAnimateSpin v-if="isRendering" class="w-4 h-4 animate-spin" />
                         <IconPlayCircle v-else class="w-4 h-4" />
-                        <span>{{ isRendering ? 'Rendering…' : 'Render Video' }}</span>
+                        <span>{{ isRendering ? 'Renderingâ‹¯' : 'Render Video' }}</span>
                     </button>
                 </div>
             </aside>
 
-            <!-- Backdrop for mobile drawer -->
-            <div v-if="showMobileSidebar" @click="showMobileSidebar = false" class="absolute inset-0 bg-black/40 z-20 lg:hidden backdrop-blur-sm"></div>
-
-            <!-- ── MAIN VIEWPORT ── -->
+            <!-- â•â• RIGHT: PROGRAM MONITOR + TIMELINE â•â• -->
             <main class="grow min-w-0 flex flex-col overflow-hidden">
                 <!-- Empty selection -->
                 <div v-if="!activeProject" class="flex-1 flex items-center justify-center p-8 text-center">
                     <div>
-                        <IconVideoCamera class="w-12 h-12 mx-auto mb-3 text-gray-300" />
-                        <p class="text-sm text-gray-500">Select a project from the sidebar, or create a new one.</p>
+                        <IconVideoCamera class="w-12 h-12 mx-auto mb-3 text-text-dim" />
+                        <p class="text-sm text-text-dim">Select a project from the sidebar, or create a new one.</p>
                     </div>
                 </div>
 
-                <div v-else class="flex-1 flex flex-col min-h-0 bg-black/5 dark:bg-gray-950">
-                    <!-- Viewport -->
-                    <div class="grow flex items-center justify-center p-4 overflow-hidden">
-                        <!-- Render active -->
-                        <div v-if="activeRenderTask && activeRenderTask.status !== 'completed' && activeRenderTask.status !== 'failed'" class="text-center text-gray-500">
-                            <IconAnimateSpin class="w-12 h-12 mx-auto mb-3 animate-spin text-blue-500" />
-                            <p class="text-xs font-bold uppercase tracking-widest">{{ activeRenderTask.progress }}% — {{ activeRenderTask.status }}</p>
-                            <p class="text-[11px] text-gray-400 mt-1 max-w-sm mx-auto">{{ activeRenderTask.description }}</p>
+                <div v-else class="flex-1 flex flex-col min-h-0">
+                    <!-- â”€â”€ PROGRAM MONITOR â”€â”€ -->
+                    <section class="nle-monitor shrink-0">
+                        <div class="nle-tabbar">
+                            <span class="nle-tab nle-tab--active">Program</span>
+                            <span class="nle-tab">Source</span>
+                            <span class="ml-auto !normal-case !text-[10px] font-mono text-text-dim pr-2">
+                                {{ activeProject.width }}Ã—{{ activeProject.height }} Â· {{ activeProject.fps }} fps
+                            </span>
                         </div>
 
-                        <!-- Rendered video -->
-                        <video v-else-if="videoBlobUrl && !videoError"
-                            :key="videoKey"
-                            ref="videoEl"
-                            :src="videoBlobUrl"
-                            controls
-                            class="max-h-full max-w-full rounded-lg shadow-2xl"
-                            @error="videoError = true"
-                        ></video>
+                        <div class="nle-stage">
+                            <!-- Render active -->
+                            <div v-if="activeRenderTask && activeRenderTask.status !== 'completed' && activeRenderTask.status !== 'failed'" class="text-center text-text-dim">
+                                <IconAnimateSpin class="w-10 h-10 mx-auto mb-3 animate-spin text-primary" />
+                                <p class="text-[11px] font-bold uppercase tracking-widest text-text-main">{{ activeRenderTask.progress }}% â€” {{ activeRenderTask.status }}</p>
+                                <p class="text-[10px] text-text-dim mt-1 max-w-sm mx-auto">{{ activeRenderTask.description }}</p>
+                            </div>
 
-                        <!-- Empty state -->
-                        <div v-else-if="!activeRenderTask" class="text-center text-gray-400">
-                            <IconVideoCamera class="w-14 h-14 mx-auto mb-3 opacity-30" />
-                            <p class="text-sm font-bold text-gray-500">No rendered video</p>
-                            <p class="text-xs">Fill in your prompt in the controls, then click <strong>Render Video</strong>.</p>
-                        </div>
-                    </div>
+                            <!-- Rendered video -->
+                            <video v-else-if="videoBlobUrl && !videoError"
+                                :key="videoKey"
+                                ref="videoEl"
+                                :src="videoBlobUrl"
+                                controls
+                                class="max-h-full max-w-full shadow-2xl"
+                                @error="videoError = true"
+                            ></video>
 
-                    <!-- Action bar -->
-                    <div class="p-3 border-t dark:border-gray-800 bg-white dark:bg-gray-900 flex items-center justify-between gap-2 shrink-0">
-                        <div class="text-[11px] text-gray-500 min-w-0">
-                            <span v-if="activeRenderTask" class="font-bold uppercase tracking-widest text-[10px]">{{ activeRenderTask.status }} • {{ activeRenderTask.progress }}%</span>
-                            <span v-else-if="activeProject?.updated_at" class="truncate">Updated {{ new Date(activeProject.updated_at).toLocaleString() }}</span>
+                            <!-- Empty state -->
+                            <div v-else-if="!activeRenderTask" class="text-center text-text-dim">
+                                <IconVideoCamera class="w-14 h-14 mx-auto mb-3 opacity-30" />
+                                <p class="text-sm font-bold text-text-main">No rendered video</p>
+                                <p class="text-xs">Fill in your prompt in Effects Controls, then click <strong>Render Video</strong>.</p>
+                            </div>
                         </div>
-                        <div class="flex items-center gap-2">
-                            <button v-if="activeProject?.video_filename" @click="downloadCurrent" class="btn btn-secondary text-xs flex items-center gap-1">
-                                <IconDownload class="w-3.5 h-3.5" />
-                                <span>Download</span>
+
+                        <!-- Transport / status bar -->
+                        <div class="nle-transport">
+                            <div class="flex items-center gap-1">
+                                <button class="nle-icon-btn" title="Go to start"><IconStepStart class="w-3.5 h-3.5" /></button>
+                                <button class="nle-icon-btn" title="Play / Pause" @click="videoEl && (videoEl.paused ? videoEl.play() : videoEl.pause())">
+                                    <IconPlayCircle class="w-4 h-4" />
+                                </button>
+                                <button class="nle-icon-btn" title="Go to end"><IconStepEnd class="w-3.5 h-3.5" /></button>
+                                <span class="mx-2 h-4 w-px bg-border-main"></span>
+                                <button class="nle-icon-btn" title="Mute / Unmute" @click="videoEl && (videoEl.muted = !videoEl.muted)">
+                                    <IconVolumeUp class="w-4 h-4" />
+                                </button>
+                            </div>
+
+                            <div class="flex items-center gap-3 text-[10px] font-mono text-text-dim ml-auto">
+                                <span v-if="activeRenderTask" class="font-bold uppercase tracking-widest text-primary">
+                                    {{ activeRenderTask.status }} Â· {{ activeRenderTask.progress }}%
+                                </span>
+                                <span v-else-if="activeProject?.updated_at" class="truncate">
+                                    Updated {{ new Date(activeProject.updated_at).toLocaleString() }}
+                                </span>
+                                <button v-if="activeProject?.video_filename" @click="downloadCurrent" class="btn btn-secondary btn-sm !py-1 !px-2 !text-[10px]">
+                                    <IconDownload class="w-3 h-3" />
+                                    <span>Download</span>
+                                </button>
+                            </div>
+                        </div>
+                    </section>
+
+                    <!-- â”€â”€ TIMELINE â”€â”€ -->
+                    <section class="nle-timeline grow min-h-0 flex flex-col">
+                        <div class="nle-tabbar shrink-0">
+                            <span class="nle-tab nle-tab--active">Timeline</span>
+                            <span class="nle-tab">Effects</span>
+                            <span class="nle-tab">Audio</span>
+                            <span class="ml-auto !normal-case !text-[10px] font-mono text-text-dim pr-2">
+                                {{ selectedVideoIds.length }} clip{{ selectedVideoIds.length === 1 ? '' : 's' }}
+                            </span>
+                        </div>
+
+                        <!-- Timeline toolbar -->
+                        <div class="nle-tl-toolbar shrink-0">
+                            <div class="nle-toolbar-group">
+                                <span class="nle-tool-icon" title="Selection"><IconCursorArrow class="w-3.5 h-3.5" /></span>
+                                <span class="nle-tool-icon" title="Razor"><IconScissors class="w-3.5 h-3.5" /></span>
+                                <span class="nle-tool-icon" title="Slip"><IconHand class="w-3.5 h-3.5" /></span>
+                                <span class="nle-tool-icon" title="Pen"><IconPencil class="w-3.5 h-3.5" /></span>
+                            </div>
+
+                            <div class="nle-toolbar-group ml-2">
+                                <label class="text-[9px] font-black uppercase text-text-dim tracking-widest">Transition</label>
+                                <select v-model="composeTransition" class="input-field !py-1 !text-[10px] w-28">
+                                    <option value="none">Hard cut</option>
+                                    <option value="crossfade">Crossfade</option>
+                                </select>
+                            </div>
+
+                            <button
+                                @click="composeTimeline"
+                                :disabled="selectedVideoIds.length < 2 || isComposing"
+                                class="btn btn-primary btn-sm ml-auto !text-[10px] font-black uppercase tracking-widest"
+                            >
+                                <IconAnimateSpin v-if="isComposing" class="w-3 h-3 animate-spin" />
+                                <span>{{ isComposing ? 'Composingâ‹¯' : `Compose Film (${selectedVideoIds.length})` }}</span>
                             </button>
-                            <button @click="renderCurrent" class="btn btn-primary text-xs font-black uppercase tracking-widest flex items-center gap-2"
-                                :disabled="isRendering">
-                                <IconAnimateSpin v-if="isRendering" class="w-3.5 h-3.5 animate-spin" />
-                                <IconPlayCircle v-else class="w-3.5 h-3.5" />
-                                <span>Render</span>
-                            </button>
                         </div>
-                    </div>
+
+                        <!-- Track area -->
+                        <div class="grow min-h-0 overflow-auto nle-scroll relative">
+                            <!-- Empty timeline -->
+                            <div v-if="selectedVideoIds.length === 0" class="h-full flex flex-col items-center justify-center text-center p-6">
+                                <IconVideoCamera class="w-8 h-8 mb-2 text-text-dim opacity-40" />
+                                <p class="text-[11px] text-text-dim">
+                                    Add takes from the <strong>Takes</strong> gallery (tap <strong>+</strong>) to build a sequence.
+                                </p>
+                            </div>
+
+                            <template v-else>
+                                <!-- Time ruler -->
+                                <div class="nle-ruler sticky top-0 z-10">
+                                    <div class="w-28 shrink-0"></div>
+                                    <div class="grow flex items-end">
+                                        <div v-for="(vid, i) in selectedVideoIds" :key="`r-${vid}`" class="nle-ruler-tick grow shrink-0 min-w-[140px]">
+                                            {{ formatTimecode(i * 4) }}
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <!-- Video track (V1) -->
+                                <div class="nle-track">
+                                    <div class="nle-track-head">
+                                        <span class="nle-track-badge nle-track-badge--video">V1</span>
+                                        <div class="flex flex-col gap-0.5">
+                                            <button class="nle-track-toggle" title="Toggle track output"><IconEye class="w-3 h-3" /></button>
+                                            <button class="nle-track-toggle" title="Lock track"><IconLockOpen class="w-3 h-3" /></button>
+                                        </div>
+                                    </div>
+
+                                    <div class="nle-track-lane grow flex items-stretch">
+                                        <div
+                                            v-for="(vid, i) in selectedVideoIds"
+                                            :key="vid"
+                                            class="nle-clip group"
+                                        >
+                                            <div class="nle-clip-thumb">
+                                                <img v-if="videoThumbBlobs[vid]" :src="videoThumbBlobs[vid]" class="w-full h-full object-cover" alt="" />
+                                                <div v-else class="w-full h-full flex items-center justify-center bg-bg-elevated">
+                                                    <IconVideoCamera class="w-4 h-4 text-text-dim" />
+                                                </div>
+                                                <span class="nle-clip-index">{{ i + 1 }}</span>
+                                                <span class="nle-clip-label">Take {{ i + 1 }}</span>
+                                            </div>
+                                            <div class="nle-clip-actions">
+                                                <button @click="moveTimelineItem(i, -1)" :disabled="i === 0" class="nle-clip-btn" title="Move left">â—€</button>
+                                                <button @click="removeFromTimeline(vid)" class="nle-clip-btn nle-clip-btn--danger" title="Remove">âœ•</button>
+                                                <button @click="moveTimelineItem(i, 1)" :disabled="i === selectedVideoIds.length - 1" class="nle-clip-btn" title="Move right">â–¶</button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <!-- Audio track (A1) placeholder -->
+                                <div class="nle-track nle-track--audio">
+                                    <div class="nle-track-head">
+                                        <span class="nle-track-badge nle-track-badge--audio">A1</span>
+                                        <div class="flex flex-col gap-0.5">
+                                            <button class="nle-track-toggle" title="Toggle track output"><IconEye class="w-3 h-3" /></button>
+                                            <button class="nle-track-toggle" title="Lock track"><IconLockOpen class="w-3 h-3" /></button>
+                                        </div>
+                                    </div>
+                                    <div class="nle-track-lane grow flex items-stretch">
+                                        <div class="nle-audio-lane">
+                                            <IconMusicalNote class="w-3.5 h-3.5 text-text-dim mr-1.5" />
+                                            <span class="text-[9px] text-text-dim italic">Audio from clips is preserved on compose</span>
+                                        </div>
+                                    </div>
+                                </div>
+                            </template>
+                        </div>
+
+                        <!-- Composition ready bar -->
+                        <div v-if="activeProject?.composition" class="nle-tl-footer shrink-0">
+                            <span class="text-[10px] text-emerald-600 dark:text-emerald-400 font-black uppercase flex items-center gap-1">
+                                <IconCheckCircle class="w-3.5 h-3.5" /> Film ready
+                            </span>
+                            <div class="flex items-center gap-1 ml-auto">
+                                <button @click="playComposition" class="btn btn-secondary btn-sm !py-1 !px-2 !text-[10px]">
+                                    <IconPlayCircle class="w-3 h-3" /> Play
+                                </button>
+                                <button @click="downloadComposition" class="btn btn-secondary btn-sm !py-1 !px-2 !text-[10px]">Download</button>
+                                <button @click="deleteComposition" class="btn btn-secondary btn-sm !py-1 !px-2 !text-[10px] !text-red-500">Clear</button>
+                            </div>
+                        </div>
+                    </section>
                 </div>
             </main>
         </div>
     </div>
 
-    <!-- TTI modal — the "Generate" buttons live in the controls dock and open
-         this modal. Calls the atomic /generate-frame endpoint so the image is
-         persisted server-side and reflected immediately. -->
+    <!-- TTI modal -->
     <div v-if="ttiModal.open" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" @click.self="closeTtiModal">
-        <div class="bg-white dark:bg-gray-900 rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] flex flex-col">
-            <div class="p-4 border-b dark:border-gray-800 flex items-center justify-between shrink-0">
-                <h3 class="text-sm font-black uppercase tracking-widest text-gray-700 dark:text-gray-200">
+        <div class="bg-bg-card border border-border-main rounded-xl shadow-2xl w-full max-w-md max-h-[90vh] flex flex-col">
+            <div class="p-4 border-b border-border-main flex items-center justify-between shrink-0">
+                <h3 class="text-sm font-black uppercase tracking-widest text-text-main">
                     Generate {{ ttiModal.slot === 'first' ? 'First' : 'Last' }} Frame
                 </h3>
-                <button @click="closeTtiModal" class="p-1 text-gray-400 hover:text-red-500"><IconXMark class="w-4 h-4" /></button>
+                <button @click="closeTtiModal" class="p-1 text-text-dim hover:text-red-500"><IconXMark class="w-4 h-4" /></button>
             </div>
             <div class="p-4 space-y-3 overflow-y-auto custom-scrollbar">
-                <div v-if="ttiModal.previewB64" class="rounded-lg overflow-hidden border dark:border-gray-700 bg-black/20">
+                <div v-if="ttiModal.previewB64" class="rounded-md overflow-hidden border border-border-main bg-bg-app">
                     <img :src="`data:image/png;base64,${ttiModal.previewB64}`" alt="Generated frame" class="w-full max-h-64 object-contain" />
                 </div>
 
                 <div>
-                    <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Prompt</label>
+                    <label class="nle-label">Prompt</label>
                     <textarea v-model="ttiModal.prompt" rows="3" class="input-field w-full text-xs"></textarea>
                 </div>
                 <div class="grid grid-cols-2 gap-2">
                     <div>
-                        <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Width</label>
+                        <label class="nle-label">Width</label>
                         <input v-model.number="ttiModal.width" type="number" class="input-field w-full text-xs" />
                     </div>
                     <div>
-                        <label class="block text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1">Height</label>
+                        <label class="nle-label">Height</label>
                         <input v-model.number="ttiModal.height" type="number" class="input-field w-full text-xs" />
                     </div>
                 </div>
             </div>
-            <div class="p-4 border-t dark:border-gray-800 flex justify-end gap-2 shrink-0">
+            <div class="p-4 border-t border-border-main flex justify-end gap-2 shrink-0">
                 <button @click="closeTtiModal" class="btn btn-secondary text-xs">
                     {{ ttiModal.previewB64 ? 'Done' : 'Cancel' }}
                 </button>
-                <button @click="generateTtiImage" :disabled="ttiModal.busy" class="btn btn-primary text-xs flex items-center gap-1">
+                <button @click="generateTtiImage" :disabled="ttiModal.busy" class="btn btn-primary text-xs">
                     <IconAnimateSpin v-if="ttiModal.busy" class="w-3.5 h-3.5 animate-spin" />
-                    <span>{{ ttiModal.busy ? 'Generating…' : (ttiModal.previewB64 ? 'Regenerate' : 'Generate') }}</span>
+                    <span>{{ ttiModal.busy ? 'Generatingâ‹¯' : (ttiModal.previewB64 ? 'Regenerate' : 'Generate') }}</span>
                 </button>
             </div>
         </div>
@@ -523,6 +631,17 @@ import IconXMark from '../assets/icons/IconXMark.vue';
 import IconArrowUpTray from '../assets/icons/IconArrowUpTray.vue';
 import IconSparkles from '../assets/icons/IconSparkles.vue';
 import IconTrash from '../assets/icons/IconTrash.vue';
+import IconStepStart from '../assets/icons/IconStepStart.vue';
+import IconStepEnd from '../assets/icons/IconStepEnd.vue';
+import IconVolumeUp from '../assets/icons/IconVolumeUp.vue';
+import IconScissors from '../assets/icons/IconScissors.vue';
+import IconHand from '../assets/icons/IconHand.vue';
+import IconPencil from '../assets/icons/IconPencil.vue';
+import IconCursorArrow from '../assets/icons/IconCursorArrow.vue';
+import IconEye from '../assets/icons/IconEye.vue';
+import IconLockOpen from '../assets/icons/IconLockOpen.vue';
+import IconMusicalNote from '../assets/icons/IconMusicalNote.vue';
+import IconCheckCircle from '../assets/icons/IconCheckCircle.vue';
 
 const store = useVideoStore();
 const tasksStore = useTasksStore();
@@ -542,7 +661,7 @@ const firstImageBlobUrl = ref(null);
 const lastImageBlobUrl = ref(null);
 
 // Local editable mirror of the active project. Synced from activeProject,
-// persisted via saveProject(). Matches the pattern used by Image Studio's dock.
+// persisted via saveProject().
 const edit = reactive({
     title: '',
     prompt: '',
@@ -578,20 +697,19 @@ const sourceModes = [
     { value: 'flf', label: 'First+Last' },
 ];
 
-// Standard video formats — mirrors Image Studio's aspect-ratio doctrine so
-// users pick a known frame size instead of typing raw pixels.
+// Standard video formats
 const RESOLUTION_PRESETS = [
-    { value: '512x512',   label: '512 × 512 · 1:1 Square' },
-    { value: '768x512',   label: '768 × 512 · 3:2 Landscape' },
-    { value: '512x768',   label: '512 × 768 · 2:3 Portrait' },
-    { value: '960x544',   label: '960 × 544 · 16:9 Cinematic' },
-    { value: '1024x576',  label: '1024 × 576 · 16:9 HD' },
-    { value: '1344x768',  label: '1344 × 768 · 7:4 Widescreen' },
-    { value: '1280x720',  label: '1280 × 720 · 16:9 HD' },
-    { value: '1920x1080', label: '1920 × 1080 · 16:9 Full HD' },
-    { value: '576x1024',  label: '576 × 1024 · 9:16 Portrait' },
-    { value: '720x1280',  label: '720 × 1280 · 9:16 HD Portrait' },
-    { value: '1080x1920', label: '1080 × 1920 · 9:16 Full HD Portrait' },
+    { value: '512x512',   label: '512 Ã— 512 Â· 1:1 Square' },
+    { value: '768x512',   label: '768 Ã— 512 Â· 3:2 Landscape' },
+    { value: '512x768',   label: '512 Ã— 768 Â· 2:3 Portrait' },
+    { value: '960x544',   label: '960 Ã— 544 Â· 16:9 Cinematic' },
+    { value: '1024x576',  label: '1024 Ã— 576 Â· 16:9 HD' },
+    { value: '1344x768',  label: '1344 Ã— 768 Â· 7:4 Widescreen' },
+    { value: '1280x720',  label: '1280 Ã— 720 Â· 16:9 HD' },
+    { value: '1920x1080', label: '1920 Ã— 1080 Â· 16:9 Full HD' },
+    { value: '576x1024',  label: '576 Ã— 1024 Â· 9:16 Portrait' },
+    { value: '720x1280',  label: '720 Ã— 1280 Â· 9:16 HD Portrait' },
+    { value: '1080x1920', label: '1080 Ã— 1920 Â· 9:16 Full HD Portrait' },
 ];
 
 const selectedResolution = computed({
@@ -608,16 +726,29 @@ const selectedResolution = computed({
     },
 });
 
+// Format seconds â†’ HH:MM:SS:FF timecode for the timeline ruler.
+function formatTimecode(seconds, fps = 24) {
+    const s = Math.floor(seconds);
+    const ff = Math.floor((seconds - s) * fps);
+    const pad = (n) => String(n).padStart(2, '0');
+    const hh = Math.floor(s / 3600);
+    const mm = Math.floor((s % 3600) / 60);
+    const ss = s % 60;
+    return `${pad(hh)}:${pad(mm)}:${pad(ss)}:${pad(ff)}`;
+}
+
 async function saveProject() {
     if (!activeProject.value) return;
+    const { title, prompt, negative_prompt, source_type, width, height, num_frames,
+            num_inference_steps, guidance_scale, seed } = edit;
     await store.updateProject(activeProject.value.id, {
-        title: edit.title,
-        prompt: edit.prompt,
-        negative_prompt: edit.negative_prompt,
-        source_type: edit.source_type,
-        width: edit.width,
-        height: edit.height,
-        num_frames: edit.num_frames,
+        title,
+        prompt,
+        negative_prompt,
+        source_type,
+        width,
+        height,
+        num_frames,
         fps: edit.fps,
         num_inference_steps: edit.num_inference_steps,
         guidance_scale: edit.guidance_scale,
@@ -669,7 +800,7 @@ const ttiModal = reactive({
     previewB64: null,
 });
 
-// ── Media library + composer ───────────────────────────────────────────
+// â”€â”€ Media library + composer â”€â”€
 const imageLibrary = computed(() => activeProject.value?.images || []);
 const videoLibrary = computed(() => activeProject.value?.videos || []);
 const selectedVideoIds = ref([]);
@@ -678,12 +809,18 @@ const composeTaskId = ref(null);
 const compositionBlobUrl = ref(null);
 const previewVideoId = ref(null);
 
-// Auth-protected images must be fetched through apiClient (Bearer header) and
-// rendered as blob URLs. `<img src="/api/...">` cannot send the Authorization
-// header, so the server returns 401 and the tile shows a broken image. Keeping
-// per-id blob caches sidesteps repeated fetches for the same thumbnail.
-const imageBlobs = reactive({});       // imageId → object URL
-const videoThumbBlobs = reactive({});  // videoId → object URL
+const imageBlobs = reactive({});
+const videoThumbBlobs = reactive({});
+const thumbFailed = reactive({});
+const thumbInFlight = new Set();
+
+// Left panel tabs: effects controls, images bin, takes gallery.
+const leftTab = ref('effects');
+const LEFT_TABS = computed(() => [
+    { id: 'effects', label: 'Effects Controls' },
+    { id: 'images', label: 'Images', count: imageLibrary.value.length },
+    { id: 'takes', label: 'Takes', count: videoLibrary.value.length },
+]);
 
 function _revokeMap(map) {
     for (const key of Object.keys(map)) {
@@ -693,13 +830,54 @@ function _revokeMap(map) {
 }
 
 async function _fetchBlobIntoMap(url, map, key) {
-    if (map[key]) return;                 // already cached
+    if (map[key] || thumbInFlight.has(key)) return;
+    thumbInFlight.add(key);
     try {
         const res = await apiClient.get(url, { responseType: 'blob' });
         map[key] = URL.createObjectURL(res.data);
+        delete thumbFailed[key];
     } catch (e) {
+        thumbFailed[key] = true;
         console.warn('Failed to load media blob:', url, e);
+    } finally {
+        thumbInFlight.delete(key);
     }
+}
+
+// Mark a thumb as broken if the <img> rejects the blob URL; clears the URL so
+// the placeholder (and retry button) renders instead of a broken image icon.
+function onThumbError(map, key) {
+    const url = map[key];
+    if (url) {
+        try { URL.revokeObjectURL(url); } catch (_) {}
+        delete map[key];
+    }
+    thumbFailed[key] = true;
+}
+
+function retryImageThumb(imageId) {
+    delete thumbFailed[imageId];
+    loadImageThumbBLOB(imageId);
+}
+
+function retryVideoThumb(videoId) {
+    delete thumbFailed[videoId];
+    loadVideoThumbBLOB(videoId);
+}
+
+// Load only the thumbnails the active tab actually shows.
+async function loadVisibleThumbs(tab = leftTab.value) {
+    if (!activeProject.value) return;
+    if (tab === 'images') {
+        await Promise.all(imageLibrary.value.map(im => loadImageThumbBLOB(im.id)));
+    } else if (tab === 'takes') {
+        await Promise.all(videoLibrary.value.map(v => loadVideoThumbBLOB(v.id)));
+    }
+}
+
+async function selectLeftTab(tab) {
+    leftTab.value = tab;
+    await loadVisibleThumbs(tab);
 }
 
 async function loadImageThumbBLOB(imageId) {
@@ -720,7 +898,6 @@ async function loadVideoThumbBLOB(videoId) {
     );
 }
 
-// Click a take tile to load its specific MP4 into the main viewport.
 async function previewTake(videoId) {
     previewVideoId.value = videoId;
     if (!activeProject.value) return;
@@ -739,7 +916,6 @@ async function previewTake(videoId) {
     }
 }
 
-// Reorder helper used by the timeline arrows.
 function moveTimelineItem(index, direction) {
     const target = index + direction;
     if (target < 0 || target >= selectedVideoIds.value.length) return;
@@ -771,11 +947,9 @@ async function loadMediaLibrary() {
         const res = await apiClient.get(`/api/video-studio/projects/${activeProject.value.id}/images`);
         if (activeProject.value) activeProject.value.images = res.data?.images || [];
     } catch (e) { /* non-fatal */ }
-    // Drop any timeline ids that no longer exist.
     const validIds = new Set((activeProject.value?.videos || []).map(v => v.id));
     selectedVideoIds.value = selectedVideoIds.value.filter(id => validIds.has(id));
 
-    // Purge blob cache entries for media that no longer exists.
     const validImageIds = new Set((activeProject.value?.images || []).map(i => i.id));
     for (const key of Object.keys(imageBlobs)) {
         if (!validImageIds.has(key)) {
@@ -790,13 +964,11 @@ async function loadMediaLibrary() {
             delete videoThumbBlobs[key];
         }
     }
+    for (const key of Object.keys(thumbFailed)) {
+        if (!validImageIds.has(key) && !validVideoIds.has(key)) delete thumbFailed[key];
+    }
 
-    // Prefetch all thumbnails in parallel — same auth-aware path as the video
-    // viewport. Failures are non-fatal (a placeholder icon stays visible).
-    await Promise.all([
-        ...(activeProject.value?.images || []).map(im => loadImageThumbBLOB(im.id)),
-        ...(activeProject.value?.videos || []).map(v => loadVideoThumbBLOB(v.id)),
-    ]);
+    await loadVisibleThumbs();
 }
 
 async function onAddLibraryImages(event) {
@@ -824,7 +996,6 @@ async function useImageAsAnchor(imageId, role) {
     const im = imageLibrary.value.find(i => i.id === imageId);
     if (!im) return;
     try {
-        // Fetch blob, then post as anchor so the server writes _first/_last.png.
         const blob = await apiClient.get(
             `/api/video-studio/projects/${activeProject.value.id}/images/${imageId}`,
             { responseType: 'blob' }
@@ -912,7 +1083,6 @@ async function loadCompositionBlob() {
 
 function playComposition() {
     if (!compositionBlobUrl.value) return;
-    // Route the composed film through the viewport as the current video.
     if (videoBlobUrl.value) {
         try { URL.revokeObjectURL(videoBlobUrl.value); } catch (_) {}
     }
@@ -1060,6 +1230,7 @@ watch(() => activeProject.value?.id, async (id) => {
     }
     _revokeMap(imageBlobs);
     _revokeMap(videoThumbBlobs);
+    for (const key of Object.keys(thumbFailed)) delete thumbFailed[key];
     await loadMediaLibrary();
     await loadCompositionBlob();
 });
@@ -1093,7 +1264,6 @@ async function newProject() {
 
 async function renderCurrent() {
     if (!activeProject.value) return;
-    // Ensure any pending edits are saved before kicking off the render.
     await saveProject();
     try {
         const task = await store.renderProject(activeProject.value.id);
@@ -1203,6 +1373,350 @@ onUnmounted(() => {
 
 <style scoped>
 @reference "tailwindcss";
-.custom-scrollbar::-webkit-scrollbar { width: 4px; }
-.custom-scrollbar::-webkit-scrollbar-thumb { @apply bg-gray-300 dark:bg-gray-700 rounded-full; }
+
+/* â•â• NLE (Premiere-style) chrome â€” built on the app's semantic theme tokens
+   so it adapts to light/dark mode and every vibe (glass, midnight, â€¦). â•â• */
+.nle {
+    color: var(--text-main);
+}
+.nle-panel {
+    background: var(--bg-sidebar);
+    border-right: var(--effect-border-width, 1px) solid var(--border-main);
+}
+
+.nle-tabbar {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 28px;
+    padding: 0 6px;
+    background: var(--bg-card);
+    border-bottom: var(--effect-border-width, 1px) solid var(--border-main);
+    flex-shrink: 0;
+}
+.nle-tab {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+    padding: 4px 10px;
+    border-radius: 4px 4px 0 0;
+    cursor: default;
+    user-select: none;
+}
+.nle-tab--active {
+    color: var(--text-main);
+    background: var(--bg-elevated);
+    box-shadow: inset 0 2px 0 var(--primary);
+}
+.nle-tab--btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    transition: color 0.15s, background 0.15s;
+}
+.nle-tab--btn:hover {
+    color: var(--text-main);
+    background: var(--bg-hover);
+}
+.nle-tab--btn.nle-tab--active:hover {
+    background: var(--bg-elevated);
+}
+.nle-tab-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3px;
+    border-radius: 7px;
+    font-size: 8px;
+    font-weight: 900;
+    font-family: var(--effect-font-mono, ui-monospace, monospace);
+    color: var(--text-dim);
+    background: var(--bg-app);
+}
+.nle-tab--active .nle-tab-count {
+    color: var(--text-on-primary);
+    background: var(--primary);
+}
+
+.nle-section-title {
+    font-size: 10px;
+    font-weight: 900;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+    margin-bottom: 6px;
+}
+.nle-label {
+    display: block;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-dim);
+    margin-bottom: 3px;
+}
+
+.nle-seg {
+    padding: 5px 4px;
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    border-radius: var(--effect-radius-sm, 0.375rem);
+    border: var(--effect-border-width, 1px) solid var(--border-main);
+    color: var(--text-dim);
+    background: var(--bg-app);
+    transition: all 0.15s;
+}
+.nle-seg:hover { border-color: var(--primary); color: var(--text-main); }
+.nle-seg--active {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: var(--text-on-primary);
+}
+
+/* â”€â”€ Monitor (Program/Preview canvas keeps an intentional dark stage, like
+   Premiere's viewer, regardless of the app theme) â”€â”€ */
+.nle-monitor {
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-card);
+    border-bottom: var(--effect-border-width, 1px) solid var(--border-main);
+    max-height: 48vh;
+}
+.nle-stage {
+    flex: 1;
+    min-height: 180px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    background: var(--brand-bg-stage, #0a0a0a);
+    color: var(--text-dim);
+    overflow: hidden;
+}
+.nle-transport {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    background: var(--bg-elevated);
+    border-top: var(--effect-border-width, 1px) solid var(--border-muted);
+    flex-shrink: 0;
+}
+.nle-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 22px;
+    border-radius: 4px;
+    color: var(--text-dim);
+    background: transparent;
+    transition: all 0.15s;
+    cursor: pointer;
+}
+.nle-icon-btn:hover { background: var(--bg-hover); color: var(--text-main); }
+
+/* â”€â”€ Timeline â”€â”€ */
+.nle-timeline {
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-app);
+}
+.nle-tl-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    background: var(--bg-card);
+    border-bottom: var(--effect-border-width, 1px) solid var(--border-main);
+    flex-shrink: 0;
+}
+.nle-toolbar-group {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+}
+.nle-tool-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 22px;
+    border-radius: 4px;
+    color: var(--text-dim);
+    cursor: default;
+}
+.nle-tool-icon:hover { background: var(--bg-hover); color: var(--text-main); }
+
+.nle-ruler {
+    display: flex;
+    height: 22px;
+    background: var(--bg-card);
+    border-bottom: var(--effect-border-width, 1px) solid var(--border-main);
+}
+.nle-ruler-tick {
+    position: relative;
+    font-size: 9px;
+    font-family: var(--effect-font-mono, ui-monospace, monospace);
+    color: var(--text-dim);
+    padding-left: 6px;
+    line-height: 22px;
+    border-left: 1px solid var(--border-muted);
+    white-space: nowrap;
+}
+
+.nle-track {
+    display: flex;
+    height: 76px;
+    border-bottom: var(--effect-border-width, 1px) solid var(--border-muted);
+}
+.nle-track--audio { height: 44px; }
+.nle-track-head {
+    width: 112px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px;
+    background: var(--bg-elevated);
+    border-right: var(--effect-border-width, 1px) solid var(--border-main);
+}
+.nle-track-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 26px;
+    height: 22px;
+    padding: 0 5px;
+    font-size: 10px;
+    font-weight: 900;
+    border-radius: 4px;
+    color: var(--text-on-primary);
+}
+.nle-track-badge--video { background: var(--primary); }
+.nle-track-badge--audio { background: var(--accent); }
+.nle-track-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 14px;
+    color: var(--text-dim);
+    cursor: pointer;
+}
+.nle-track-toggle:hover { color: var(--text-main); }
+
+.nle-track-lane {
+    flex: 1;
+    display: flex;
+    align-items: stretch;
+    gap: 0;
+    background-image: repeating-linear-gradient(
+        90deg,
+        var(--bg-app),
+        var(--bg-app) 40px,
+        var(--bg-hover) 40px,
+        var(--bg-hover) 80px
+    );
+    overflow-x: auto;
+    padding: 4px;
+}
+
+.nle-clip {
+    position: relative;
+    width: 150px;
+    flex-shrink: 0;
+    border-radius: 4px;
+    overflow: hidden;
+    border: 1px solid var(--primary);
+    background: var(--bg-elevated);
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+}
+.nle-clip-thumb {
+    position: absolute;
+    inset: 0;
+    background: var(--bg-app);
+}
+.nle-clip-index {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: var(--primary);
+    color: var(--text-on-primary);
+    font-size: 8px;
+    font-weight: 900;
+}
+.nle-clip-label {
+    position: absolute;
+    bottom: 3px;
+    left: 4px;
+    font-size: 9px;
+    font-weight: 700;
+    color: #fff;
+    text-shadow: 0 1px 3px rgba(0,0,0,0.9);
+}
+.nle-clip-actions {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    background: rgba(0, 0, 0, 0.6);
+    opacity: 0;
+    transition: opacity 0.15s;
+}
+.nle-clip:hover .nle-clip-actions { opacity: 1; }
+.nle-clip-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.15);
+    color: #fff;
+    font-size: 9px;
+    font-weight: 900;
+    cursor: pointer;
+}
+.nle-clip-btn:hover:not(:disabled) { background: var(--primary); color: var(--text-on-primary); }
+.nle-clip-btn:disabled { opacity: 0.3; cursor: not-allowed; }
+.nle-clip-btn--danger:hover { background: #e33 !important; color: #fff !important; }
+
+.nle-audio-lane {
+    display: flex;
+    align-items: center;
+    padding: 0 10px;
+    width: 100%;
+}
+
+.nle-tl-footer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    background: var(--bg-card);
+    border-top: var(--effect-border-width, 1px) solid var(--border-main);
+    flex-shrink: 0;
+}
+
+/* â”€â”€ Scrollbars â”€â”€ */
+.nle-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+.nle-scroll::-webkit-scrollbar-track { background: transparent; }
+.nle-scroll::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+.nle-scroll::-webkit-scrollbar-thumb:hover { background: var(--text-dim); }
 </style>
+

@@ -37,7 +37,7 @@ def _create_discussion(manager: LollmsDataManager, discussion_id: str,
     from lollms_client.lollms_discussion import LollmsDiscussion
 
     return LollmsDiscussion(
-        lollms_client=None,
+        lollmsClient=None,
         db_manager=manager,
         discussion_id=str(discussion_id),
         auto_create_db=True,

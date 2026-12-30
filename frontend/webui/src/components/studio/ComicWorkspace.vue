@@ -1,4 +1,4 @@
-
+﻿
 <template>
     <div class="h-full flex flex-col min-h-0 overflow-hidden">
         <!-- No project selected -->
@@ -233,6 +233,9 @@
                         <span class="text-[10px] font-bold">Export</span>
                     </button>
                 </div>
+                <button @click="companionOpen = !companionOpen" class="btn btn-secondary btn-xs h-7 flex items-center gap-1" title="Open the Comic Companion">
+                    <span class="text-[10px] font-bold">Companion</span>
+                </button>
             </div>
 
             <div class="grow overflow-y-auto custom-scrollbar p-4">
@@ -490,6 +493,15 @@
             </div>
         </div>
 
+        <!-- Unified Studio Companion -->
+        <StudioCompanionOverlay
+            :open="companionOpen"
+            profile="comic"
+            :discussion-id="activeProjectId"
+            :project-title="book?.title || ''"
+            @update:open="companionOpen = $event"
+        />
+
         <!-- Build Book modal -->
         <div v-if="buildBookOpen" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" @click.self="buildBookOpen = false">
             <div class="w-full max-w-md p-5 space-y-4 bg-white dark:bg-gray-900 rounded-2xl shadow-2xl border border-gray-200 dark:border-gray-700">
@@ -530,6 +542,7 @@ import { useImageStore } from '../../stores/images';
 import { useUiStore } from '../../stores/ui';
 import apiClient from '../../services/api';
 import AuthenticatedImage from '../ui/AuthenticatedImage.vue';
+import StudioCompanionOverlay from './StudioCompanionOverlay.vue';
 import IconSparkles from '../../assets/icons/IconSparkles.vue';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 import IconArrowDownTray from '../../assets/icons/IconArrowDownTray.vue';
@@ -569,6 +582,7 @@ const comicStyleOpen = ref(false);
 
 // Build-book modal state.
 const buildBookOpen = ref(false);
+const companionOpen = ref(false);
 const buildingBook = ref(false);
 const buildIncludeCovers = ref(true);
 const bookFormats = [

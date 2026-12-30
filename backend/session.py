@@ -42,7 +42,8 @@ from backend.config import (
     DATASTORES_DIR_NAME,
     VOICES_DIR_NAME,
     IMAGES_DIR_NAME,
-    NOTEBOOK_ASSETS_DIR_NAME
+    NOTEBOOK_ASSETS_DIR_NAME,
+    FLOW_ARTEFACTS_DIR_NAME,
 )
 from backend.settings import settings
 from backend.security import create_access_token
@@ -2368,6 +2369,13 @@ def get_datastore_db_path(owner_username: str, datastore_id: str) -> Path:
 
 def get_user_notebook_assets_path(username: str, notebook_id: str) -> Path:
     path = get_user_data_root(username) / NOTEBOOK_ASSETS_DIR_NAME / secure_filename(notebook_id)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_user_flow_artefacts_path(username: str) -> Path:
+    """Root folder holding every Flow Studio artefact for the user (disk space)."""
+    path = get_user_data_root(username) / FLOW_ARTEFACTS_DIR_NAME
     path.mkdir(parents=True, exist_ok=True)
     return path
 

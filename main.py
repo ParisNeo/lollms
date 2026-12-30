@@ -1106,6 +1106,9 @@ for _router in (
 ):
     app.include_router(_router)
 
+from backend.routers.studio_companion import router as studio_companion_router
+app.include_router(studio_companion_router)
+
 
 # --------------------------------------------------------------------------- #
 # Direct generation endpoint

@@ -3061,6 +3061,19 @@ def build_llm_generation_router(router: APIRouter):
                 # doctrine below still keeps the app presentable.
                 trace_exception(_design_err)
 
+        # --- UNIFIED STUDIO COMPANION MISSION ---
+        # Every studio project (voice / image / comic / personality, and apps below)
+        # runs a companion whose mission differs per studio. The UI is shared; the
+        # mission is the differentiator, so it is injected every turn so the model
+        # always works towards the studio's concrete objective.
+        try:
+            from backend.studio_companion import mission_for_discussion
+            _studio_mission = mission_for_discussion(discussion_obj)
+            if _studio_mission:
+                preamble_parts.append("## STUDIO COMPANION MISSION\n" + _studio_mission)
+        except Exception as _mission_err:
+            trace_exception(_mission_err)
+
         # --- APPS STUDIO: APP ICON GUIDANCE ---
         # The icon is part of the shipped product (studio card, sidebar, published
         # menu). Nudge the model to produce one, steering the format by TTI

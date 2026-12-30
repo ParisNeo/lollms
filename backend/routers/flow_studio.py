@@ -4,10 +4,11 @@ import io
 import json
 import re
 import traceback
+import uuid
 import zipfile
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -462,6 +463,81 @@ def create_flow(
     db.refresh(new_flow)
     return new_flow
 
+# --- Artefacts (persisted on the current user's disk space) ---
+# NOTE: these routes are registered BEFORE ``GET /{flow_id}`` so the literal
+# ``/artefacts`` segment is not captured by the flow-id path parameter.
+
+def _artefact_store_for(current_user: UserAuthDetails):
+    from backend.flow_artefacts import FlowArtefactStore
+
+    return FlowArtefactStore(current_user.username)
+
+
+@router.get("/artefacts")
+def list_all_user_flow_artefacts(
+    flow_id: Optional[str] = None,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """List the user's flow artefacts (optionally scoped to one flow)."""
+    store = _artefact_store_for(current_user)
+    return {"artefacts": store.list_artefacts(flow_id)}
+
+
+@router.get("/artefacts/{artefact_id}")
+def download_flow_artefact(
+    artefact_id: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Serve a stored flow artefact as a download (owner-scoped by construction)."""
+    store = _artefact_store_for(current_user)
+    try:
+        item, path = store.resolve(artefact_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Artefact not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    mime = item.get("mime") or "application/octet-stream"
+    filename = item.get("name") or "artefact"
+    ext = item.get("ext") or "bin"
+    return FileResponse(
+        path,
+        media_type=mime,
+        filename=f"{filename}.{ext}",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.delete("/artefacts/{artefact_id}")
+def delete_flow_artefact(
+    artefact_id: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+):
+    """Delete one artefact file from the user's disk space."""
+    store = _artefact_store_for(current_user)
+    try:
+        store.delete(artefact_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Artefact not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"message": "Artefact deleted"}
+
+
+@router.get("/{flow_id}/artefacts")
+def list_flow_artefacts(
+    flow_id: str,
+    current_user: UserAuthDetails = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """List artefacts captured by past runs of a specific flow (owner-only)."""
+    flow = db.query(DBFlow).filter(DBFlow.id == flow_id, DBFlow.owner_user_id == current_user.id).first()
+    if not flow:
+        raise HTTPException(status_code=404, detail="Flow not found")
+    store = _artefact_store_for(current_user)
+    return {"artefacts": store.list_artefacts(flow_id)}
+
+
 @router.get("/{flow_id}", response_model=FlowPublic)
 def get_flow(
     flow_id: str,
@@ -504,6 +580,8 @@ def delete_flow(
     db.commit()
     return {"message": "Flow deleted"}
 
+
+
 def _execute_flow_task(task: Task, username: str, flow_id: str, graph_data: dict, inputs: dict = None):
     """Run a flow in a background task, streaming node events to the task log."""
     # Work on a copy so the persisted flow document is never mutated by a run.
@@ -532,14 +610,20 @@ def _execute_flow_task(task: Task, username: str, flow_id: str, graph_data: dict
         elif kind == "log":
             task.log(event.get("message", ""), level=event.get("level", "INFO"))
 
-    engine = FlowEngine(username, on_event=forward_event)
+    run_id = uuid.uuid4().hex
+    engine = FlowEngine(username, on_event=forward_event, flow_id=flow_id, run_id=run_id)
     task.log("Starting flow execution...")
     task.set_progress(5)
     try:
         results = engine.execute_graph(graph)
         task.set_progress(100)
-        task.log("Flow execution completed.")
-        return results
+        task.log(f"Flow execution completed. {len(engine.artefacts)} artefact(s) saved.")
+        return {
+            "flow_id": flow_id,
+            "run_id": engine.run_id,
+            "results": results,
+            "artefacts": engine.artefacts,
+        }
     except Exception as e:
         task.log(f"Execution failed: {str(e)}", level="ERROR")
         raise

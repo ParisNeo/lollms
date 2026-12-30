@@ -723,8 +723,12 @@ async def create_voice_project(
     # here so the companion settings panel shows them on from the start; the
     # generator also force-enables them per turn (see generation/llm.py).
     try:
+        # Seed via the shared studio-companion registry (DRY) then force the
+        # voice-specific audio capabilities on top of the profile defaults.
+        from backend.studio_companion import seed_studio_companion
         from backend.routers.apps_studio_templates import read_companion, write_companion
 
+        seed_studio_companion(discussion, "voice")
         seed = read_companion(discussion)
         seed_caps = dict(seed.get("capabilities") or {})
         seed_caps.update({key: True for key in VOICE_COMPANION_AUDIO_CAPABILITIES})

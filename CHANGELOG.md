@@ -45,6 +45,10 @@ All notable changes to the LoLLMs Platform will be documented in this file.
 
 - feat(notebook): add tab support and extend creation schema
 
+## [2026-12-30 14:43]
+
+- feat: add artefacts node category and enhance flow/voice studio features
+
 ## [2026-12-30 00:57]
 
 - chore(discussion-manager): add Optional to typing imports

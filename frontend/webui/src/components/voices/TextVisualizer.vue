@@ -653,6 +653,100 @@ function formatTimestamp(seconds) {
     return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
 }
 
+/**
+ * Transcribe ANY audio file living in the project workspace with timestamps.
+ *
+ * Workspace files are separate artefacts (uploaded wav/mp3/m4a/ogg/webm/…), not
+ * necessarily the project's source audio. We download the selected artefact as
+ * a Blob, run the same async STT job pipeline the record/upload flow uses
+ * (`voicesStore.transcribeJob({ mode: 'timestamps' })`), then persist the timed
+ * transcript + segments as sibling artefacts named after the audio file so the
+ * project can reference them (e.g. `<basename>.transcript.md`). The returned
+ * promise resolves with the transcript artefact title so the file panel can
+ * immediately open the result.
+ */
+async function handleWorkspaceAudioTranscribe({ title, resolve } = {}) {
+    const discussionId = vizDiscussionId.value;
+    const finish = (payload) => { if (typeof resolve === 'function') resolve(payload); };
+    if (!discussionId || !title) return finish(null);
+    const lang = vizLanguage.value === 'auto' ? null : vizLanguage.value;
+    try {
+        uiStore.addNotification(`Transcribing "${title}" with timestamps…`, 'info', 2500);
+        const encoded = encodeURIComponent(title);
+        const response = await apiClient.get(
+            `/api/discussions/${discussionId}/artefacts/${encoded}/download`,
+            { responseType: 'blob' }
+        );
+        const blob = response.data;
+        if (!blob || !blob.size) {
+            uiStore.addNotification('The selected file is empty or could not be downloaded.', 'warning');
+            return finish(null);
+        }
+        const result = await voicesStore.transcribeJob(blob, {
+            mode: 'timestamps',
+            language: lang,
+        });
+        const resultSegments = Array.isArray(result?.segments) ? result.segments : [];
+        const text = (result?.text || resultSegments.map(s => (s.text || '').trim()).filter(Boolean).join('\n') || '').trim();
+        if (!text && !resultSegments.length) {
+            uiStore.addNotification('Transcription returned no text for this audio file.', 'warning');
+            return finish(null);
+        }
+
+        // Derive sibling artefact names from the audio file basename so a project
+        // holding several audio files keeps each transcript/segments pair distinct.
+        const base = title.replace(/\.[A-Za-z0-9]+$/, '');
+        const transcriptTitle = title === sourceAudioAssetName.value
+            ? TRANSCRIPT_ASSET_NAME
+            : `${base}.transcript.md`;
+        const segmentsTitle = title === sourceAudioAssetName.value
+            ? SEGMENTS_ASSET_NAME
+            : `${base}.segments.json`;
+
+        const normalizedSegments = resultSegments.map(seg => ({
+            start: Number(seg.start) || 0,
+            end: seg.end != null ? Number(seg.end) : null,
+            text: (seg.text || '').trim(),
+        }));
+        const block = normalizedSegments.length
+            ? normalizedSegments.map((seg, i) => {
+                const start = (Number(seg.start) || 0).toFixed(3);
+                const end = seg.end != null ? (Number(seg.end) || 0).toFixed(3) : '?';
+                return `${i + 1}. [${start}s to ${end}s] ${seg.text}`;
+            }).join('\n')
+            : text;
+
+        const segmentsJson = normalizedSegments.length ? JSON.stringify(normalizedSegments) : null;
+        // registerMemoArtefacts persists BOTH the transcript and (when present)
+        // the timed-segments JSON as real versioned artefacts in one call.
+        await voicesStore.registerMemoArtefacts(discussionId, {
+            transcript: `# Timed Transcript — ${title}\n\n${block}`,
+            transcriptTitle,
+            audioBlob: null,
+            audioTitle: null,
+            segmentsJson,
+            segmentsTitle: segmentsJson ? segmentsTitle : null,
+        });
+
+        if (typeof discussionsStore.fetchArtefacts === 'function') {
+            try { await discussionsStore.fetchArtefacts(discussionId); } catch (_) { /* noop */ }
+        }
+        uiStore.addNotification(
+            `Transcription complete — ${normalizedSegments.length || 1} segment(s) saved.`,
+            'success'
+        );
+        return finish({ transcriptTitle, segmentsTitle, segments: normalizedSegments.length });
+    } catch (e) {
+        console.error('Workspace audio transcription failed:', e);
+        const detail = e?.response?.data?.detail;
+        uiStore.addNotification(
+            typeof detail === 'string' && detail ? detail : 'Could not transcribe the audio file.',
+            'error'
+        );
+        return finish(null);
+    }
+}
+
 function buildTimedTranscriptBlock() {
     if (sourceMode.value === 'text') {
         return manualText.value.trim();
@@ -1053,7 +1147,8 @@ watch(() => previewArtefact.value?.updated_at, () => {
                             :files="allProjectArtefacts"
                             @download-bundle="downloadBundle"
                             @play-html="playHtmlFromWorkspace"
-                        />
+                            @transcribe-audio="handleWorkspaceAudioTranscribe"
+                        /></
                         <!-- Visualizer player modal (Play + Export video) -->
                         <div
                             v-if="playerOpen"

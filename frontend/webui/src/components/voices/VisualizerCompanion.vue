@@ -41,7 +41,7 @@
         <slot :name="`tab-${activeTab}`" />
       </div>
 
-      <!-- Messages -->
+      <!-- Messages (rendered with the SAME pipeline as the main discussion) -->
       <div
         v-show="activeTab === 'chat'"
         ref="scrollEl"
@@ -58,7 +58,7 @@
           class="group"
         >
           <!-- User message -->
-          <div v-if="msg.role === 'user'" class="flex justify-end">
+          <div v-if="isUserMessage(msg)" class="flex justify-end">
             <div class="max-w-[85%] space-y-1.5">
               <div v-if="messageImages(msg).length" class="flex flex-wrap gap-1.5 justify-end">
                 <img
@@ -70,103 +70,133 @@
                   @click="openMessageImage(msg, idx)"
                 >
               </div>
-              <div class="rounded-2xl px-3 py-2 text-sm whitespace-pre-wrap break-words bg-indigo-600 text-white">{{ msg.content }}</div>
-              <div class="flex justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                <button class="companion-action" title="Copy" @click="copyMessage(msg)"><IconCopy class="w-3 h-3" /></button>
-                <button class="companion-action" title="Edit" @click="startEditing(msg)"><IconPencil class="w-3 h-3" /></button>
-                <button class="companion-action" title="Delete" @click="deleteMessage(msg)"><IconTrash class="w-3 h-3" /></button>
+
+              <div
+                v-if="editingId === msg.id"
+                class="rounded-2xl border border-gray-300 dark:border-gray-700 p-2 bg-gray-50 dark:bg-gray-950 space-y-2"
+              >
+                <textarea v-model="editDraft" rows="4" class="w-full bg-transparent text-sm resize-y focus:outline-none"></textarea>
+                <div class="flex justify-end gap-2">
+                  <button class="btn btn-secondary btn-xs" @click="cancelEditing">Cancel</button>
+                  <button class="btn btn-primary btn-xs" :disabled="savingEdit" @click="saveEdit(msg)">Save</button>
+                </div>
               </div>
+              <template v-else>
+                <div
+                  v-if="!hasRenderableContent(msg)"
+                  class="rounded-2xl px-3 py-2 text-sm whitespace-pre-wrap break-words bg-indigo-600 text-white"
+                >{{ msg.content }}</div>
+                <MessageContentRenderer
+                  v-else
+                  :content="stringContent(msg)"
+                  :thoughts="thoughtsFor(msg)"
+                  :sources="msg.sources || []"
+                  :forms="msg.forms || []"
+                  :events="msg.events || []"
+                  :inline-widgets="msg.inline_widgets || []"
+                  :is-streaming="!!msg.isStreaming"
+                  :is-user="true"
+                  :has-images="messageImages(msg).length > 0"
+                  :message-id="msg.id"
+                  :discussion-id="discussionId"
+                  :metadata="msg.metadata || {}"
+                  @regenerate="handleTagRegeneration(msg, $event)"
+                  @citation-click="handleCitationClick(msg, $event)"
+                />
+                <div class="flex justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <button class="companion-action" title="Copy" @click="copyMessage(msg)"><IconCopy class="w-3 h-3" /></button>
+                  <button class="companion-action" title="Edit" @click="startEditing(msg)"><IconPencil class="w-3 h-3" /></button>
+                  <button class="companion-action" title="Delete" @click="deleteMessage(msg)"><IconTrash class="w-3 h-3" /></button>
+                </div>
+              </template>
             </div>
           </div>
 
           <!-- Assistant message -->
           <div v-else class="space-y-2">
-            <div
-              v-if="editingId === msg.id"
-              class="rounded-xl border border-gray-300 dark:border-gray-700 p-2 bg-gray-50 dark:bg-gray-950 space-y-2"
-            >
-              <textarea v-model="editDraft" rows="5" class="w-full bg-transparent text-sm resize-y focus:outline-none"></textarea>
-              <div class="flex justify-end gap-2">
-                <button class="btn btn-secondary btn-xs" @click="cancelEditing">Cancel</button>
-                <button class="btn btn-primary btn-xs" :disabled="savingEdit" @click="saveEdit(msg)">Save</button>
-              </div>
+            <!-- Generation-level failure banner (stream/transport error) -->
+            <details v-if="generationErrorFor(msg)" class="companion-error-block" open>
+              <summary class="companion-error-summary">
+                <IconError class="w-4 h-4 shrink-0" />
+                <span class="companion-error-title">
+                  {{ generationErrorFor(msg).message || 'Generation failed' }}
+                </span>
+                <span class="companion-error-badge">ERROR</span>
+              </summary>
+              <pre class="companion-error-details">{{ generationErrorFor(msg).details || generationErrorFor(msg).message }}</pre>
+            </details>
+
+            <!-- Main renderer: identical parsing of <processing>, artefacts,
+                 tools, thoughts, forms, images, widgets, citations … -->
+            <MessageContentRenderer
+              :content="stringContent(msg)"
+              :thoughts="thoughtsFor(msg)"
+              :sources="msg.sources || []"
+              :forms="msg.forms || []"
+              :events="msg.events || []"
+              :inline-widgets="msg.inline_widgets || []"
+              :is-streaming="!!msg.isStreaming"
+              :is-user="false"
+              :has-images="messageImages(msg).length > 0"
+              :message-id="msg.id"
+              :discussion-id="discussionId"
+              :metadata="msg.metadata || {}"
+              @regenerate="handleTagRegeneration(msg, $event)"
+              @citation-click="handleCitationClick(msg, $event)"
+            />
+
+            <!-- Inline images attached to the message -->
+            <div v-if="messageImages(msg).length" class="flex flex-wrap gap-1.5">
+              <img
+                v-for="(img, idx) in messageImages(msg)"
+                :key="idx"
+                :src="img.url"
+                :alt="img.alt || 'generated image'"
+                class="w-20 h-20 object-cover rounded-lg border border-gray-200 dark:border-gray-700 cursor-pointer"
+                @click="openMessageImage(msg, idx)"
+              >
             </div>
 
-            <template v-else>
-              <div
-                v-for="(part, pIdx) in partsFor(msg)"
-                :key="`${msg.id}-p-${pIdx}`"
-                class="text-sm"
+            <!-- Sources -->
+            <div v-if="sourcesFor(msg).length" class="flex flex-wrap gap-1.5">
+              <a
+                v-for="(source, sIdx) in sourcesFor(msg)"
+                :key="`${msg.id}-s-${sIdx}`"
+                :href="sourceHref(source)"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-800 text-[10px] text-gray-600 dark:text-gray-300 hover:bg-indigo-50 dark:hover:bg-indigo-900/30"
               >
-                <!-- Prose -->
-                <template v-if="part.kind === 'text'">
-                  <div class="prose prose-sm dark:prose-invert max-w-none break-words" v-html="part.html"></div>
-                </template>
+                <IconGlobeAlt class="w-3 h-3" />
+                <span class="truncate max-w-[180px]">{{ source.title || source.url || source.name || 'source' }}</span>
+              </a>
+            </div>
 
-                <!-- Thinking -->
-                <details v-else-if="part.kind === 'thinking'" class="rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50">
-                  <summary class="cursor-pointer px-3 py-2 text-[11px] font-bold uppercase tracking-wider text-gray-500">
-                    Thinking<span v-if="part.preview"> — {{ part.preview }}</span>
-                  </summary>
-                  <pre class="px-3 pb-3 text-[11px] whitespace-pre-wrap text-gray-600 dark:text-gray-400">{{ part.body }}</pre>
-                </details>
+            <!-- Warm-up / activity indicator: mirrors the main discussion exactly
+                 (lollms_client MSG_TYPE_WARMUP narration + tool/artefact phases). -->
+            <WaitingIndicator
+              v-if="showWaitingFor(msg)"
+              :detail="waitingActivityFor(msg).detail"
+              :phase="waitingActivityFor(msg).phase || ''"
+              :progress="typeof waitingActivityFor(msg).progress === 'number' ? waitingActivityFor(msg).progress : null"
+              :stage="waitingActivityFor(msg).stage || ''"
+              :completed-stages="typeof waitingActivityFor(msg).completedStages === 'number' ? waitingActivityFor(msg).completedStages : 0"
+              :server-elapsed="typeof waitingActivityFor(msg).elapsedS === 'number' ? waitingActivityFor(msg).elapsedS : null"
+            />
 
-                <!-- Round divider -->
-                <div v-else-if="part.kind === 'round'" class="flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-gray-400">
-                  <span class="h-px flex-1 bg-gray-200 dark:bg-gray-700"></span>
-                  {{ part.label }}
-                  <span class="h-px flex-1 bg-gray-200 dark:bg-gray-700"></span>
-                </div>
-
-                <!-- Processing / Action blocks -->
-                <details
-                  v-else
-                  class="rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50"
-                  :open="!part.closed"
-                >
-                  <summary class="cursor-pointer px-3 py-2 text-[11px] font-bold uppercase tracking-wider flex items-center gap-2" :class="toneClass(part.tone)">
-                    <ArtefactOpGlyph v-if="part.tone === 'artifact'" :kind="part.meta || part.label" class="w-3.5 h-3.5" />
-                    <span class="truncate">{{ part.label }}</span>
-                    <span v-if="part.meta" class="text-gray-400 font-mono normal-case">· {{ part.meta }}</span>
-                    <span v-if="part.status" class="ml-auto text-[9px] font-mono uppercase" :class="part.status === 'error' ? 'text-red-500' : 'text-emerald-600'">{{ part.status }}</span>
-                  </summary>
-                  <pre v-if="part.body" class="px-3 pb-3 text-[11px] whitespace-pre-wrap text-gray-600 dark:text-gray-400">{{ part.body }}</pre>
-                </details>
-              </div>
-
-              <!-- Sources -->
-              <div v-if="sourcesFor(msg).length" class="flex flex-wrap gap-1.5">
-                <a
-                  v-for="(source, sIdx) in sourcesFor(msg)"
-                  :key="`${msg.id}-s-${sIdx}`"
-                  :href="sourceHref(source)"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-800 text-[10px] text-gray-600 dark:text-gray-300 hover:bg-indigo-50 dark:hover:bg-indigo-900/30"
-                >
-                  <IconGlobeAlt class="w-3 h-3" />
-                  <span class="truncate max-w-[180px]">{{ source.title || source.url || source.name || 'source' }}</span>
-                </a>
-              </div>
-
-              <!-- Waiting indicator while streaming with nothing yet -->
-              <WaitingIndicator
-                v-if="msg.isStreaming && !partsFor(msg).length"
-                :detail="''"
-                :phase="''"
-              />
-
-              <!-- Actions -->
-              <div class="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                <button class="companion-action" title="Copy" @click="copyMessage(msg)"><IconCopy class="w-3 h-3" /></button>
-                <button class="companion-action" title="Regenerate" @click="regenerateFrom(msg)"><IconArrowPath class="w-3 h-3" /></button>
-                <button class="companion-action" title="Delete" @click="deleteMessage(msg)"><IconTrash class="w-3 h-3" /></button>
-              </div>
-            </template>
+            <!-- Actions -->
+            <div class="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+              <button class="companion-action" title="Copy" @click="copyMessage(msg)"><IconCopy class="w-3 h-3" /></button>
+              <button class="companion-action" title="Regenerate" @click="regenerateFrom(msg)"><IconArrowPath class="w-3 h-3" /></button>
+              <button class="companion-action" title="Delete" @click="deleteMessage(msg)"><IconTrash class="w-3 h-3" /></button>
+            </div>
           </div>
         </div>
 
-        <div v-if="generationInProgress" class="text-xs text-gray-400 animate-pulse flex items-center gap-2">
+        <!-- Global in-progress note (subdued): the per-message WaitingIndicator
+             now narrates the live activity, so this only shows when no specific
+             message is streaming yet (e.g. request just accepted). -->
+        <div v-if="generationInProgress && !hasStreamingMessage" class="text-xs text-gray-400 animate-pulse flex items-center gap-2">
           <IconAnimateSpin class="w-3.5 h-3.5 animate-spin" />
           Companion is working…
         </div>
@@ -252,13 +282,11 @@ import { storeToRefs } from 'pinia';
 import { useDiscussionsStore } from '../../stores/discussions';
 import { useUiStore } from '../../stores/ui';
 
-import { parseCompanionContent } from '../../services/companionContentParser';
-import { parsedMarkdown } from '../../services/markdownParser';
 import { buildContextParts } from '../../services/contextStatusParts';
 
+import MessageContentRenderer from '../ui/MessageContentRenderer/MessageContentRenderer.vue';
 import CompanionAttachMenu from '../studio/CompanionAttachMenu.vue';
 import WaitingIndicator from '../chat/WaitingIndicator.vue';
-import ArtefactOpGlyph from '../chat/ArtefactOpGlyph.vue';
 
 import IconXMark from '../../assets/icons/IconXMark.vue';
 import IconCopy from '../../assets/icons/IconCopy.vue';
@@ -267,7 +295,7 @@ import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconArrowPath from '../../assets/icons/IconArrowPath.vue';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 import IconGlobeAlt from '../../assets/icons/IconGlobeAlt.vue';
-import IconChatBubbleLeftRight from '../../assets/icons/IconChatBubbleLeftRight.vue';
+import IconError from '../../assets/icons/IconError.vue';
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -301,47 +329,51 @@ const editDraft = ref('');
 const savingEdit = ref(false);
 
 const canSend = computed(() => (draft.value.trim().length > 0 || stagedImages.value.length > 0) && !!props.discussionId);
+const hasStreamingMessage = computed(() =>
+    (messages.value || []).some(m => m && m.isStreaming)
+);
 
-// --- Message parsing (same pipeline as the Apps Studio companion) ---
-const partsCache = new Map();
-function partsFor(message) {
-    const key = message?.id || '';
-    const rawContent = message?.content;
-    let content;
-    if (typeof rawContent === 'string') content = rawContent;
-    else if (rawContent == null) content = '';
-    else if (Array.isArray(rawContent)) {
-        content = rawContent.map(part => (typeof part === 'string' ? part : (part && typeof part.text === 'string' ? part.text : ''))).join('');
-    } else if (typeof rawContent === 'object') {
-        content = typeof rawContent.text === 'string' ? rawContent.text : JSON.stringify(rawContent);
-    } else content = String(rawContent);
+// --- Content helpers (identical semantics to the main discussion) ---
+function isUserMessage(msg) {
+    return msg?.sender_type === 'user' || msg?.role === 'user';
+}
 
-    const cached = partsCache.get(key);
-    if (cached && cached.content === content) return cached.parts;
-    const parts = parseCompanionContent(content).map(part =>
-        part.kind === 'text' ? { ...part, html: parsedMarkdown(part.text) } : part
-    );
-    partsCache.set(key, { content, parts });
-    return parts;
+function stringContent(msg) {
+    const rawContent = msg?.content;
+    if (typeof rawContent === 'string') return rawContent;
+    if (rawContent == null) return '';
+    if (Array.isArray(rawContent)) {
+        return rawContent
+            .map(part => (typeof part === 'string' ? part : (part && typeof part.text === 'string' ? part.text : '')))
+            .join('');
+    }
+    if (typeof rawContent === 'object') {
+        return typeof rawContent.text === 'string' ? rawContent.text : JSON.stringify(rawContent);
+    }
+    return String(rawContent);
+}
+
+function hasRenderableContent(msg) {
+    const c = stringContent(msg);
+    return c.trim().length > 0 || thoughtsFor(msg).length > 0 || !!msg.thoughts;
+}
+
+function thoughtsFor(msg) {
+    const t = msg?.thoughts ?? msg?.metadata?.thoughts ?? msg?.metadata?.reasoning_content ?? '';
+    return typeof t === 'string' ? t : String(t || '');
 }
 
 function sourcesFor(message) {
-    const sources = message?.sources || message?.metadata?.sources || [];
-    return (Array.isArray(sources) ? sources : []).filter(s => s && typeof s === 'object');
+    let raw = message?.sources || message?.metadata?.sources;
+    if ((!raw || !raw.length) && Array.isArray(message?.events)) {
+        const srcEvt = message.events.find(e => e && e.type === 'sources');
+        if (srcEvt && Array.isArray(srcEvt.content)) raw = srcEvt.content;
+    }
+    return (Array.isArray(raw) ? raw : []).filter(s => s && typeof s === 'object');
 }
 
 function sourceHref(source) {
-    return source.url || source.href || '#';
-}
-
-function toneClass(tone) {
-    switch (tone) {
-        case 'artifact': return 'text-emerald-600 dark:text-emerald-400';
-        case 'tool': return 'text-amber-600 dark:text-amber-400';
-        case 'thinking': return 'text-violet-600 dark:text-violet-400';
-        case 'image': return 'text-pink-600 dark:text-pink-400';
-        default: return 'text-gray-500 dark:text-gray-400';
-    }
+    return source.url || source.href || source.source || '#';
 }
 
 function messageImages(msg) {
@@ -355,6 +387,101 @@ function openMessageImage(msg, index) {
     if (images[index] && typeof uiStore.openModal === 'function') {
         uiStore.openModal('imageViewer', { images, index });
     }
+}
+
+function generationErrorFor(msg) {
+    const meta = msg?.metadata || {};
+    return meta.generation_error || meta.generationError || null;
+}
+
+// ── Warm-up / activity derivation (parity with MessageBubble.vue) ──────────
+// Live warm-up narration (lollms_client MSG_TYPE_WARMUP) wins: it says exactly
+// what preparation stage is running and carries an optional progress hint,
+// stage pips and the server's turn clock. Falls back to tool/step/artefact
+// events so a running tool still reads correctly.
+const PHASE_BY_STAGE = {
+    memory: 'warmup', rag: 'search', web_search: 'search',
+    context: 'step', tools: 'tool', prompt: 'step',
+    compression: 'step', model: 'warmup',
+};
+
+function waitingActivityFor(msg) {
+    if (!msg) return { phase: '', detail: '', progress: null, stage: '', completedStages: 0, elapsedS: null };
+    const liveActivity = msg.activity;
+    if (liveActivity && typeof liveActivity === 'object') {
+        const stageKey = String(liveActivity.stage || '').toLowerCase();
+        return {
+            phase: liveActivity.phase || PHASE_BY_STAGE[stageKey] || 'warmup',
+            detail: liveActivity.detail || '',
+            progress: typeof liveActivity.progress === 'number' ? liveActivity.progress : null,
+            stage: liveActivity.stage || '',
+            completedStages: typeof liveActivity.completedStages === 'number' ? liveActivity.completedStages : 0,
+            elapsedS: typeof liveActivity.elapsedS === 'number' ? liveActivity.elapsedS : null,
+        };
+    }
+    const events = Array.isArray(msg.events) ? msg.events : [];
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+        const evt = events[i];
+        const type = String(evt?.type || '').toLowerCase();
+        if (!type) continue;
+        if (type === 'step_end' || type === 'tool_output') continue;
+        if (type === 'tool_call') {
+            const name = evt?.tool_name || evt?.name || '';
+            return { phase: 'tool', detail: name ? `Executing tool: ${name}` : 'Executing a tool…', progress: null, stage: '', completedStages: 0, elapsedS: null };
+        }
+        if (type === 'search') return { phase: 'search', detail: 'Searching the web…', progress: null, stage: '', completedStages: 0, elapsedS: null };
+        if (type === 'code_exec') return { phase: 'code', detail: 'Running code…', progress: null, stage: '', completedStages: 0, elapsedS: null };
+        if (type === 'step_start') {
+            const name = evt?.summary || evt?.name || '';
+            return { phase: 'step', detail: name ? `Working: ${name}` : 'Working on the next step…', progress: null, stage: '', completedStages: 0, elapsedS: null };
+        }
+        if (type.includes('artefact') || type.includes('document') || type.includes('file')) {
+            const kind = String(evt?.artefact_op?.kind ?? evt?.artefactOp?.kind ?? evt?.op?.kind ?? evt?.kind ?? '').toLowerCase();
+            const title = evt?.artefact_title || evt?.title || evt?.tool_name || '';
+            const suffix = title ? `: ${title}` : '';
+            if (kind.includes('patch') || kind.includes('edit') || kind.includes('update')) {
+                return { phase: 'patch', detail: `Patching artefact${suffix}`, progress: null, stage: '', completedStages: 0, elapsedS: null };
+            }
+            if (kind.includes('rewrite') || kind.includes('replace')) {
+                return { phase: 'rewrite', detail: `Rewriting artefact${suffix}`, progress: null, stage: '', completedStages: 0, elapsedS: null };
+            }
+            return { phase: 'build', detail: `Writing artefact${suffix}`, progress: null, stage: '', completedStages: 0, elapsedS: null };
+        }
+    }
+    return { phase: '', detail: '', progress: null, stage: '', completedStages: 0, elapsedS: null };
+}
+
+// Mirror MessageBubble's "has real user-readable prose" gate: scaffolding tags
+// (<processing>, tool calls, comments, code fences …) do not dismiss the
+// indicator; only actual prose does.
+function hasAnswerContent(msg) {
+    const raw = stringContent(msg);
+    if (!raw) return false;
+    const stripped = raw
+        .replace(/<processing\b[^>]*>[\s\S]*?<\/processing>/gi, '')
+        .replace(/<processing\b[^>]*>[\s\S]*$/i, '')
+        .replace(/<\/?processing\b[^>]*>/gi, '')
+        .replace(/<lollms_(?:working|building)\b[^>]*>/gi, '')
+        .replace(/<lollms_form\b[^>]*>[\s\S]*?<\/lollms_form>/gi, '')
+        .replace(/<lollms_inline\b[^>]*>[\s\S]*?<\/lollms_inline>/gi, '')
+        .replace(/<lollms_widget\b[^>]*\/?>/gi, '')
+        .replace(/<tool_call\b[^>]*>[\s\S]*?<\/tool_call>/gi, '')
+        .replace(/<tool_call\b[^>]*>[\s\S]*$/i, '')
+        .replace(/<round\b[^>]*>[\s\S]*?<\/round>/gi, '')
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<\/?(?:note|skill|annotate|generate_image|edit_image|schedule_task)\b[^>]*>/gi, '')
+        .replace(/\[!\]\(\s*[^)\s]+\s*\)/g, '')
+        .trim();
+    return stripped.length > 0;
+}
+
+function showWaitingFor(msg) {
+    if (!msg || !msg.isStreaming) return false;
+    if (messageImages(msg).length > 0) return false;
+    if (hasAnswerContent(msg)) return false;
+    if (thoughtsFor(msg).trim().length > 0) return false;
+    return true;
 }
 
 // --- Context telemetry bar (same server contract as the Apps companion) ---
@@ -377,7 +504,6 @@ const contextParts = computed(() =>
         colorClass: part.color,
     }))
 );
-
 
 async function refreshContextStatus(discussionId = null) {
     const id = discussionId || props.discussionId;
@@ -435,7 +561,7 @@ function handleComposerPaste(event) {
 // --- Message actions ---
 function startEditing(message) {
     editingId.value = message.id;
-    editDraft.value = String(message.content || '');
+    editDraft.value = stringContent(message);
 }
 
 function cancelEditing() {
@@ -475,14 +601,41 @@ async function deleteMessage(message) {
 async function regenerateFrom(message) {
     if (!message?.id || generationInProgress.value) return;
     try {
-        await discussionsStore.sendMessage({ regenerate_message_id: message.id });
+        if (typeof discussionsStore.initiateBranch === 'function') {
+            await discussionsStore.initiateBranch(message);
+        } else {
+            await discussionsStore.sendMessage({ regenerate_message_id: message.id });
+        }
     } catch (_) {
         uiStore.addNotification('Could not regenerate the response.', 'error');
     }
 }
 
+function handleTagRegeneration(msg, part) {
+    if (generationInProgress.value) return;
+    if (typeof discussionsStore.triggerTagGeneration === 'function') {
+        discussionsStore.triggerTagGeneration({
+            messageId: msg.id,
+            tagContent: part?.prompt,
+            tagType: part?.mode,
+            rawTag: part?.raw,
+        });
+    }
+}
+
+function handleCitationClick(msg, index) {
+    const sources = sourcesFor(msg);
+    const numeric = Number(index);
+    const target = sources.find(s => Number(s.index) === numeric)
+        || (Number.isFinite(numeric) && numeric > 0 ? sources[numeric - 1] : null);
+    if (target) {
+        const href = sourceHref(target);
+        if (href && href !== '#') window.open(href, '_blank', 'noopener,noreferrer');
+    }
+}
+
 async function copyMessage(message) {
-    const text = String(message?.content || '');
+    const text = stringContent(message);
     if (!text) return;
     try {
         await navigator.clipboard.writeText(text);
@@ -572,4 +725,66 @@ watch(generationInProgress, (running) => { if (!running) refreshContextStatus();
 }
 .custom-scrollbar::-webkit-scrollbar { width: 4px; }
 .custom-scrollbar::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
+
+/* Generation-level failure block (mirrors MessageBubble) */
+.companion-error-block {
+  border-radius: 10px;
+  border: 1px solid #fca5a5;
+  border-left: 4px solid #ef4444;
+  background: #fef2f2;
+  overflow: hidden;
+}
+:global(.dark) .companion-error-block {
+  border-color: rgba(239,68,68,0.45);
+  border-left-color: #ef4444;
+  background: rgba(239,68,68,0.10);
+}
+.companion-error-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #b91c1c;
+  user-select: none;
+}
+:global(.dark) .companion-error-summary { color: #fca5a5; }
+.companion-error-summary::-webkit-details-marker { display: none; }
+.companion-error-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.companion-error-badge {
+  flex-shrink: 0;
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #ef4444;
+  color: #fff;
+}
+.companion-error-details {
+  margin: 0;
+  padding: 8px 10px 10px;
+  font-family: ui-monospace, 'SF Mono', Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.55;
+  color: #991b1b;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow: auto;
+  border-top: 1px solid #fca5a5;
+}
+:global(.dark) .companion-error-details {
+  color: #fca5a5;
+  border-top-color: rgba(239,68,68,0.45);
+}
 </style>

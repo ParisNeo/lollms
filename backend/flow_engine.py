@@ -86,11 +86,33 @@ class NodeContext:
     exposed here as a small, auditable helper.
     """
 
-    def __init__(self, engine: "FlowEngine", owner: str):
+    def __init__(self, engine: "FlowEngine", owner: str, node_id: str = "", node_label: str = ""):
         self.engine = engine
         self.lollms_client = engine.lollms_client
         self.owner_username = owner
+        self.node_id = node_id
+        self.node_label = node_label
         self._temp_files: List[str] = []
+
+    # --- Artefacts ----------------------------------------------------------
+    def save_artefact(self, name: str, value: Any, kind: str = "", mime: str = "") -> Dict[str, Any]:
+        """Persist an artefact on the user's disk space and return its metadata.
+
+        Nodes can call this to explicitly materialise an output (text, JSON,
+        an image/audio/video data URL, or raw bytes). The engine also
+        auto-captures output slots, so calling it is optional — useful when a
+        node builds a named file (e.g. a markdown report) that the pipeline
+        does not otherwise expose.
+        """
+        return self.engine.save_node_artefact(
+            node_id=self.node_id,
+            node_label=self.node_label,
+            name=name,
+            value=value,
+            kind=kind,
+            mime=mime,
+            source="node_explicit",
+        )
 
     # --- Model access -------------------------------------------------------
     def get_client(self, model_name=None):
@@ -174,6 +196,13 @@ class NodeContext:
         except (ValueError, TypeError):
             return {}
 
+    def dump_json(self, value: Any) -> str:
+        """Serialise a value to pretty-printed JSON (never raises)."""
+        try:
+            return json.dumps(value, indent=2, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return json.dumps(str(value), ensure_ascii=False)
+
     def regex_find(self, pattern: str, text: str) -> List[str]:
         """Return all regex matches (tuples flattened to space-joined strings)."""
         if not pattern or not text:
@@ -251,22 +280,121 @@ class FlowEngine:
     such as task-backed runs can stream a live timeline to the UI.
     """
 
-    def __init__(self, username: str, on_event: Optional[Callable[[Dict[str, Any]], None]] = None):
+    def __init__(
+        self,
+        username: str,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        flow_id: str = "",
+        run_id: str = "",
+    ):
         self.username = username
         self.node_instances = {}
         self.results = {}
+        self.artefacts: List[Dict[str, Any]] = []
+        self.flow_id = str(flow_id or "")
+        self.run_id = str(run_id or "")
         self.db_session_factory = db_session_module.SessionLocal
         self._lollms_client = None
         self._is_admin = False
         self.on_event = on_event
+        # Lazy — only instantiated once a flow id is known (artefacts belong to a run).
+        self._artefact_store = None
 
         db = self.db_session_factory()
         try:
-            u = db.query(DBUser).filter(DBUser.username == username).first()
-            if u:
-                self._is_admin = u.is_admin
+            user = db.query(DBUser).filter(DBUser.username == username).first()
+            if user:
+                self._is_admin = user.is_admin
         finally:
             db.close()
+
+    @property
+    def artefact_store(self):
+        """The per-user artefact store, or None when no flow id was supplied."""
+        if self._artefact_store is None and self.flow_id:
+            from backend.flow_artefacts import FlowArtefactStore
+
+            self._artefact_store = FlowArtefactStore(self.username)
+        return self._artefact_store
+
+    def save_node_artefact(
+        self,
+        *,
+        node_id: str,
+        node_label: str,
+        name: str,
+        value: Any,
+        kind: str = "",
+        mime: str = "",
+        source: str = "node_output",
+    ) -> Dict[str, Any]:
+        """Materialise one artefact on the user's disk and record its metadata.
+
+        Returns the artefact metadata (empty dict when nothing was stored, e.g.
+        empty value or no store available).
+        """
+        store = self.artefact_store
+        if store is None or value is None or value == "":
+            return {}
+
+        resolved_kind = kind
+        if not resolved_kind:
+            from backend.flow_artefacts import kind_for_output
+
+            resolved_kind = kind_for_output(name, value, "")
+
+        common = dict(
+            flow_id=self.flow_id,
+            run_id=self.run_id,
+            node_id=node_id,
+            node_label=node_label,
+            name=name,
+            source=source,
+        )
+        try:
+            if resolved_kind in ("image", "audio", "video") and isinstance(value, str) and value.startswith("data:"):
+                artefact = store.save_data_url(data_url=value, kind=resolved_kind, **common)
+            elif isinstance(value, (bytes, bytearray)):
+                artefact = store.save_bytes(raw=bytes(value), kind=resolved_kind, mime=mime, **common)
+            elif isinstance(value, (dict, list)):
+                artefact = store.save_json(value=value, **common)
+            else:
+                artefact = store.save_text(text=str(value), kind=resolved_kind, mime=mime, **common)
+        except Exception:
+            logger.exception("FlowEngine: failed to store artefact '%s' for flow %s", name, self.flow_id)
+            return {}
+
+        if artefact:
+            self.artefacts.append(artefact)
+            self._emit({"type": "artefact_saved", "artefact": artefact})
+        return artefact or {}
+
+    def _capture_node_outputs(self, node_id: str, node_label: str, node_type: str, result: Any) -> None:
+        """Auto-persist each meaningful output slot of a finished node."""
+        if not self.artefact_store or not isinstance(result, dict):
+            return
+
+        # Look up output type hints from the node definition (best-effort).
+        hints: Dict[str, str] = {}
+        lookup = getattr(self, "_output_type_hints", None)
+        if isinstance(lookup, dict):
+            hints = lookup.get(node_type, {}) or {}
+
+        from backend.flow_artefacts import is_capturable_output, kind_for_output
+
+        base_name = node_label or node_id or node_type or "output"
+        for key, value in result.items():
+            if not is_capturable_output(key, value, hints.get(key, "")):
+                continue
+            kind = kind_for_output(key, value, hints.get(key, ""))
+            self.save_node_artefact(
+                node_id=node_id,
+                node_label=node_label,
+                name=f"{base_name} - {key}",
+                value=value,
+                kind=kind,
+                source="node_output",
+            )
 
     # --- Events -------------------------------------------------------------
     def _emit(self, event: Dict[str, Any]) -> None:
@@ -322,6 +450,29 @@ class FlowEngine:
                 )
                 pipmaster.install(req)
 
+    def _load_output_type_hints(self, nodes: List[Dict[str, Any]]) -> Dict[str, Dict[str, str]]:
+        """Map node type -> {output name: declared type} from the DB definitions."""
+        node_types = {n.get("type") for n in nodes if n.get("type")}
+        if not node_types:
+            return {}
+
+        hints: Dict[str, Dict[str, str]] = {}
+        db = self.db_session_factory()
+        try:
+            for node_def in db.query(FlowNodeDefinition).filter(
+                FlowNodeDefinition.name.in_(list(node_types))
+            ).all():
+                mapping: Dict[str, str] = {}
+                for slot in (node_def.outputs or []):
+                    if isinstance(slot, dict) and slot.get("name"):
+                        mapping[str(slot["name"])] = str(slot.get("type") or "")
+                hints[node_def.name] = mapping
+        except Exception:
+            logger.debug("FlowEngine: could not load output type hints", exc_info=True)
+        finally:
+            db.close()
+        return hints
+
     def _build_exec_globals(self) -> Dict[str, Any]:
         """Return a fresh, locked-down globals dict for exec().
 
@@ -364,6 +515,7 @@ class FlowEngine:
 
         node_label = node_in_graph.get("label") or node_in_graph.get("type") or node_id
         self._emit({"type": "node_start", "node_id": node_id, "label": node_label})
+        node_type = node_in_graph.get("type") or ""
 
         db = self.db_session_factory()
         context: Optional[NodeContext] = None
@@ -411,7 +563,7 @@ class FlowEngine:
             if not NodeClass:
                 raise ValueError(f"Class '{node_def.class_name}' not found in node code.")
 
-            context = NodeContext(self, self.username)
+            context = NodeContext(self, self.username, node_id=node_id, node_label=node_label)
             instance = NodeClass()
             combined_inputs = {**(node_in_graph.get("data") or {}), **(inputs or {})}
 
@@ -435,6 +587,7 @@ class FlowEngine:
                 if context:
                     context.cleanup()
 
+            self._capture_node_outputs(node_id, node_label, node_type, result)
             self._emit({"type": "node_done", "node_id": node_id, "label": node_label})
             return result
         finally:
@@ -447,6 +600,11 @@ class FlowEngine:
         self.results = {}
         nodes = graph_data.get("nodes", [])
         edges = graph_data.get("edges", [])
+        self._output_type_hints = self._load_output_type_hints(nodes)
+        if self.flow_id and not self.run_id:
+            from datetime import datetime, timezone
+
+            self.run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "_" + __import__("uuid").uuid4().hex[:8]
 
         pending = [n for n in nodes if n.get("id")]
         executed = set()

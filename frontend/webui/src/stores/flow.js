@@ -187,6 +187,40 @@ export const useFlowStore = defineStore('flow', () => {
         currentFlow.value = flow;
     }
 
+    /** Fetch persisted artefacts captured by a flow's past runs. */
+    async function fetchFlowArtefacts(flowId) {
+        try {
+            const response = await apiClient.get(`/api/flows/${flowId}/artefacts`);
+            return response.data?.artefacts || [];
+        } catch (error) {
+            console.error('Failed to fetch flow artefacts', error);
+            return [];
+        }
+    }
+
+    /** Fetch every flow artefact owned by the current user. */
+    async function fetchAllArtefacts() {
+        try {
+            const response = await apiClient.get('/api/flows/artefacts');
+            return response.data?.artefacts || [];
+        } catch (error) {
+            console.error('Failed to fetch all flow artefacts', error);
+            return [];
+        }
+    }
+
+    /** Delete a stored flow artefact from the user's disk space. */
+    async function deleteArtefact(artefactId) {
+        try {
+            await apiClient.delete(`/api/flows/artefacts/${artefactId}`);
+            uiStore.addNotification('Artefact deleted', 'success');
+            return true;
+        } catch (error) {
+            uiStore.addNotification(error.response?.data?.detail || 'Failed to delete artefact', 'error');
+            return false;
+        }
+    }
+
     return {
         flows,
         currentFlow,
@@ -207,5 +241,8 @@ export const useFlowStore = defineStore('flow', () => {
         executeFlow,
         deleteFlow,
         selectFlow,
+        fetchFlowArtefacts,
+        fetchAllArtefacts,
+        deleteArtefact,
     };
 });
