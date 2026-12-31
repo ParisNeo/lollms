@@ -27,6 +27,8 @@ import CompanionAttachMenu from '@/components/studio/CompanionAttachMenu.vue';
 
 import { parseCompanionContent } from '@/services/companionContentParser';
 import { parsedMarkdown } from '@/services/markdownParser';
+import { capabilityGroups } from '@/utils/capabilityRegistry';
+import { companionTabsFor, resolveCompanionProfile } from '@/utils/studioCompanionProfiles';
 
 const props = defineProps({
     scope: { type: String, default: 'personal' },
@@ -48,6 +50,23 @@ const { messages, generationInProgress, currentDiscussionId } = storeToRefs(disc
 const isOpen = ref(false);
 const activeTab = ref('chat');
 
+// Every companion shares the same three tabs: Chat, Settings, <studio extra>.
+const companionProfile = computed(() => resolveCompanionProfile('personality'));
+const tabs = computed(() => companionTabsFor(companionProfile.value));
+const relevantGroups = computed(() => {
+    const ids = new Set(companionProfile.value.capabilityGroups || []);
+    return capabilityGroups.filter((g) => ids.has(g.id));
+});
+const localCaps = ref(new Set(companionProfile.value.defaultCaps || []));
+function isCapOn(key) {
+    return localCaps.value.has(key);
+}
+function toggleCap(cap) {
+    const next = new Set(localCaps.value);
+    if (next.has(cap.key)) next.delete(cap.key); else next.add(cap.key);
+    localCaps.value = next;
+}
+
 // ── Chat ─────────────────────────────────────────────────────────────────────
 const prompt = ref('');
 const isSending = ref(false);
@@ -67,15 +86,44 @@ const canSend = computed(
  */
 const partsCache = new Map();
 
+// Streaming re-parse throttle (same fix as the Apps companion): while a message
+// streams, its content changes on every token — re-running the full markdown
+// pipeline over the whole accumulated text each time is O(n²). Show the last
+// parsed render and re-parse at most once per interval, with a trailing timer.
+const STREAM_PARSE_INTERVAL_MS = 120;
+const streamTick = ref(0);
+const pendingStreamTimers = new Map();
+
+function scheduleStreamReparse(key, delay) {
+    if (pendingStreamTimers.has(key)) return;
+    const timer = setTimeout(() => {
+        pendingStreamTimers.delete(key);
+        streamTick.value += 1;
+    }, Math.max(0, delay));
+    pendingStreamTimers.set(key, timer);
+}
+
 function partsFor(message) {
+    void streamTick.value;
     const key = message?.id || '';
     const content = message?.content || '';
+    const now = Date.now();
     const cached = partsCache.get(key);
+
     if (cached && cached.content === content) return cached.parts;
+
+    if (cached && message?.isStreaming) {
+        const elapsed = now - cached.parsedAt;
+        if (elapsed < STREAM_PARSE_INTERVAL_MS) {
+            scheduleStreamReparse(key, STREAM_PARSE_INTERVAL_MS - elapsed);
+            return cached.parts;
+        }
+    }
+
     const parts = parseCompanionContent(content).map(part =>
         part.kind === 'text' ? { ...part, html: parsedMarkdown(part.text) } : part
     );
-    partsCache.set(key, { content, parts });
+    partsCache.set(key, { content, parts, parsedAt: now });
     return parts;
 }
 
@@ -193,6 +241,8 @@ async function clearConversation() {
     try {
         await discussionsStore.clearDiscussion(currentDiscussionId.value);
         partsCache.clear();
+        pendingStreamTimers.forEach((timer) => clearTimeout(timer));
+        pendingStreamTimers.clear();
         uiStore.addNotification('Conversation cleared.', 'success');
     } catch (e) {
         uiStore.addNotification(
@@ -476,8 +526,71 @@ onUnmounted(() => {
             </div>
         </div>
 
+        <!-- Companion tabs — same three-tab layout as every other companion -->
+        <nav class="flex items-center gap-1 px-3 pt-2 border-b border-border-main shrink-0">
+            <button
+                v-for="tab in tabs"
+                :key="tab.id"
+                type="button"
+                class="px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wider rounded-t-lg transition-colors"
+                :class="activeTab === tab.id
+                    ? 'text-blue-600 border-b-2 border-blue-500'
+                    : 'text-gray-400 hover:text-gray-600 dark:hover:text-gray-300'"
+                @click="activeTab = tab.id"
+            >{{ tab.label }}</button>
+        </nav>
+
+        <!-- Settings tab: capability toggles -->
+        <div
+            v-if="activeTab === 'settings'"
+            class="grow overflow-y-auto custom-scrollbar p-4 space-y-4"
+        >
+            <p class="text-[11px] text-gray-500">
+                Capability groups relevant to {{ companionTitle }}. Toggles apply to this companion.
+            </p>
+            <div v-for="group in relevantGroups" :key="group.id" class="space-y-1.5">
+                <h4 class="text-[10px] font-black uppercase tracking-widest text-gray-400">{{ group.label }}</h4>
+                <label
+                    v-for="cap in group.items"
+                    :key="cap.key"
+                    class="flex items-start gap-2 p-2 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer"
+                >
+                    <input
+                        type="checkbox"
+                        :checked="isCapOn(cap.key)"
+                        @change="toggleCap(cap)"
+                        class="mt-0.5"
+                    />
+                    <span class="text-xs">
+                        <span class="font-semibold text-gray-700 dark:text-gray-200">{{ cap.emoji }} {{ cap.label }}</span>
+                        <span class="block text-[10px] text-gray-400">{{ cap.description }}</span>
+                    </span>
+                </label>
+            </div>
+        </div>
+
+        <!-- Extra tab: studio-specific tools -->
+        <div
+            v-else-if="activeTab === tabs[2]?.id"
+            class="grow overflow-y-auto custom-scrollbar p-4 space-y-3"
+        >
+            <p class="text-[11px] text-gray-500">
+                Studio-specific tools this companion owns beyond generic chat:
+            </p>
+            <ul class="space-y-2">
+                <li
+                    v-for="(tool, i) in companionProfile.extraTools"
+                    :key="i"
+                    class="flex items-start gap-2 text-xs px-3 py-2 rounded-xl bg-gray-50 dark:bg-gray-800"
+                >
+                    <span class="text-blue-600">◆</span>
+                    <span class="text-gray-700 dark:text-gray-200">{{ tool }}</span>
+                </li>
+            </ul>
+        </div>
+
         <!-- Chat -->
-        <div class="grow flex flex-col min-h-0">
+        <div v-show="activeTab === 'chat'" class="grow flex flex-col min-h-0">
             <div ref="chatScroll" class="grow overflow-y-auto p-3 space-y-2 custom-scrollbar">
                 <div v-if="binding" class="flex flex-col items-center justify-center py-10 gap-2 text-gray-400">
                     <IconAnimateSpin class="w-5 h-5 animate-spin" />

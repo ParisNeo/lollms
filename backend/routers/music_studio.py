@@ -21,20 +21,25 @@ import io
 import re
 import mimetypes
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from lollms_client.lollms_ttm_binding import LollmsTTMBindingManager
+from lollms_client.lollms_ttm_binding import LollmsTTMBinding, LollmsTTMBindingManager
 
 from backend.discussion_manager import (
     get_user_discussion,
     get_user_discussions,
     delete_user_discussion,
 )
-from backend.session import get_current_active_user, get_user_data_root, get_user_lollms_client
+from backend.session import (
+    build_lollms_client_from_params,
+    get_current_active_user,
+    get_user_data_root,
+    get_user_lollms_client,
+)
 from ascii_colors import trace_exception
 
 music_studio_router = APIRouter()
@@ -135,41 +140,106 @@ def _safe_track_filename(display_name: str, suffix: str) -> str:
 # --------------------------------------------------------------------------- #
 # TTM binding helpers
 # --------------------------------------------------------------------------- #
-def _create_ttm_binding(binding_name: Optional[str], model_name: Optional[str]):
-    manager = LollmsTTMBindingManager()
-    available = manager.get_available_bindings()
+def _available_ttm_bindings() -> List[str]:
+    """Installed TTM binding names (sub-directories of the TTM binding package)."""
+    try:
+        return list(LollmsTTMBindingManager().get_available_bindings())
+    except Exception as exc:
+        trace_exception(exc)
+        return []
+
+
+def _resolve_ttm_profile(username: str, binding_name: Optional[str],
+                         model_name: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve a (binding alias, model profile name) pair for this user.
+
+    The session layer already resolves the user's active TTM profile (DB
+    default + server defaults). Here we only fold in an explicit project /
+    request override: names may arrive as a bare ``alias`` or ``alias/model``.
+    """
+    alias = (binding_name or "").strip() or None
+    model = (model_name or "").strip() or None
+    if alias and "/" in alias:
+        alias, _, embedded = alias.partition("/")
+        alias = alias.strip() or None
+        if embedded and not model:
+            model = embedded.strip() or None
+    if not alias and model and "/" in model:
+        alias, _, model = model.partition("/")
+        alias = alias.strip() or None
+    return alias, model
+
+
+def _get_ttm_binding(username: str, binding_name: Optional[str], model_name: Optional[str]):
+    """Return the user's TTM binding through the unified LollmsClient profiles.
+
+    Mirrors Voice Studio (``lc.tts``) and Video Studio (``lc.ttv``): the
+    binding is mounted from the two-tier ``ttm_binding_profiles`` /
+    ``ttm_model_profiles`` registry, so connection settings, defaults and
+    per-user overrides come from the shared session builder rather than from
+    an ad-hoc ``LollmsTTMBindingManager`` call.
+    """
+    available = _available_ttm_bindings()
     if not available:
         raise HTTPException(
             status_code=503,
             detail="No Text-To-Music binding is installed on this server.",
         )
-    chosen = binding_name or os.environ.get("MUSIC_STUDIO_DEFAULT_BINDING") or available[0]
-    if chosen not in available:
+    alias, model = _resolve_ttm_profile(username, binding_name, model_name)
+    if alias and alias not in available:
         raise HTTPException(
             status_code=400,
-            detail=f"Unknown TTM binding '{chosen}'. Available: {', '.join(available)}",
+            detail=f"Unknown TTM binding '{alias}'. Available: {', '.join(available)}",
         )
-    ctor_kwargs: Dict[str, Any] = {}
-    if model_name:
-        ctor_kwargs["model_name"] = model_name
     try:
-        return manager.create_binding(chosen, **ctor_kwargs)
+        client = build_lollms_client_from_params(
+            username=username,
+            load_llm=False,
+            load_ttm=True,
+            ttm_binding_alias=alias,
+            ttm_model_name=model,
+        )
+    except HTTPException:
+        raise
     except Exception as exc:
         trace_exception(exc)
         raise HTTPException(status_code=500, detail=f"Failed to start TTM binding: {exc}")
+    ttm = getattr(client, "ttm", None)
+    if ttm is None:
+        raise HTTPException(
+            status_code=503,
+            detail="No Text-To-Music binding is configured for your account.",
+        )
+    return ttm
 
 
 def _binding_capabilities(ttm) -> Dict[str, bool]:
-    caps = {
-        "generate_music": hasattr(ttm, "generate_music"),
-        "generate_song": hasattr(ttm, "generate_song"),
-        "generate_song_from_lyrics": hasattr(ttm, "generate_song_from_lyrics"),
-        "generate_video": hasattr(ttm, "generate_video"),
+    """Report which TTM capabilities a binding *really* implements.
+
+    ``LollmsTTMBinding`` defines default implementations for ``generate_song``,
+    ``generate_song_from_lyrics`` and ``generate_video`` (song variants delegate
+    to ``generate_music``; video raises ``NotImplementedError``), so a plain
+    ``hasattr`` probe reports everything as supported. We compare the bound
+    method with the base class definition to detect genuine overrides.
+    """
+    def overridden(name: str) -> bool:
+        method = getattr(type(ttm), name, None)
+        base = getattr(LollmsTTMBinding, name, None)
+        if method is None or base is None or not callable(method):
+            return False
+        return method is not base
+
+    generate_music = callable(getattr(ttm, "generate_music", None))
+    return {
+        "generate_music": generate_music,
+        # The base song helpers delegate to generate_music, so they remain
+        # usable whenever instrumental generation is available.
+        "generate_song": generate_music and (
+            overridden("generate_song") or callable(getattr(ttm, "generate_music", None))
+        ),
+        "generate_song_from_lyrics": generate_music,
+        "generate_video": overridden("generate_video"),
     }
-    for name in list(caps):
-        if caps[name] and not callable(getattr(ttm, name, None)):
-            caps[name] = False
-    return caps
 
 
 def _persist_generated_audio(
@@ -312,101 +382,71 @@ def _presets_as_list(binding) -> List[Dict[str, Any]]:
     return result
 
 
-def _enrich_bindings(manager) -> List[Dict[str, Any]]:
-    """Normalise manager.get_available_bindings() into UI-friendly dicts.
+def _capabilities_for_class(binding_cls: Any) -> Dict[str, bool]:
+    """Capability map for a binding *class* (no instantiation)."""
+    def overridden(name: str) -> bool:
+        method = getattr(binding_cls, name, None)
+        base = getattr(LollmsTTMBinding, name, None)
+        return method is not None and base is not None and callable(method) and method is not base
 
-    The manager may return plain names or dicts; the WebUI needs a stable
-    {name, generate_video, capabilities} shape so it can feature-detect.
-    """
-    try:
-        raw = manager.get_available_bindings()
-    except Exception as exc:
-        trace_exception(exc)
-        return []
-
-    enriched: List[Dict[str, Any]] = []
-    for entry in raw:
-        name = entry.get("name") if isinstance(entry, dict) else str(entry)
-        if not name:
-            continue
-        info: Dict[str, Any] = {"name": name, "generate_video": False, "capabilities": {}}
-        if isinstance(entry, dict):
-            info.update({k: v for k, v in entry.items() if k != "name"})
-        try:
-            binding = manager.create_binding(name)
-            supports_video = hasattr(binding, "generate_video") and not getattr(
-                binding, "generate_video", None
-            ) is None and getattr(type(binding), "generate_video", None) is not getattr(
-                object, "generate_video", None
-            )
-            info["generate_video"] = bool(supports_video)
-            info["capabilities"] = getattr(binding, "capabilities", {}) or {}
-        except Exception:
-            pass
-        enriched.append(info)
-    return enriched
-
-
-@router.get("/bindings")
-def _normalize_binding_entry(manager: Any, entry: Any) -> Dict[str, Any]:
-    """Turn a binding listing entry (string name or dict) into the flat shape the
-    WebUI store consumes: {name, models[], generate_video, capabilities{}}."""
-    if isinstance(entry, str):
-        name = entry
-        raw: Dict[str, Any] = {}
-    elif isinstance(entry, dict):
-        name = entry.get("name") or entry.get("binding_name") or ""
-        raw = entry
-    else:
-        name = getattr(entry, "name", "") or ""
-        raw = {}
-    models: List[str] = list(raw.get("models") or [])
-    generate_video = bool(raw.get("generate_video") or raw.get("supports_video"))
-    capabilities: Dict[str, Any] = dict(raw.get("capabilities") or {})
-    # Best-effort enrichment: read capability flags straight from the binding's
-    # description.yaml-driven attributes without instantiating heavy backends.
-    if name and (not models or "generate_video" not in capabilities):
-        try:
-            binding = manager.create_binding(name)
-            if not models:
-                for attr in ("models", "available_models", "model_list"):
-                    value = getattr(binding, attr, None)
-                    if isinstance(value, (list, tuple)) and value:
-                        models = [str(m) for m in value]
-                        break
-            if getattr(binding, "generate_video", None) is not None:
-                generate_video = bool(getattr(binding, "generate_video"))
-            capabilities.setdefault("video", generate_video)
-            if hasattr(binding, "capabilities") and isinstance(binding.capabilities, dict):
-                capabilities.update(binding.capabilities)
-        except Exception:
-            capabilities.setdefault("video", generate_video)
-    capabilities.setdefault("video", generate_video)
+    generate_music = callable(getattr(binding_cls, "generate_music", None))
     return {
-        "name": name,
-        "models": models,
-        "generate_video": generate_video,
-        "capabilities": capabilities,
+        "generate_music": generate_music,
+        "generate_song": generate_music,
+        "generate_song_from_lyrics": generate_music,
+        "generate_video": overridden("generate_video"),
     }
+
+
+def _catalog_binding_entry(manager: LollmsTTMBindingManager, name: str) -> Dict[str, Any]:
+    """Describe one installed binding for the WebUI binding picker.
+
+    Reads the class (``description.yaml``-driven attributes) rather than
+    instantiating the binding, so listing bindings never spawns an engine.
+    """
+    info: Dict[str, Any] = {
+        "name": name,
+        "models": [],
+        "generate_video": False,
+        "capabilities": {},
+    }
+    try:
+        manager._load_binding(name)  # resolves target class into available_bindings
+    except Exception:
+        pass
+    binding_cls = manager.available_bindings.get(name)
+    if binding_cls is None:
+        return info
+    caps = _capabilities_for_class(binding_cls)
+    info["generate_video"] = caps["generate_video"]
+    # `video` mirrors `generate_video` — the WebUI store feature-detects via
+    # `capabilities.video` as well as the top-level flag.
+    info["capabilities"] = {
+        **{k: bool(v) for k, v in caps.items()},
+        "video": caps["generate_video"],
+    }
+    models = getattr(binding_cls, "models", None)
+    if isinstance(models, (list, tuple)):
+        info["models"] = [str(m) for m in models]
+    return info
 
 
 @router.get("/bindings")
 def list_ttm_bindings(current_user=Depends(get_current_active_user)):
+    """List installed TTM bindings + the user's active profile default."""
     manager = LollmsTTMBindingManager()
-    try:
-        raw_bindings = manager.list_bindings()
-    except Exception as exc:
-        trace_exception(exc)
-        raw_bindings = []
-    bindings = [_normalize_binding_entry(manager, entry) for entry in raw_bindings]
+    bindings = [_catalog_binding_entry(manager, name) for name in _available_ttm_bindings()]
     names = [b["name"] for b in bindings if b.get("name")]
-    default = os.environ.get("MUSIC_STUDIO_DEFAULT_BINDING") or (names[0] if names else "")
+    default = os.environ.get("MUSIC_STUDIO_DEFAULT_BINDING") or (
+        getattr(current_user, "ttm_binding_model_name", "") or ""
+    ).split("/")[0]
+    if default not in names:
+        default = names[0] if names else ""
     default_model = os.environ.get("MUSIC_STUDIO_DEFAULT_MODEL", "")
     if not default_model:
-        for b in bindings:
-            if b["name"] == default and b.get("models"):
-                default_model = b["models"][0]
-                break
+        user_ttm = getattr(current_user, "ttm_binding_model_name", "") or ""
+        if "/" in user_ttm and user_ttm.split("/", 1)[0] == default:
+            default_model = user_ttm.split("/", 1)[1]
     return {
         "bindings": bindings,
         "default": default,
@@ -415,35 +455,46 @@ def list_ttm_bindings(current_user=Depends(get_current_active_user)):
     }
 @router.get("/presets")
 def list_presets(current_user=Depends(get_current_active_user)):
-    """Return the presets of the configured default binding, if available."""
-    default = os.environ.get("MUSIC_STUDIO_DEFAULT_BINDING")
+    """Return the presets of the configured default binding, if available.
+
+    Reads the class-level ``presets`` mapping (no engine instantiation): the
+    presets are declared in the binding's description/presets module and are
+    static per binding.
+    """
     manager = LollmsTTMBindingManager()
-    try:
-        bindings = manager.get_available_bindings()
-    except Exception:
-        bindings = []
-    raw_names = [b if isinstance(b, str) else getattr(b, "name", str(b)) for b in bindings]
-    name = default or (raw_names[0] if raw_names else "")
+    names = _available_ttm_bindings()
+    default = os.environ.get("MUSIC_STUDIO_DEFAULT_BINDING")
+    if not default:
+        default = (getattr(current_user, "ttm_binding_model_name", "") or "").split("/")[0]
+    name = default if default in names else (names[0] if names else "")
+
     preset_list: List[Dict[str, Any]] = []
     if name:
+        raw_presets: Any = None
         try:
-            binding = manager.create_binding(name)
-            raw_presets = getattr(binding, "presets", {}) or {}
-            if isinstance(raw_presets, dict):
-                for key, cfg in raw_presets.items():
-                    item = {"id": key, "name": key}
-                    if isinstance(cfg, dict):
-                        item.update(cfg)
-                    preset_list.append(item)
-            elif isinstance(raw_presets, list):
-                for idx, cfg in enumerate(raw_presets):
-                    if isinstance(cfg, dict):
-                        item = dict(cfg)
-                        item.setdefault("id", cfg.get("name", f"preset_{idx}"))
-                        item.setdefault("name", item["id"])
-                        preset_list.append(item)
+            manager._load_binding(name)
+            binding_cls = manager.available_bindings.get(name)
+            raw_presets = getattr(binding_cls, "presets", None) if binding_cls else None
+            if not raw_presets and binding_cls:
+                # Presets may be registered on the instance by the constructor
+                # (cheap for preset-only bindings); fall back to instantiation.
+                binding = manager.create_binding(name)
+                raw_presets = getattr(binding, "presets", None) if binding else None
         except Exception:
-            preset_list = []
+            raw_presets = None
+        if isinstance(raw_presets, dict):
+            for key, cfg in raw_presets.items():
+                item = {"id": key, "name": key}
+                if isinstance(cfg, dict):
+                    item.update(cfg)
+                preset_list.append(item)
+        elif isinstance(raw_presets, list):
+            for idx, cfg in enumerate(raw_presets):
+                if isinstance(cfg, dict):
+                    item = dict(cfg)
+                    item.setdefault("id", cfg.get("name", f"preset_{idx}"))
+                    item.setdefault("name", item["id"])
+                    preset_list.append(item)
     return {"binding": name, "presets": preset_list}
 
 
@@ -615,7 +666,7 @@ def generate(
 
     binding_name = payload.binding_name or settings.get("binding_name") or None
     model_name = payload.model_name or settings.get("model_name") or None
-    ttm = _create_ttm_binding(binding_name, model_name)
+    ttm = _get_ttm_binding(username, binding_name, model_name)
     caps = _binding_capabilities(ttm)
 
     duration = payload.duration or settings.get("duration") or 30
@@ -628,21 +679,27 @@ def generate(
                     status_code=400,
                     detail="The active TTM binding cannot generate full songs with vocals.",
                 )
-            description = payload.description or payload.prompt or settings.get("style_prompt")
-            result = ttm.generate_song(
-                description=description,
-                lyrics=payload.lyrics or settings.get("lyrics") or "",
-                duration=duration,
+            prompt = (
+                payload.description or payload.prompt or settings.get("style_prompt")
+                or display_title
             )
+            lyrics = payload.lyrics or settings.get("lyrics") or ""
+            # LollmsTTMBinding.generate_song(prompt, **kwargs) — the prompt is
+            # the musical/style description; lyrics travel as a kwarg.
+            result = ttm.generate_song(prompt=prompt, lyrics=lyrics, duration=duration)
         elif payload.mode == "song_from_lyrics":
             if not caps["generate_song_from_lyrics"]:
                 raise HTTPException(
                     status_code=400,
                     detail="The active TTM binding cannot infer a song from lyrics.",
                 )
-            result = ttm.generate_song_from_lyrics(
-                lyrics=payload.lyrics or settings.get("lyrics") or "",
+            prompt = (
+                payload.description or payload.prompt or settings.get("style_prompt")
+                or display_title
             )
+            lyrics = payload.lyrics or settings.get("lyrics") or ""
+            # generate_song_from_lyrics(prompt, lyrics, **kwargs) requires BOTH.
+            result = ttm.generate_song_from_lyrics(prompt=prompt, lyrics=lyrics)
         else:
             if not caps["generate_music"]:
                 raise HTTPException(
@@ -684,7 +741,7 @@ def generate_video(
     settings = _read_settings(discussion)
     binding_name = payload.binding_name or settings.get("binding_name") or None
     model_name = payload.model_name or settings.get("model_name") or None
-    ttm = _create_ttm_binding(binding_name, model_name)
+    ttm = _get_ttm_binding(current_user.username, binding_name, model_name)
     caps = _binding_capabilities(ttm)
     if not caps["generate_video"]:
         raise HTTPException(

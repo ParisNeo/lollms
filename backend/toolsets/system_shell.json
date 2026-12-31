@@ -1,0 +1,21 @@
+
+{
+  "library": "system_shell",
+  "description": "Shell command execution with autonomy gating.",
+  "fields": [
+    {
+      "name": "autonomy_level",
+      "type": "str",
+      "default": "safe",
+      "required": false,
+      "description": "Command authorization mode: strict (always ask), safe (ask for risky commands), full_access (never ask)."
+    },
+    {
+      "name": "authorized_folders",
+      "type": "str",
+      "default": "",
+      "required": false,
+      "description": "Extra folders the sandbox may touch, one path per line (outside the default workspace)."
+    }
+  ]
+}

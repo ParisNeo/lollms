@@ -347,11 +347,27 @@ def _run_generation_task(
     def _frame_b64(path: Path) -> str:
         return base64.b64encode(path.read_bytes()).decode("ascii")
 
+    def _ttv_overrides(name: str) -> bool:
+        """True when the binding class really implements ``name``.
+
+        The base ``LollmsTTVBinding`` always defines ``generate_video``,
+        ``generate_video_first_and_last_frame`` and ``supports_first_last_frame``
+        (with stub bodies), so a hasattr probe would report every binding as
+        capable. Comparing against the base class method avoids that.
+        """
+        try:
+            from lollms_client.lollms_ttv_binding import LollmsTTVBinding
+        except Exception:
+            return callable(getattr(lc.ttv, name, None))
+        method = getattr(type(lc.ttv), name, None)
+        base = getattr(LollmsTTVBinding, name, None)
+        return method is not None and base is not None and callable(method) and method is not base
+
     try:
         if source_type == "i2v":
             if not first_path or not first_path.exists():
                 raise Exception("First-frame image is missing — upload one before rendering.")
-            if not hasattr(lc.ttv, "generate_video") or not callable(lc.ttv.generate_video):
+            if not _ttv_overrides("generate_video"):
                 raise Exception("Binding does not expose `generate_video`.")
             raw = lc.ttv.generate_video(
                 prompt=prompt,
@@ -363,15 +379,15 @@ def _run_generation_task(
         elif source_type == "flf":
             if not first_path or not last_path or not first_path.exists() or not last_path.exists():
                 raise Exception("Both first and last frame images are required for FLF generation.")
-            if not hasattr(lc.ttv, "generate_video_first_and_last_frame") or not callable(
-                lc.ttv.generate_video_first_and_last_frame
-            ):
+            if not _ttv_overrides("generate_video_first_and_last_frame"):
                 raise Exception(
                     f"The active TTV binding '{ttv_alias}' does not support first+last-frame "
                     "interpolation. Switch the project to T2V or I2V mode, or configure a "
                     "binding that exposes generate_video_first_and_last_frame()."
                 )
-            if hasattr(lc.ttv, "supports_first_last_frame") and callable(lc.ttv.supports_first_last_frame):
+            if _ttv_overrides("supports_first_last_frame") and callable(
+                getattr(lc.ttv, "supports_first_last_frame", None)
+            ):
                 if not lc.ttv.supports_first_last_frame():
                     raise Exception(
                         "The active TTV binding does not advertise first-last-frame support."

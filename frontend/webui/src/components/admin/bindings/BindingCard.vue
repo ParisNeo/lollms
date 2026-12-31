@@ -760,6 +760,15 @@ function openAndSelectTab(tab) {
                                         >
                                             <option v-for="opt in p.options" :key="opt" :value="opt">{{ opt }}</option>
                                         </select>
+                                        <!-- Secret / password -->
+                                        <input
+                                            v-else-if="p.type === 'password' || p.is_secret"
+                                            type="password"
+                                            v-model="commandParams[cmd.name][p.name]"
+                                            class="input-field text-xs"
+                                            autocomplete="off"
+                                            :placeholder="p.default != null ? String(p.default) : ''"
+                                        />
                                         <!-- Free text -->
                                         <input
                                             v-else

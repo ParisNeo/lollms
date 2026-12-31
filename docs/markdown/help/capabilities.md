@@ -75,4 +75,5 @@ Locked/forced switches render with a badge and a tooltip ("Locked by administrat
 
 - **[The chat](/help?topic=the-chat)** — where the composer switches live
 - **[Apps Studio](/help?topic=apps-studio-guide)** — companion capabilities
+- **[Toolset configuration](/help?topic=toolset-configuration)** — how toolsets are configured (autonomy, folders, credentials)
 - **[Administrator guide](/help?topic=admin-specific-help)** — settings policy and user defaults

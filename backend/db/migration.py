@@ -1019,6 +1019,17 @@ def run_schema_migrations_and_bootstrap(connection, inspector):
                     print(f"WARNING: Failed to add column {col_name} to users table: {e}")
                     connection.rollback()
 
+        # --- Per-user LCP toolset configuration (plain values + secret refs) ---
+        if 'toolset_configs' not in user_columns_db:
+            try:
+                connection.execute(text("ALTER TABLE users ADD COLUMN toolset_configs JSON"))
+                connection.commit()
+                user_columns_db.append('toolset_configs')
+                print("INFO: Added 'toolset_configs' column to 'users' table.")
+            except Exception as e:
+                print(f"WARNING: Failed to add 'toolset_configs' column to users table: {e}")
+                connection.rollback()
+
         new_user_cols_defs = {
             "is_active": "BOOLEAN DEFAULT 1 NOT NULL", "created_at": "DATETIME", 
             "last_activity_at": "DATETIME", "activation_token": "VARCHAR",

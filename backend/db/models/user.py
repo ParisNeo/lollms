@@ -175,6 +175,10 @@ class User(Base):
     google_calendar_enabled = Column(Boolean, default=False, nullable=False, server_default='0')
     google_gmail_enabled = Column(Boolean, default=False, nullable=False, server_default='0')
     mcp_access_info = Column(JSON, nullable=True)
+    # Per-user LCP toolset configuration: {library: {"fields": {...},
+    # "secret_refs": {...}}}. Credential *values* never live here — only the
+    # tenant-vault secret key (see backend/toolset_config.py).
+    toolset_configs = Column(JSON, nullable=True)
 
     # ──────────────────────────────────────────────────────────────────────
     # Token quota (per-user rate limiting on input/output token consumption).

@@ -307,8 +307,7 @@ const props = defineProps({
     type: Array,
     default: () => [
       { id: 'chat', label: 'Chat' },
-      { id: 'build', label: 'Build' },
-      { id: 'preview', label: 'Preview' },
+      { id: 'settings', label: 'Settings' },
       { id: 'material', label: 'Material' },
     ],
   },

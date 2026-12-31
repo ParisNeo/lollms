@@ -375,7 +375,11 @@ def _export_audio_task(task: Task, username: str, title: str, text: str):
         task.set_progress(30)
         task.log("Communicating with TTS Engine... (This may take several minutes for large files)")
 
-        audio_bytes = lc.tts.generate_audio(clean_text)
+        # Shared TTS capability layer so the model family / kwarg filtering
+        # match the Voice Studio and discussion TTS paths.
+        from backend.generation import tts_engine
+
+        audio_bytes = tts_engine.synthesize(lc.tts, clean_text)["audio_bytes"]
 
         task.set_progress(90)
         task.log("Generation complete. Saving file...")

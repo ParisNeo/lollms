@@ -414,20 +414,29 @@ def _generate_message_audio_task(task: Task, username: str, discussion_id: str, 
         task.log(f"Synthesizing in language '{language_to_use}'" + (f" with custom voice." if voice_path else "."))
 
         def _call_tts():
-            kwargs = {"language": language_to_use}
+            # Route through the shared TTS capability layer: a custom voice
+            # PATH is a clone reference (``reference_audio``), NOT a preset
+            # ``voice`` id — the audio.cpp-style bindings reject a path in
+            # ``voice``. The layer also defaults the model family and filters
+            # kwargs against the binding signature (no TypeError retry ladder).
+            from backend.generation import tts_engine
+
             if voice_path:
-                kwargs["voice"] = voice_path
-            if model_name:
-                kwargs["model"] = model_name
-            try:
-                return lc.tts.generate_audio(text=clean_text, **kwargs)
-            except TypeError:
-                # Engine does not accept one or more kwargs: retry with the
-                # most essential subset so a strict binding still works.
-                try:
-                    return lc.tts.generate_audio(text=clean_text, language=language_to_use)
-                except TypeError:
-                    return lc.tts.generate_audio(clean_text)
+                result = tts_engine.synthesize(
+                    lc.tts,
+                    clean_text,
+                    model=model_name,
+                    reference_audio=voice_path,
+                    language=language_to_use,
+                )
+            else:
+                result = tts_engine.synthesize(
+                    lc.tts,
+                    clean_text,
+                    model=model_name,
+                    language=language_to_use,
+                )
+            return result["audio_bytes"]
 
         audio_bytes = _call_tts()
 

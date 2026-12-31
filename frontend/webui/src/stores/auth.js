@@ -441,6 +441,15 @@ export const useAuthStore = defineStore('auth', () => {
                     }));
                     break;
                 }
+                case 'visualizer_video_export_request': {
+                    // The Voice Studio companion asked to record the visualizer
+                    // into a video (export_visualizer_video tool); the visualizer
+                    // workspace records the live stage and uploads the WebM.
+                    window.dispatchEvent(new CustomEvent('lollms:visualizer-video-export', {
+                        detail: data.data || {},
+                    }));
+                    break;
+                }
                 case 'task_input':
                     getTasksStore().then(s => s.handleTaskInput(data.data));
                     break;

@@ -178,6 +178,19 @@ class SecretsBindingPublicAdmin(SecretsBindingCreate):
     id: int
     model_aliases: Optional[Dict[str, Any]] = None
 
+
+class SecretsProfileAliasUpdate(BaseModel):
+    """Free-form payload for a secret-binding profile (a named MCP secret matrix).
+
+    Unlike model profiles, the secret profile dict is not a typed engine model
+    record: it is an arbitrary mapping (``backend_hint``, ``mcp_matrix``,
+    ``extra``, ...). ``alias`` therefore stays an untyped dict so the admin
+    editor can round-trip whatever the secret backend declares.
+    """
+    original_model_name: str
+    new_model_name: Optional[str] = None
+    alias: Dict[str, Any] = Field(default_factory=dict)
+
 class ModelAlias(BaseModel):
     model_config = ConfigDict(extra="allow")
     model_name: Optional[str] = None

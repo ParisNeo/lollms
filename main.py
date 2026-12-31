@@ -1108,6 +1108,10 @@ for _router in (
 
 from backend.routers.studio_companion import router as studio_companion_router
 app.include_router(studio_companion_router)
+from backend.routers.toolsets import toolsets_router
+app.include_router(toolsets_router)
+from backend.routers.voices_studio_video import video_export_router
+app.include_router(video_export_router)
 
 
 # --------------------------------------------------------------------------- #

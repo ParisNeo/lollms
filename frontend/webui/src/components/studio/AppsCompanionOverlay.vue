@@ -162,36 +162,71 @@ const canSend = computed(
  */
 const partsCache = new Map();
 
-function partsFor(message) {
-    const key = message?.id || '';
+// Streaming re-parse throttle. While a message is streaming, its content grows
+// on EVERY token — re-running the full markdown pipeline (fence/math/table
+// protection, sanitisation…) over the whole accumulated text each time is O(n²)
+// and makes the companion feel sluggish next to the main chat. We keep showing
+// the last parsed render and re-parse at most once per interval (with a
+// trailing timer so the final text always lands).
+const STREAM_PARSE_INTERVAL_MS = 120;
+const streamTick = ref(0);
+const pendingStreamTimers = new Map();
+
+function scheduleStreamReparse(key, delay) {
+    if (pendingStreamTimers.has(key)) return;
+    const timer = setTimeout(() => {
+        pendingStreamTimers.delete(key);
+        streamTick.value += 1;
+    }, Math.max(0, delay));
+    pendingStreamTimers.set(key, timer);
+}
+
+function normalizeMessageContent(rawContent) {
     // Defensive: a binding / finalize payload can deliver structured `content`
     // (array of parts or an object) instead of a plain string. The parser
     // coerces non-strings to '' — which silently rendered an EMPTY bubble while
     // the composer stayed on "Working…". Normalise here so the value is either
     // shown as JSON or parsed as text, never dropped.
-    const rawContent = message?.content;
-    let content;
-    if (typeof rawContent === 'string') {
-        content = rawContent;
-    } else if (rawContent == null) {
-        content = '';
-    } else if (Array.isArray(rawContent)) {
-        content = rawContent
+    if (typeof rawContent === 'string') return rawContent;
+    if (rawContent == null) return '';
+    if (Array.isArray(rawContent)) {
+        return rawContent
             .map(part => (typeof part === 'string' ? part : (part && typeof part.text === 'string' ? part.text : '')))
             .join('');
-    } else if (typeof rawContent === 'object') {
-        content = typeof rawContent.text === 'string' ? rawContent.text : JSON.stringify(rawContent);
-    } else {
-        content = String(rawContent);
     }
+    if (typeof rawContent === 'object') {
+        return typeof rawContent.text === 'string' ? rawContent.text : JSON.stringify(rawContent);
+    }
+    return String(rawContent);
+}
+
+function partsFor(message) {
+    // Read the tick so Vue re-renders this message when the trailing throttle
+    // timer fires (the stale cache entry is then re-parsed).
+    void streamTick.value;
+    const key = message?.id || '';
+    const content = normalizeMessageContent(message?.content);
+    const now = Date.now();
     const cached = partsCache.get(key);
+
     if (cached && cached.content === content) return cached.parts;
+
+    if (cached && message?.isStreaming) {
+        const elapsed = now - cached.parsedAt;
+        if (elapsed < STREAM_PARSE_INTERVAL_MS) {
+            // Still inside the throttle window: keep the previous render and
+            // schedule a single trailing re-parse so the tail is not lost.
+            scheduleStreamReparse(key, STREAM_PARSE_INTERVAL_MS - elapsed);
+            return cached.parts;
+        }
+    }
+
     // Only the prose parts are markdown: protocol-tag bodies stay verbatim in
     // their collapsed <pre>, because a tool payload is data, not a document.
     const parts = parseCompanionContent(content).map(part =>
         part.kind === 'text' ? { ...part, html: parsedMarkdown(part.text) } : part
     );
-    partsCache.set(key, { content, parts });
+    partsCache.set(key, { content, parts, parsedAt: now });
     return parts;
 }
 
@@ -1450,6 +1485,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
     partsCache.clear();
+    pendingStreamTimers.forEach((timer) => clearTimeout(timer));
+    pendingStreamTimers.clear();
     if (copiedTimer) clearTimeout(copiedTimer);
     offBus('app:generation-finished', handleAppGenerationFinished);
 });
@@ -1563,6 +1600,16 @@ function openVersionsFor(path) {
                         Chat
                     </button>
                     <button
+                        @click="activeTab = 'settings'"
+                        class="px-2 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 transition-all"
+                        :class="activeTab === 'settings'
+                            ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/40'
+                            : 'text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800'"
+                    >
+                        <IconSettings class="w-3.5 h-3.5" />
+                        Settings
+                    </button>
+                    <button
                         @click="activeTab = 'versions'"
                         class="px-2 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 transition-all"
                         :class="activeTab === 'versions'
@@ -1572,16 +1619,6 @@ function openVersionsFor(path) {
                         <IconClock class="w-3.5 h-3.5" />
                         Versions
                         <span v-if="versions.length" class="ml-0.5 px-1 rounded bg-black/20 text-[9px]">{{ versions.length }}</span>
-                    </button>
-                    <button
-                        @click="activeTab = 'settings'"
-                        class="px-2 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 transition-all"
-                        :class="activeTab === 'settings'
-                            ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/40'
-                            : 'text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-800'"
-                    >
-                        <IconSettings class="w-3.5 h-3.5" />
-                        Settings
                     </button>
                 </div>
             </div>

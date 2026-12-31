@@ -154,6 +154,9 @@ function collectProfiledModelNames(binding) {
 }
 
 const detectedRows = computed(() => {
+    // Modalities without an engine model (e.g. secrets) have nothing to
+    // "detect": the binding returns its profiles, not an unaliased model list.
+    if (!hasModelPicker.value) return [];
     const rows = [];
     for (const conn of collectSourceBindings()) {
         const raw = detectedByConnection.value.get(conn.id) || [];
@@ -310,6 +313,15 @@ const editorModelRenamed = computed(
 );
 
 const editorFields = computed(() => cfg.value?.aliasFields || []);
+// Some modalities (e.g. secrets) have no engine model to pick: their profile is
+// a named configuration entry. The Model picker and the model_name requirement
+// must then disappear from the editor entirely.
+const hasModelPicker = computed(() => cfg.value?.supportsModelPicker !== false);
+const profileLabel = computed(() => cfg.value?.profileLabel || 'Model Profile');
+const profileNameLabel = computed(() => cfg.value?.profileNameLabel || 'Profile Name');
+const profileNamePlaceholder = computed(
+    () => cfg.value?.profileNamePlaceholder || 'Unique name, e.g. my-fast-coder'
+);
 
 // All bindings the editor can attach the profile to. Even when the grid is
 // scoped to one card, we expose every connection of this modality so a profile
@@ -490,6 +502,11 @@ async function loadEditorSchema() {
         // picker + the LLM Title/Description/Context/Vision block) so the
         // dynamic section only adds genuinely custom knobs.
         const alreadyRendered = new Set(['model_name', 'title', 'name', 'description']);
+        if (!hasModelPicker.value) {
+            // Secret backends declare a ``profiles`` dict that IS the profile
+            // collection itself — never render it as a per-profile knob.
+            alreadyRendered.add('profiles');
+        }
         if (isLlm.value) {
             alreadyRendered.add('ctx_size');
             alreadyRendered.add('forced_context_size');
@@ -630,8 +647,9 @@ function normalizeAliasEntry(entry) {
     const alias = rawAlias && typeof rawAlias === 'object'
         ? { ...rawAlias }
         : { ...(entry || {}) };
-    // Ensure model_name is present so edits round-trip correctly.
-    if (!alias.model_name) {
+    // Ensure model_name is present so edits round-trip correctly (only for
+    // modalities that actually select an engine model).
+    if (hasModelPicker.value && !alias.model_name) {
         alias.model_name = entry?.original_model_name || alias.model_name || '';
     }
     return alias;
@@ -812,10 +830,13 @@ async function saveEditor() {
     }
     // The ENGINE model to load (Model dropdown) and the PROFILE name (dict key)
     // are independent. The profile name defaults to the model name when blank.
+    // Modalities without a model picker (e.g. secrets) only need a profile name.
     const engineModel = (editorForm.originalModelName || '').trim();
     const profileName = (editorForm.profileName || '').trim() || engineModel;
-    if (!engineModel && !profileName) {
-        editorError.value = 'A model and profile name are required.';
+    if (!profileName || (hasModelPicker.value && !engineModel)) {
+        editorError.value = hasModelPicker.value
+            ? 'A model and profile name are required.'
+            : 'A profile name is required.';
         return;
     }
 
@@ -825,7 +846,10 @@ async function saveEditor() {
     alias.title = profileName;
     // ``model_name`` in the alias is the ENGINE model to load. It must never be
     // silently replaced by the profile name — that would load the wrong model.
-    alias.model_name = engineModel || alias.model_name;
+    // Modalities without an engine model never acquire a bogus ``model_name``.
+    if (hasModelPicker.value) {
+        alias.model_name = engineModel || alias.model_name;
+    }
     if (isLlm.value) {
         if (alias.has_vision !== undefined) {
             alias.vision_enabled = Boolean(alias.has_vision);
@@ -1079,7 +1103,7 @@ watch(
             <div class="flex items-center gap-2 flex-wrap min-w-0">
                 <h3 class="text-base font-black text-gray-900 dark:text-white flex items-center gap-2">
                     <IconSparkles class="w-4 h-4 text-purple-500" />
-                    <span>{{ cfg?.longLabel || cfg?.label || bindingType }} — Model Profiles</span>
+                    <span>{{ cfg?.longLabel || cfg?.label || bindingType }} — {{ profileLabel }}s</span>
                 </h3>
                 <span
                     v-if="isScopedToBinding"
@@ -1279,7 +1303,7 @@ watch(
             class="text-center p-10 bg-gray-50 dark:bg-gray-800/50 rounded-2xl border-2 border-dashed border-gray-200 dark:border-gray-700"
         >
             <p class="text-sm font-bold text-gray-700 dark:text-gray-300">No {{ cfg?.label || bindingType }} bindings configured</p>
-            <p class="text-xs text-gray-500 mt-1">Add a binding to start creating model profiles.</p>
+            <p class="text-xs text-gray-500 mt-1">Add a binding to start creating {{ profileLabel.toLowerCase() }}s.</p>
         </div>
 
         <!-- Empty (has bindings, no profiles) -->
@@ -1288,7 +1312,7 @@ watch(
             class="text-center p-10 bg-gray-50 dark:bg-gray-800/50 rounded-2xl border-2 border-dashed border-gray-200 dark:border-gray-700"
         >
             <IconSparkles class="w-10 h-10 text-gray-400 mx-auto mb-2 opacity-40" />
-            <p class="text-sm font-bold text-gray-700 dark:text-gray-300">No model profiles yet</p>
+            <p class="text-sm font-bold text-gray-700 dark:text-gray-300">No {{ profileLabel.toLowerCase() }}s yet</p>
             <p class="text-xs text-gray-500 mt-1">Create the first profile to make this model usable.</p>
             <button @click="openCreate" class="btn btn-primary btn-sm mt-3">+ New Profile</button>
         </div>
@@ -1389,7 +1413,7 @@ watch(
                             </span>
                             <div class="flex items-center gap-2 flex-wrap">
                                 <h3 class="text-lg font-black text-gray-900 dark:text-white truncate">
-                                    {{ editorForm.profileName || 'Model Profile' }}
+                                    {{ editorForm.profileName || profileLabel }}
                                 </h3>
                                 <span
                                     v-if="availableCommands.length > 0"
@@ -1456,20 +1480,20 @@ watch(
                         </div>
 
                         <div>
-                            <label class="block text-xs font-bold uppercase text-gray-500 mb-1">Profile Name</label>
+                            <label class="block text-xs font-bold uppercase text-gray-500 mb-1">{{ profileNameLabel }}</label>
                             <input
                                 v-model="editorForm.profileName"
                                 type="text"
                                 class="input-field text-xs font-mono"
-                                placeholder="Unique name, e.g. my-fast-coder"
+                                :placeholder="profileNamePlaceholder"
                             />
                             <p class="text-[10px] text-gray-400 mt-1">
                                 The single name this profile is stored, listed and referenced under.
-                                Independent of the engine model below.
+                                <template v-if="hasModelPicker">Independent of the engine model below.</template>
                             </p>
                         </div>
 
-                        <div>
+                        <div v-if="hasModelPicker">
                             <label class="block text-xs font-bold uppercase text-gray-500 mb-1">Model</label>
                             <!-- Selectable list of the binding's own served models. Fall back
                                  to a free-text input only while the list is still loading or

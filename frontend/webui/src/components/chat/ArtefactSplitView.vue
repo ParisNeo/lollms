@@ -573,6 +573,11 @@ async function handleExecute() {
             if (isAudioArtefact.value) {
                 dbContent.value = '';
                 await fetchAudioBlobUrl(version);
+            } else if (isPdfArtefact.value) {
+                // PDFs are native binaries with an "As-Is File" text stub for
+                // content — stream the actual bytes and render inline instead.
+                dbContent.value = '';
+                await buildPdfPreview(version);
             } else {
                 dbContent.value = '';
                 const { data } = await apiClient.get(`/api/discussions/${discussionsStore.currentDiscussionId}/artefacts/${encodeURIComponent(title.value)}/content?version=${version}`);
@@ -639,6 +644,10 @@ const isVideoArtefact = computed(() => {
     const t = (title.value || '').toLowerCase();
     return VIDEO_EXTENSIONS.some(ext => t.endsWith('.' + ext));
 });
+// PDF files are stored as native binaries (the content endpoint returns only
+// an "As-Is File" text stub), so the split view streams the real bytes from
+// the authenticated /download route and renders them inline.
+const isPdfArtefact = computed(() => (title.value || '').toLowerCase().endsWith('.pdf'));
 const isDocxArtefact = computed(() => {
     const t = (title.value || '').toLowerCase();
     return t.endsWith('.docx') || t.endsWith('.docm');
@@ -659,6 +668,9 @@ const xlsxRows = ref([]);
 const xlsxSheets = ref([]);
 const activeSheet = ref('');
 const videoObjectUrl = ref('');
+const pdfObjectUrl = ref('');
+const pdfLoading = ref(false);
+const pdfError = ref('');
 const pptxContainerRef = ref(null);
 const pptxRenderActive = ref(false);
 const officePreviewFetches = new Map();
@@ -702,6 +714,12 @@ function resetOfficePreview() {
     if (videoObjectUrl.value) {
         URL.revokeObjectURL(videoObjectUrl.value);
         videoObjectUrl.value = '';
+    }
+    pdfLoading.value = false;
+    pdfError.value = '';
+    if (pdfObjectUrl.value) {
+        URL.revokeObjectURL(pdfObjectUrl.value);
+        pdfObjectUrl.value = '';
     }
 }
 
@@ -979,6 +997,28 @@ async function buildVideoPreview(version) {
     videoObjectUrl.value = URL.createObjectURL(blob);
 }
 
+// Stream the PDF's real binary bytes from the authenticated /download route
+// and hand the browser a same-origin blob URL to render inline.
+async function buildPdfPreview(version) {
+    pdfLoading.value = true;
+    pdfError.value = '';
+    if (pdfObjectUrl.value) {
+        URL.revokeObjectURL(pdfObjectUrl.value);
+        pdfObjectUrl.value = '';
+    }
+    try {
+        const downloadUrl = `/api/discussions/${encodeURIComponent(discussionsStore.currentDiscussionId)}/artefacts/${encodeURIComponent(title.value)}/download${version ? `?version=${version}` : ''}`;
+        const response = await apiClient.get(downloadUrl, { responseType: 'blob' });
+        const blob = new Blob([response.data], { type: 'application/pdf' });
+        pdfObjectUrl.value = URL.createObjectURL(blob);
+    } catch (e) {
+        console.error('[ArtefactSplitView] Failed to load PDF artefact:', e);
+        pdfError.value = 'Could not load the PDF — use the Download button instead.';
+    } finally {
+        pdfLoading.value = false;
+    }
+}
+
 async function buildOfficePreview(version) {
     if (!title.value || !discussionsStore.currentDiscussionId) return;
     const cacheKey = `${title.value}::v${version ?? 'latest'}`;
@@ -994,6 +1034,7 @@ async function buildOfficePreview(version) {
             else if (isXlsxArtefact.value) await buildXlsxPreview(version);
             else if (isPptxArtefact.value) await buildPptxPreview(version);
             else if (isVideoArtefact.value) await buildVideoPreview(version);
+            else if (isPdfArtefact.value) await buildPdfPreview(version);
         } catch (e) {
             console.error('Inline preview failed:', e);
             pptxRenderActive.value = false;
@@ -1456,6 +1497,9 @@ onUnmounted(() => {
     if (videoObjectUrl.value) {
         URL.revokeObjectURL(videoObjectUrl.value);
     }
+    if (pdfObjectUrl.value) {
+        URL.revokeObjectURL(pdfObjectUrl.value);
+    }
 });
 
 function download() {
@@ -1915,6 +1959,50 @@ function download() {
                             <IconArrowDownTray class="w-4 h-4" />
                             <span>Download File</span>
                         </button>
+                    </div>
+                </div>
+
+                <!-- PDF: inline reader (blob URL streamed from /download) -->
+                <div v-else-if="isPdfArtefact" class="absolute inset-0 h-full flex flex-col bg-gray-50/50 dark:bg-gray-900/30">
+                    <div class="px-3 py-2 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 flex items-center gap-2 shrink-0">
+                        <span class="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300 font-mono shrink-0">PDF</span>
+                        <span class="text-xs font-bold text-gray-800 dark:text-gray-200 truncate grow" :title="asIsMetadata?.filename || title">{{ asIsMetadata?.filename || title }}</span>
+                        <button
+                            type="button"
+                            @click="download"
+                            class="btn btn-secondary btn-sm flex items-center gap-1.5 shrink-0"
+                            title="Download PDF"
+                        >
+                            <IconArrowDownTray class="w-3.5 h-3.5" />
+                            <span class="hidden sm:inline text-xs font-bold">Download</span>
+                        </button>
+                    </div>
+
+                    <div class="grow relative">
+                        <!-- Loading overlay (non-gating sibling, mirrors the office preview) -->
+                        <div v-if="pdfLoading" class="absolute inset-0 z-10 bg-white/60 dark:bg-gray-900/60 backdrop-blur-sm flex flex-col items-center justify-center text-center gap-3">
+                            <IconAnimateSpin class="w-8 h-8 text-blue-500 animate-spin" />
+                            <p class="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider">Loading PDF...</p>
+                        </div>
+
+                        <!-- Error fallback -->
+                        <div v-else-if="pdfError" class="h-full flex flex-col items-center justify-center text-center p-6 gap-4">
+                            <IconError class="w-12 h-12 text-red-400 opacity-50" />
+                            <p class="text-sm font-medium text-red-400">{{ pdfError }}</p>
+                            <button @click="download" class="btn btn-primary btn-sm flex items-center gap-2">
+                                <IconArrowDownTray class="w-4 h-4" />
+                                <span>Download File</span>
+                            </button>
+                        </div>
+
+                        <!-- Inline PDF reader (native browser viewer via blob URL) -->
+                        <iframe
+                            v-else-if="pdfObjectUrl"
+                            :key="pdfObjectUrl"
+                            :src="pdfObjectUrl"
+                            class="w-full h-full border-0"
+                            title="PDF preview"
+                        ></iframe>
                     </div>
                 </div>
 

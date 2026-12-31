@@ -917,13 +917,30 @@ async def create_speech(
         try:
             # Generate audio
             def _generate():
-                return lc.tts.generate_audio(
-                    text=cleaned_text,
-                    voice=voice_to_use,
-                    model=tts_model_name,
-                    language=language_to_use or "en",
-                    speed=request.speed
-                )
+                # Shared TTS capability layer: a custom voice/sample PATH is a
+                # clone reference (``reference_audio``), never a preset
+                # ``voice`` id. Preset ids keep travelling as ``voice``.
+                from backend.generation import tts_engine
+
+                if voice_to_use and Path(str(voice_to_use)).is_file():
+                    result = tts_engine.synthesize(
+                        lc.tts,
+                        cleaned_text,
+                        model=tts_model_name,
+                        reference_audio=str(voice_to_use),
+                        language=language_to_use or "en",
+                        speed=request.speed,
+                    )
+                else:
+                    result = tts_engine.synthesize(
+                        lc.tts,
+                        cleaned_text,
+                        model=tts_model_name,
+                        voice=voice_to_use,
+                        language=language_to_use or "en",
+                        speed=request.speed,
+                    )
+                return result["audio_bytes"]
 
             audio_bytes = await loop.run_in_executor(executor, _generate)
 
@@ -1034,24 +1051,36 @@ async def list_voices(
                     tts_model_name=tts_model_name,
                     load_mcp=False
                 )
-                if hasattr(lc, 'tts') and lc.tts and hasattr(lc.tts, 'list_voices'):
-                    binding_voices = lc.tts.list_voices()
-                    if isinstance(binding_voices, list):
-                        for bv in binding_voices:
-                            if isinstance(bv, dict):
-                                voices.append(VoiceInfo(
-                                    voice_id=bv.get('voice_id') or bv.get('id') or bv.get('name'),
-                                    name=bv.get('name') or bv.get('voice_id') or "Unknown",
-                                    category="binding",
-                                    language=bv.get('language') or bv.get('locale'),
-                                    description=bv.get('description') or bv.get('gender') or "Binding voice"
-                                ))
-                            elif isinstance(bv, str):
-                                voices.append(VoiceInfo(
-                                    voice_id=bv,
-                                    name=bv,
-                                    category="binding"
-                                ))
+                if getattr(lc, 'tts', None):
+                    # Reuse the shared TTS capability layer (profile-aware
+                    # list_voices_for_profile + list_voices, never raises,
+                    # coerces dict/list results) so this service matches the
+                    # Voice Studio listing behavior exactly.
+                    from backend.generation import tts_engine
+                    profile = None
+                    if tts_binding_alias and tts_model_name:
+                        profile = {
+                            "binding_profile_name": tts_binding_alias,
+                            "model_name": tts_model_name,
+                        }
+                    listed = tts_engine.list_voices(
+                        lc.tts, model=tts_model_name, profile=profile
+                    )
+                    for bv in listed.get("voices") or []:
+                        if isinstance(bv, dict):
+                            voices.append(VoiceInfo(
+                                voice_id=bv.get('voice_id') or bv.get('id') or bv.get('name'),
+                                name=bv.get('name') or bv.get('voice_id') or "Unknown",
+                                category="binding",
+                                language=bv.get('language') or bv.get('locale'),
+                                description=bv.get('description') or bv.get('gender') or "Binding voice"
+                            ))
+                        elif isinstance(bv, str):
+                            voices.append(VoiceInfo(
+                                voice_id=bv,
+                                name=bv,
+                                category="binding"
+                            ))
         except Exception as e:
             # Non-fatal: binding voices are optional
             print(f"Could not fetch binding voices: {e}")
@@ -1076,58 +1105,28 @@ async def list_voices(
 # --- NEW: Speech to Text (STT) Endpoints ---
 
 def _execute_stt_transcription_raw(stt_engine, audio_data: bytes, **kwargs) -> str:
-    """Polymorphic helper that runs transcription across varying STT binding interfaces."""
-    if hasattr(stt_engine, 'transcribe_audio'):
-        try:
-            res = stt_engine.transcribe_audio(audio_data, **kwargs)
-            if res is not None:
-                return str(res).strip()
-        except TypeError:
-            try:
-                res = stt_engine.transcribe_audio(audio_data)
-                if res is not None:
-                    return str(res).strip()
-            except Exception:
-                pass
-        except Exception:
-            pass
+    """Transcribe audio bytes through the shared STT capability layer.
 
-    if hasattr(stt_engine, 'transcribe'):
-        try:
-            res = stt_engine.transcribe(audio_data, **kwargs)
-            if res is not None:
-                return str(res).strip()
-        except TypeError:
-            try:
-                res = stt_engine.transcribe(audio_data)
-                if res is not None:
-                    return str(res).strip()
-            except Exception:
-                pass
-        except Exception:
-            pass
+    Delegates to ``backend.generation.stt._execute_transcription`` so this
+    service shares the exact same behaviour as the discussion STT endpoints:
+    audio normalisation to 16 kHz mono WAV, dict/segment result coercion
+    (``{"text": ...}`` — never a raw ``str(dict)``), language forwarding and a
+    temp-file fallback for path-only bindings.
+    """
+    from backend.generation import stt as stt_layer
 
-    # File-based fallback for subprocesses / whisper CLI
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-        tmp.write(audio_data)
-        tmp_path = tmp.name
-
+    language = kwargs.pop("language", None)
+    progress_callback = kwargs.pop("progress_callback", None)
     try:
-        if hasattr(stt_engine, 'transcribe_audio'):
-            res = stt_engine.transcribe_audio(tmp_path)
-        elif hasattr(stt_engine, 'transcribe_file'):
-            res = stt_engine.transcribe_file(tmp_path)
-        elif hasattr(stt_engine, 'transcribe'):
-            res = stt_engine.transcribe(tmp_path)
-        else:
-            raise AttributeError(f"STT binding '{type(stt_engine).__name__}' has no recognized transcription method.")
-        return str(res).strip() if res else ""
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except Exception:
-                pass
+        return stt_layer._execute_transcription(
+            stt_engine, audio_data, language=language,
+            progress_callback=progress_callback,
+        ).strip()
+    except Exception:
+        # Preserve the previous lenient contract: an unpoked binding raising
+        # here should surface its original error to the caller (the endpoint
+        # wraps this in a 500), so re-raise.
+        raise
 
 @lollms_v1_router.post("/audio/transcriptions")
 async def transcribe_speech(

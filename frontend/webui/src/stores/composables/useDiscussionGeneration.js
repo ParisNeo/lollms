@@ -253,6 +253,13 @@ export function useDiscussionGeneration(state, stores, getActions) {
         let pendingThoughts = '';
         let flushScheduled = false;
         let flushHandle = null;
+        // Tracks whether a <processing> block is currently open in the message
+        // body, so live artefact patch payloads can be written INSIDE it (and
+        // therefore persisted + diff-rendered) instead of leaking after it.
+        let openProcessingType = '';
+        // One-shot flag: the SEARCH/REPLACE marker may be split across chunks,
+        // so remember which artefact titles already started emitting a diff.
+        const diffEmittingTitles = new Set();
 
         const flushPending = () => {
             if (flushHandle !== null) {
@@ -477,12 +484,29 @@ export function useDiscussionGeneration(state, stores, getActions) {
                     // it streams (notes/skills share this buffer shape).
                     const meta = data.meta || {};
                     const title = meta.title || meta.artifact_title || '';
+                    const chunkText = data.content == null ? '' : String(data.content);
                     if (title && state.liveArtefactBuffers?.value) {
                         const prev = state.liveArtefactBuffers.value[title] || '';
                         state.liveArtefactBuffers.value = {
                             ...state.liveArtefactBuffers.value,
-                            [title]: prev + (data.content || ''),
+                            [title]: prev + chunkText,
                         };
+                    }
+                    // SEARCH/REPLACE patch ops: the body IS the diff. It must live
+                    // inside the open <processing> block so ProcessingBlock's
+                    // diff renderer can show -/+ rows and so the patch survives a
+                    // reload (the liveArtefactBuffers are cleared after the turn).
+                    if (chunkText && openProcessingType.startsWith('artefact')) {
+                        const acc = title && state.liveArtefactBuffers?.value
+                            ? (state.liveArtefactBuffers.value[title] || '')
+                            : chunkText;
+                        if (diffEmittingTitles.has(title) || acc.includes('<<<<<<<')) {
+                            if (title) diffEmittingTitles.add(title);
+                            if (!(messageToUpdate.content || '').endsWith('\n')) {
+                                messageToUpdate.content += '\n';
+                            }
+                            messageToUpdate.content += chunkText;
+                        }
                     }
                     if (title && state.liveArtefactMeta?.value) {
                         const curMeta = state.liveArtefactMeta.value[title] || {};
@@ -501,7 +525,34 @@ export function useDiscussionGeneration(state, stores, getActions) {
 
                 case 'artefact_build_end': {
                     const meta = data.meta || {};
-                    const title = meta.title || meta.artifact_name || '';
+                    const title = meta.title || meta.artifact_name || meta.artifact_title || '';
+                    if (title && state.liveArtefactMeta?.value) {
+                        const curMeta = state.liveArtefactMeta.value[title];
+                        if (curMeta) {
+                            state.liveArtefactMeta.value = {
+                                ...state.liveArtefactMeta.value,
+                                [title]: { ...curMeta, isStreaming: false },
+                            };
+                        }
+                    }
+                    // The build finished (success or failure): the artefact is no
+                    // longer being written, so release the "AI is writing..." lock
+                    // that disables the Save button in the workspace editor.
+                    if (title && state.activeUpdatingArtefacts?.value) {
+                        state.activeUpdatingArtefacts.value.delete(title);
+                    }
+                    break;
+                }
+
+                case 'artefact_done': {
+                    // Legacy/LCP completion event for an artefact write. Clear the
+                    // live-writing lock + streaming meta so the Save button in the
+                    // workspace editor re-enables even if no build_end fired.
+                    const meta = data.meta || (typeof data.content === 'object' ? data.content : {}) || {};
+                    const title = meta.title || meta.artifact_name || meta.artifact_title || '';
+                    if (title && state.activeUpdatingArtefacts?.value) {
+                        state.activeUpdatingArtefacts.value.delete(title);
+                    }
                     if (title && state.liveArtefactMeta?.value) {
                         const curMeta = state.liveArtefactMeta.value[title];
                         if (curMeta) {
@@ -523,6 +574,7 @@ export function useDiscussionGeneration(state, stores, getActions) {
                     for (const [k, v] of Object.entries(openAttrs)) { openTag += ` ${k}="${v}"`; }
                     openTag += '>';
                     messageToUpdate.content += openTag;
+                    openProcessingType = String(data.processing_type || '').toLowerCase();
                     break;
 
                 case 'processing_status':
@@ -531,6 +583,7 @@ export function useDiscussionGeneration(state, stores, getActions) {
 
                 case 'processing_close':
                     messageToUpdate.content += '</processing>\n';
+                    openProcessingType = '';
                     break;
 
                 case 'thought':
@@ -778,6 +831,11 @@ export function useDiscussionGeneration(state, stores, getActions) {
             generationInProgress.value = false;
             generationState.value = { status: 'idle', details: '' };
             activeGenerationAbortController = null;
+            // Safety net: the turn is over, so no artefact is still being
+            // written. Release any lingering "AI is writing..." lock so the
+            // workspace Save button can never stay disabled after a stream
+            // that ended without an explicit artefact_build_end / artefact_done.
+            if (state.activeUpdatingArtefacts?.value) state.activeUpdatingArtefacts.value.clear();
 
             // NOTE: no automatic discussion/message reload here — the streamed
             // message is authoritative and a full transcript refetch flickered
@@ -798,6 +856,9 @@ export function useDiscussionGeneration(state, stores, getActions) {
             try { await apiClient.post(`/api/discussions/${currentDiscussionId.value}/stop_generation`); } catch(e) {}
         }
         generationInProgress.value = false;
+        // Stopping the turn must release any artefact write-lock, otherwise
+        // the workspace editor's Save button stays disabled.
+        if (state.activeUpdatingArtefacts?.value) state.activeUpdatingArtefacts.value.clear();
         uiStore.addNotification('Generation stopped.', 'info');
     }
 

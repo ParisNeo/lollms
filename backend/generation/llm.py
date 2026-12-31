@@ -1981,6 +1981,86 @@ def build_llm_generation_router(router: APIRouter):
                 "callable": tool_capture_app_screenshot,
             }
 
+            def tool_export_visualizer_video(title: str = "", timeout_seconds: float = 0):
+                """
+                Record the running visualizer (canvas + audio) to a video file.
+
+                Asks the viewer's browser (over the user WebSocket) to capture the
+                live stage iframe and upload the WebM; the video is stored as a
+                project workspace artefact. The Voice Studio tab must be open on
+                the visualizer.
+                """
+                try:
+                    from backend.routers.voices_studio_video import (
+                        request_viewer_video_export,
+                    )
+
+                    meta = getattr(discussion_obj, "metadata", None) or {}
+                    if not meta.get("voice_project_kind"):
+                        return {
+                            "success": False,
+                            "error": "This tool only works inside a Voice Studio project.",
+                        }
+
+                    try:
+                        wait_s = float(timeout_seconds or 0)
+                    except (TypeError, ValueError):
+                        wait_s = 0.0
+                    kwargs = {
+                        "user_id": current_user.id,
+                        "discussion_id": discussion_id,
+                        "title": title or "",
+                    }
+                    if wait_s > 0:
+                        kwargs["timeout"] = wait_s
+                    outcome = request_viewer_video_export(**kwargs)
+
+                    if outcome.get("timed_out"):
+                        return {
+                            "success": False,
+                            "timed_out": True,
+                            "error": (
+                                "The browser did not finish recording in time. Keep the "
+                                "Voice Studio tab open on the visualizer and try again."
+                            ),
+                        }
+                    if outcome.get("error"):
+                        return {"success": False, "error": outcome["error"]}
+
+                    artefact = outcome.get("artefact")
+                    return {
+                        "success": bool(artefact),
+                        "artefact": artefact or "",
+                        "bytes": int(outcome.get("bytes") or 0),
+                        "hint": (
+                            f"The recorded video is saved in the workspace as "
+                            f"'{artefact}'. It is downloadable from the Files rail."
+                        ),
+                    }
+                except Exception as ex:
+                    return {"success": False, "error": f"Could not export the video: {ex}"}
+
+            agentic_tools["export_visualizer_video"] = {
+                "name": "export_visualizer_video",
+                "description": (
+                    "Record the running visualizer (its canvas animation + synced "
+                    "audio) into a video file (WebM) and save it in the project "
+                    "workspace. Use it when the user asks to export, render or "
+                    "download the visualizer as a video. The browser does the "
+                    "recording, so keep the Voice Studio tab open on the visualizer."
+                ),
+                "parameters": [
+                    {"name": "title", "type": "str", "optional": True, "description": "Optional base name for the exported video file."},
+                    {"name": "timeout_seconds", "type": "float", "optional": True, "description": "Optional max seconds to wait for the recording (default: until it finishes)."},
+                ],
+                "output": [
+                    {"name": "success", "type": "bool"},
+                    {"name": "artefact", "type": "str"},
+                    {"name": "bytes", "type": "int"},
+                ],
+                "callable": tool_export_visualizer_video,
+            }
+
             # Asset tools: a game (or any media app) is built against binary
             # files the model cannot read, so it must be able to produce a
             # texture and then VERIFY what actually landed instead of assuming.

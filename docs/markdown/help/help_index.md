@@ -35,6 +35,7 @@ Welcome to the Documentation Portal. LoLLMs is a multi-modal AI orchestration pl
 ### Power users
 *   [**API keys**](apis-and-keys.md) - Personal keys for the REST API.
 *   [**AI capabilities**](capabilities.md) - The per-user chat capability switches and how admins lock them.
+*   [**Toolset configuration**](toolset-configuration.md) - Configure toolsets and keep their credentials in the vault.
 *   [**Bindings & models**](bindings-and-models.md) - Engines, profiles and context size.
 *   [**The Zoos**](zoos-and-extensions.md) - Install personalities, apps, skills, MCPs.
 *   [**API reference**](api_reference.md) - The native, OpenAI and Ollama APIs.

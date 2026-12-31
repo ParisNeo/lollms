@@ -124,6 +124,8 @@ class NodeContext:
             load_tti=True,
             load_tts=True,
             load_stt=True,
+            load_ttv=True,
+            load_ttm=True,
         )
 
     def get_subclient(self, name: str):
@@ -149,23 +151,35 @@ class NodeContext:
             return ""
 
     def get_ttm(self, binding_name=None, model_name=None):
-        """Return a Text-To-Music binding instance (None when unavailable)."""
-        try:
-            from lollms_client.lollms_ttm_binding import LollmsTTMBindingManager
+        """Return the user's Text-To-Music binding (None when unavailable).
 
-            manager = LollmsTTMBindingManager()
-            available = manager.get_available_bindings()
-            if not available:
-                return None
-            chosen = binding_name if binding_name in available else (
-                os.environ.get("MUSIC_STUDIO_DEFAULT_BINDING") or available[0]
+        Uses the profile-mounted TTM binding carried by the shared LollmsClient
+        (``ttm_binding_profiles`` / ``ttm_model_profiles``), the same path Music
+        Studio uses. When a node requests an explicit binding/model override we
+        resolve it through the session builder instead of instantiating the
+        binding directly.
+        """
+        try:
+            if not binding_name and not model_name:
+                return getattr(self.lollms_client, "ttm", None)
+
+            alias = (binding_name or "").strip() or None
+            model = (model_name or "").strip() or None
+            if alias and "/" in alias:
+                alias, _, embedded = alias.partition("/")
+                alias = alias.strip() or None
+                if embedded and not model:
+                    model = embedded.strip() or None
+            client = build_lollms_client_from_params(
+                self.owner_username,
+                load_llm=False,
+                load_ttm=True,
+                ttm_binding_alias=alias,
+                ttm_model_name=model,
             )
-            if chosen not in available:
-                return None
-            kwargs = {"model_name": model_name} if model_name else {}
-            return manager.create_binding(chosen, **kwargs)
+            return getattr(client, "ttm", None)
         except Exception:
-            logger.exception("FlowEngine: unable to create TTM binding")
+            logger.exception("FlowEngine: unable to resolve TTM binding")
             return None
 
     # --- Encoding helpers ---------------------------------------------------

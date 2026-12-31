@@ -226,11 +226,40 @@ const steps = computed(() => {
     });
 
     // Attach a diff role list per step (the step text itself is always neutral:
-    // it carries the bullet/diff header like "Drafting document…").
+    // it carries the bullet/diff header like "Drafting document.").
     processedSteps.forEach((step) => {
         step.roles = tagDiffLines(step.subLines).map((l) => l.role || 'ctx');
         step.hasDiff = step.roles.some((r) => r === 'del' || r === 'add');
     });
+
+    // Live artefact diff fallback: while a patch streams, the body may reach the
+    // component only as `artefactCode` (broadcast faster than the message text is
+    // flushed). If the log carried no SEARCH/REPLACE payload but the live buffer
+    // does, surface it as an extra diff step so the change is visible at once.
+    const liveCode = String(props.artefactCode || '');
+    const stepsAlreadyHaveDiff = processedSteps.some((s) => s.hasDiff);
+    if (!stepsAlreadyHaveDiff && liveCode.includes('<<<<<<<')) {
+        const liveLines = liveCode.split('\n').map(l => l.trimEnd()).filter(l => l.trim().length > 0);
+        const liveRoles = tagDiffLines(liveLines);
+        const kept = liveLines.filter((_, i) => liveRoles[i].role !== null);
+        const keptRoles = liveRoles.filter((r) => r.role !== null).map((r) => r.role || 'ctx');
+        if (kept.length > 0) {
+            const lastStep = processedSteps[processedSteps.length - 1];
+            if (lastStep && lastStep.subLines.length === 0) {
+                lastStep.subLines = kept;
+                lastStep.roles = keptRoles;
+                lastStep.hasDiff = true;
+            } else {
+                processedSteps.push({
+                    text: lastStep ? lastStep.text : 'Applying changes',
+                    subLines: kept,
+                    roles: keptRoles,
+                    hasDiff: true,
+                    isDiffOnly: true,
+                });
+            }
+        }
+    }
 
     return processedSteps;
 });
@@ -341,7 +370,7 @@ function copyAllLogs() {
                             }"
                         ></span>
                         <div class="pc-step-body">
-                            <div class="pc-step-row">
+                            <div v-if="!step.isDiffOnly" class="pc-step-row">
                                 <span class="pc-step-text" :class="{ 'is-current': idx === steps.length - 1 && !isClosed }">{{ step.text }}</span>
                                 <span class="pc-step-index">{{ idx + 1 < 10 ? '0' + (idx + 1) : idx + 1 }}</span>
                             </div>

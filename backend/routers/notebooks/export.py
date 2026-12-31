@@ -444,12 +444,28 @@ async def export_notebook(
                     model_to_use = model_name
 
                 def _generate_audio():
-                    return lc.tts.generate_audio(
-                        text=cleaned_text,
-                        voice=voice_to_use,
-                        model=model_to_use,
-                        language=language_to_use
-                    )
+                    # Shared capability layer: a custom voice file path is a
+                    # clone reference (``reference_audio``) rather than a
+                    # preset ``voice`` id.
+                    from backend.generation import tts_engine
+
+                    if voice_to_use and Path(str(voice_to_use)).is_file():
+                        result = tts_engine.synthesize(
+                            lc.tts,
+                            cleaned_text,
+                            model=model_to_use,
+                            reference_audio=str(voice_to_use),
+                            language=language_to_use,
+                        )
+                    else:
+                        result = tts_engine.synthesize(
+                            lc.tts,
+                            cleaned_text,
+                            model=model_to_use,
+                            voice=voice_to_use,
+                            language=language_to_use,
+                        )
+                    return result["audio_bytes"]
 
                 audio_bytes = await loop.run_in_executor(tts_executor, _generate_audio)
 

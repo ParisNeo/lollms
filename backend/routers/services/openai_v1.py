@@ -3347,15 +3347,25 @@ async def create_speech_openai(
         clean_input = re.sub(r'[*#]', '', request.input)
         clean_input = re.sub(r'[\U00010000-\U0010ffff]', '', clean_input)
 
-        audio_bytes = await loop.run_in_executor(
-            executor,
-            lambda: lc.tts.generate_audio(
-                text=clean_input,
-                voice=request.voice,
-                model=tts_model_name,
-                speed=request.speed
-            )
-        )
+        def _synthesize():
+            # Shared TTS capability layer: OpenAI's `voice` field is a preset
+            # id, but a path-like custom voice must be sent as reference_audio
+            # (clone) so audio.cpp-style bindings accept it.
+            from pathlib import Path as _Path
+            from backend.generation import tts_engine
+
+            voice = request.voice
+            if voice and _Path(str(voice)).is_file():
+                return tts_engine.synthesize(
+                    lc.tts, clean_input, model=tts_model_name,
+                    reference_audio=str(voice), speed=request.speed,
+                )["audio_bytes"]
+            return tts_engine.synthesize(
+                lc.tts, clean_input, model=tts_model_name,
+                voice=voice, speed=request.speed,
+            )["audio_bytes"]
+
+        audio_bytes = await loop.run_in_executor(executor, _synthesize)
 
         format_to_mime = {
             "mp3": "audio/mpeg",
@@ -3427,13 +3437,14 @@ async def create_transcription_openai(
             raise HTTPException(status_code=500, detail="STT service is unavailable.")
 
         def _transcribe():
-            if hasattr(lc.stt, "transcribe_audio"):
-                return lc.stt.transcribe_audio(temp_path)
-            elif hasattr(lc.stt, "transcribe_file"):
-                return lc.stt.transcribe_file(temp_path)
-            elif hasattr(lc.stt, "transcribe"):
-                return lc.stt.transcribe(temp_path)
-            raise ValueError("STT binding lacks audio transcription method.")
+            # Shared STT capability layer: normalises audio to 16 kHz mono WAV,
+            # coerces dict/segment results to plain text (never str(dict)) and
+            # covers the path-based binding interfaces.
+            from pathlib import Path as _Path
+            from backend.generation import stt as stt_layer
+
+            audio_bytes = _Path(temp_path).read_bytes()
+            return stt_layer._execute_transcription(lc.stt, audio_bytes)
 
         transcript = await loop.run_in_executor(executor, _transcribe)
         return AudioTranscriptionResponse(text=str(transcript).strip())

@@ -135,6 +135,12 @@ export const BINDING_TYPES = {
         supportsVision: false,
         supportsCommands: true,
         supportsZoo: false,
+        // A secret profile is a named MCP secret matrix, NOT an engine model:
+        // the editor must not offer a "Model" picker nor require a model name.
+        supportsModelPicker: false,
+        profileLabel: 'Secret Profile',
+        profileNameLabel: 'Profile Name',
+        profileNamePlaceholder: 'Unique name, e.g. mcp-prod',
     },
     rag: {
         key: 'rag',

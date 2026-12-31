@@ -19,8 +19,70 @@
         >✕</button>
       </header>
 
+      <!-- Tabs — same three-tab layout as every other companion -->
+      <nav class="flex items-center gap-1 px-3 pt-2 border-b border-gray-200 dark:border-gray-800 shrink-0">
+        <button
+          v-for="tab in tabs"
+          :key="tab.id"
+          type="button"
+          class="px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wider rounded-t-lg transition-colors"
+          :class="activeTab === tab.id
+            ? 'text-fuchsia-600 border-b-2 border-fuchsia-500'
+            : 'text-gray-400 hover:text-gray-600 dark:hover:text-gray-300'"
+          @click="activeTab = tab.id"
+        >{{ tab.label }}</button>
+      </nav>
+
+      <!-- SETTINGS TAB -->
+      <div
+        v-if="activeTab === 'settings'"
+        class="flex-1 overflow-y-auto custom-scrollbar p-4 space-y-4"
+      >
+        <p class="text-[11px] text-gray-500">
+          Capability groups relevant to the Music Companion. Toggles apply to this companion.
+        </p>
+        <div v-for="group in relevantGroups" :key="group.id" class="space-y-1.5">
+          <h4 class="text-[10px] font-black uppercase tracking-widest text-gray-400">{{ group.label }}</h4>
+          <label
+            v-for="cap in group.items"
+            :key="cap.key"
+            class="flex items-start gap-2 p-2 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer"
+          >
+            <input type="checkbox" :checked="isCapOn(cap.key)" @change="toggleCap(cap)" class="mt-0.5" />
+            <span class="text-xs">
+              <span class="font-semibold text-gray-700 dark:text-gray-200">{{ cap.emoji }} {{ cap.label }}</span>
+              <span class="block text-[10px] text-gray-400">{{ cap.description }}</span>
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <!-- EXTRA TAB: studio-specific tools -->
+      <div
+        v-else-if="activeTab === 'extra'"
+        class="flex-1 overflow-y-auto custom-scrollbar p-4 space-y-3"
+      >
+        <p class="text-[11px] text-gray-500">
+          Studio-specific tools this companion owns beyond generic chat:
+        </p>
+        <ul class="space-y-2">
+          <li
+            v-for="(tool, i) in profile.extraTools"
+            :key="i"
+            class="flex items-start gap-2 text-xs px-3 py-2 rounded-xl bg-gray-50 dark:bg-gray-800"
+          >
+            <span class="text-fuchsia-600">◆</span>
+            <span class="text-gray-700 dark:text-gray-200">{{ tool }}</span>
+          </li>
+        </ul>
+      </div>
+
       <!-- Messages -->
-      <div ref="scrollEl" class="flex-1 overflow-y-auto custom-scrollbar px-4 py-3 space-y-3">
+      <div
+        v-show="activeTab === 'chat'"
+        ref="scrollEl"
+        class="flex-1 overflow-y-auto custom-scrollbar px-4 py-3 space-y-3"
+      >
         <div v-if="!messages.length" class="text-center text-xs text-gray-400 py-10">
           Ask the companion to write lyrics, refine a prompt,
           or suggest a genre &amp; arrangement.
@@ -42,7 +104,7 @@
       </div>
 
       <!-- Composer -->
-      <footer class="border-t border-gray-200 dark:border-gray-800 p-3 shrink-0">
+      <footer v-show="activeTab === 'chat'" class="border-t border-gray-200 dark:border-gray-800 p-3 shrink-0">
         <div class="flex items-end gap-2">
           <textarea
             v-model="draft"
@@ -72,6 +134,8 @@
 import { ref, computed, watch, nextTick } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useDiscussionsStore } from '../../stores/discussions';
+import { capabilityGroups } from '../../utils/capabilityRegistry';
+import { companionTabsFor, resolveCompanionProfile } from '../../utils/studioCompanionProfiles';
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -86,6 +150,24 @@ const { messages, generationInProgress } = storeToRefs(discussionsStore);
 
 const draft = ref('');
 const scrollEl = ref(null);
+const activeTab = ref('chat');
+
+// Every companion shares the same three tabs: Chat, Settings, <studio extra>.
+const profile = computed(() => resolveCompanionProfile('music'));
+const tabs = computed(() => companionTabsFor(profile.value));
+const relevantGroups = computed(() => {
+  const ids = new Set(profile.value.capabilityGroups || []);
+  return capabilityGroups.filter((g) => ids.has(g.id));
+});
+const localCaps = ref(new Set(profile.value.defaultCaps || []));
+function isCapOn(key) {
+  return localCaps.value.has(key);
+}
+function toggleCap(cap) {
+  const next = new Set(localCaps.value);
+  if (next.has(cap.key)) next.delete(cap.key); else next.add(cap.key);
+  localCaps.value = next;
+}
 
 const canSend = computed(() => draft.value.trim().length > 0 && !!props.discussionId);
 

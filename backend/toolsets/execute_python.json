@@ -1,0 +1,42 @@
+
+{
+  "library": "execute_python",
+  "description": "Python code execution with autonomy + sandbox configuration.",
+  "fields": [
+    {
+      "name": "autonomy_level",
+      "type": "str",
+      "default": "safe",
+      "required": false,
+      "description": "Execution authorization mode: strict, safe or full_access."
+    },
+    {
+      "name": "authorized_folders",
+      "type": "str",
+      "default": "",
+      "required": false,
+      "description": "Extra folders the sandbox may read/write, one path per line."
+    },
+    {
+      "name": "execution_timeout_seconds",
+      "type": "str",
+      "default": "",
+      "required": false,
+      "description": "Per-slice timeout in seconds (0 or 'none' disables the slice kill). Empty = default."
+    },
+    {
+      "name": "pip_install_policy",
+      "type": "str",
+      "default": "gated",
+      "required": false,
+      "description": "How pip installs are handled: blocked, gated or allowed."
+    },
+    {
+      "name": "auto_approve",
+      "type": "bool",
+      "default": false,
+      "required": false,
+      "description": "Skip the confirmation prompt for gated code execution."
+    }
+  ]
+}

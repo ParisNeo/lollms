@@ -50,6 +50,7 @@ from backend.models.admin import (
     TTVBindingCreate, TTVBindingUpdate, TTVBindingPublicAdmin,
     TTMBindingCreate, TTMBindingUpdate, TTMBindingPublicAdmin,
     SecretsBindingCreate, SecretsBindingUpdate, SecretsBindingPublicAdmin,
+    SecretsProfileAliasUpdate,
     ModelAliasUpdate, TtiModelAliasUpdate, TtsModelAliasUpdate, SttModelAliasUpdate,
     TtvModelAliasUpdate, TtmModelAliasUpdate,
     ModelAliasDelete, BindingModel, ModelNamePayload
@@ -239,6 +240,82 @@ _NO_PROGRESS_COMMANDS = frozenset({
 })
 
 
+# Declared command name -> real method name on the binding class, per modality.
+# Needed where a ``description.yaml`` advertises a descriptive command name while
+# the implementing class exposes a shorter one (upstream manifest drift). The
+# alias only applies when the declared name is NOT itself a method.
+_COMMAND_METHOD_ALIASES: Dict[str, Dict[str, str]] = {
+    "secrets": {
+        "unlock_vault": "unlock",
+        "lock_vault": "lock",
+        "rotate_key": "rotate_key",
+        "test_profile": "test_profile",
+    },
+}
+
+
+# Parameters the host must expose for a declared command when the manifest omits
+# them but the implementation needs them (e.g. a server-side ``unlock`` cannot
+# call ``getpass``). Keyed by modality -> declared command -> param declarations.
+_COMMAND_EXTRA_PARAMETERS: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
+    "secrets": {
+        "unlock_vault": [
+            {
+                "name": "passphrase",
+                "type": "password",
+                "mandatory": True,
+                "description": "Vault passphrase used to derive the master key.",
+                "is_secret": True,
+            }
+        ],
+    },
+}
+
+
+def _augment_command_parameters(desc: Dict[str, Any], binding_type: str) -> Dict[str, Any]:
+    """Add host-declared parameters to commands whose manifest omits them.
+
+    A binding may declare a command without its inputs while the implementing
+    method needs them (secret ``unlock`` reads a ``passphrase`` kwarg and would
+    otherwise fall back to ``getpass`` — impossible in a server task). Only
+    missing names are added, so the manifest stays authoritative.
+    """
+    extras = _COMMAND_EXTRA_PARAMETERS.get(binding_type)
+    if not extras or not isinstance(desc, dict):
+        return desc
+    for scope_key in ("commands", "profile_commands"):
+        for cmd in (desc.get(scope_key) or []):
+            if not isinstance(cmd, dict):
+                continue
+            wanted = extras.get(cmd.get("name"))
+            if not wanted:
+                continue
+            existing = cmd.get("parameters") or []
+            known = {p.get("name") for p in existing if isinstance(p, dict)}
+            for extra in wanted:
+                if extra["name"] not in known:
+                    existing = [*existing, dict(extra)]
+            cmd["parameters"] = existing
+    return desc
+
+
+def _resolve_command_method_name(service: Any, command_name: str, binding_type: str) -> Optional[str]:
+    """Return the method name to call on *service* for a declared command.
+
+    A declared command name wins when the binding actually implements it. Else
+    the modality alias table is consulted (manifest drift), and only a target
+    that exists on the instance is accepted. Returns None when neither matches.
+    """
+    if service is None or not command_name:
+        return None
+    if callable(getattr(service, command_name, None)):
+        return command_name
+    alias = _COMMAND_METHOD_ALIASES.get(binding_type, {}).get(command_name)
+    if alias and callable(getattr(service, alias, None)):
+        return alias
+    return None
+
+
 def _resolve_binding_command_methods(name: str, binding_type: str) -> Optional[set]:
     """Return the set of method names exposed by a binding's implementing class.
 
@@ -247,9 +324,14 @@ def _resolve_binding_command_methods(name: str, binding_type: str) -> Optional[s
     cannot be resolved (callers then treat no command as invocable rather than
     claiming every declared command is runnable).
     """
-    if binding_type not in ("llm", "tti", "tts", "stt", "ttm", "ttv", "rag"):
+    if binding_type not in ("llm", "tti", "tts", "stt", "ttm", "ttv", "rag", "secrets"):
         return None
-    module_name = f"lollms_client.{binding_type}_bindings.{name}"
+    if binding_type == "secrets":
+        # Secret providers live in their own package family (managed by the
+        # secret-binding manager), not under ``<modality>_bindings``.
+        module_name = f"lollms_client.secret_bindings.{name}"
+    else:
+        module_name = f"lollms_client.{binding_type}_bindings.{name}"
     try:
         import importlib
         module = importlib.import_module(module_name)
@@ -272,6 +354,13 @@ def _resolve_binding_command_methods(name: str, binding_type: str) -> Optional[s
                 method_names.add(cmd_name)
         except Exception:
             continue
+    # A manifest may declare a command under a descriptive name while the class
+    # exposes it under a shorter one (e.g. secret bindings declare ``unlock_vault``
+    # but implement ``unlock``). Expose the aliases so the admin UI can mark those
+    # declared commands as invocable instead of dead.
+    for declared, target in _COMMAND_METHOD_ALIASES.get(binding_type, {}).items():
+        if target in method_names:
+            method_names.add(declared)
     return method_names
 
 
@@ -611,8 +700,9 @@ def _execute_binding_command_task(
         if not service:
              raise Exception(f"{binding_type.upper()} engine could not be initialized.")
 
-        if hasattr(service, command_name):
-             method = getattr(service, command_name)
+        _method_name = _resolve_command_method_name(service, command_name, binding_type)
+        if _method_name:
+             method = getattr(service, _method_name)
              if callable(method):
                  sig = inspect.signature(method)
 
@@ -1946,14 +2036,22 @@ async def get_binding_model_profile_schema(
         binding_cls = DBTTMBinding
     elif mod == "rag":
         binding_cls = DBRAGBinding
+    elif mod == "secrets":
+        binding_cls = DBSecretsBinding
 
     binding = db.query(binding_cls).filter(binding_cls.id == binding_id).first()
     if not binding:
         raise HTTPException(status_code=404, detail="Binding not found.")
 
     try:
-        raw_desc = get_binding_desc(binding.name, mod)
-        desc = _normalize_binding_desc(binding.name, raw_desc, mod)
+        if mod == "secrets":
+            # Secret providers are discovered through the dedicated manager and
+            # are not known to the generic ``get_binding_desc`` family lookup.
+            raw_desc = _secrets_binding_descriptions().get(binding.name)
+            desc = raw_desc or _normalize_binding_desc(binding.name, {}, mod)
+        else:
+            raw_desc = get_binding_desc(binding.name, mod)
+            desc = _normalize_binding_desc(binding.name, raw_desc, mod)
     except Exception as e:
         trace_exception(e)
         desc = {}
@@ -3642,7 +3740,9 @@ def _secrets_binding_descriptions() -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
     for name in mgr.get_available_bindings():
         desc = mgr.get_binding_description(name)
-        out[name] = _normalize_binding_desc(name, desc or {}, "secrets")
+        out[name] = _augment_command_parameters(
+            _normalize_binding_desc(name, desc or {}, "secrets"), "secrets"
+        )
     return out
 
 
@@ -3788,3 +3888,115 @@ async def resolve_secrets_command_param(
         "model_aliases": binding.model_aliases,
     }
     return _resolve_command_parameter_safe(binding_data, "secrets", payload)
+
+
+def _secrets_aliases_of(binding: DBSecretsBinding) -> Dict[str, Any]:
+    """Return the binding's ``model_aliases`` map as a real dict (never None)."""
+    aliases = binding.model_aliases
+    if isinstance(aliases, str):
+        try:
+            aliases = json.loads(aliases)
+        except Exception:
+            aliases = {}
+    return dict(aliases) if isinstance(aliases, dict) else {}
+
+
+@bindings_management_router.get("/secrets-bindings/{binding_id}/models", response_model=List[BindingModel])
+async def get_secrets_binding_models(
+    binding_id: int,
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    """List the secret profiles of a secrets binding.
+
+    A secret provider exposes no engine model list: its "models" are the named
+    profiles (MCP secret matrices) stored in ``model_aliases``. Returning them
+    in the canonical ``BindingModel`` shape keeps the admin profile grid uniform
+    across modalities.
+    """
+    binding = db.query(DBSecretsBinding).filter(DBSecretsBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="Secrets Binding not found.")
+
+    models: List[BindingModel] = []
+    for name, entry in _secrets_aliases_of(binding).items():
+        if not name:
+            continue
+        models.append(
+            BindingModel(
+                original_model_name=name,
+                alias=_format_model_alias_dict(entry) or None,
+            )
+        )
+    return models
+
+
+@bindings_management_router.put("/secrets-bindings/{binding_id}/alias", response_model=SecretsBindingPublicAdmin)
+async def update_secrets_model_alias(
+    binding_id: int,
+    payload: SecretsProfileAliasUpdate,
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    """Create/update a secret profile (a named MCP secret matrix) on a secrets binding.
+
+    Unlike model profiles there is no engine model to load: the profile is an
+    arbitrary dict (``backend_hint``, ``mcp_matrix``, ``extra``, ...). ``alias``
+    is therefore stored verbatim, and the dict key is the profile's identity.
+    """
+    binding = db.query(DBSecretsBinding).filter(DBSecretsBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="Secrets Binding not found.")
+
+    aliases = _secrets_aliases_of(binding)
+    target_key = payload.new_model_name or payload.original_model_name
+    if not target_key:
+        raise HTTPException(status_code=400, detail="A profile name is required.")
+
+    alias_dict = dict(payload.alias or {})
+    alias_dict["binding_profile_name"] = binding.alias
+    # One profile identity: the dict key is also its display title/name mirror.
+    if not alias_dict.get("title"):
+        alias_dict["title"] = target_key
+    if not alias_dict.get("name"):
+        alias_dict["name"] = target_key
+
+    # Write the new entry FIRST, then prune the old key only on a genuine rename.
+    aliases[target_key] = alias_dict
+    if (
+        payload.new_model_name
+        and payload.new_model_name != payload.original_model_name
+        and payload.original_model_name in aliases
+    ):
+        del aliases[payload.original_model_name]
+
+    binding.model_aliases = aliases
+    flag_modified(binding, "model_aliases")
+    db.commit()
+    db.refresh(binding)
+    invalidate_model_cache(db)
+    manager.broadcast_sync({"type": "bindings_updated"})
+    return binding
+
+
+@bindings_management_router.delete("/secrets-bindings/{binding_id}/alias", response_model=SecretsBindingPublicAdmin)
+async def delete_secrets_model_alias(
+    binding_id: int,
+    payload: ModelAliasDelete,
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+    db: Session = Depends(get_db)
+):
+    binding = db.query(DBSecretsBinding).filter(DBSecretsBinding.id == binding_id).first()
+    if not binding:
+        raise HTTPException(status_code=404, detail="Secrets Binding not found.")
+
+    aliases = _secrets_aliases_of(binding)
+    if payload.original_model_name in aliases:
+        del aliases[payload.original_model_name]
+        binding.model_aliases = aliases
+        flag_modified(binding, "model_aliases")
+    db.commit()
+    db.refresh(binding)
+    invalidate_model_cache(db)
+    manager.broadcast_sync({"type": "bindings_updated"})
+    return binding

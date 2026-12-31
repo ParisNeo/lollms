@@ -533,6 +533,11 @@ export const useAdminStore = defineStore('admin', () => {
     async function addSecretsBinding(payload) { const r = await apiClient.post('/api/admin/secrets-bindings', payload); secretsBindings.value.push(r.data); uiStore.addNotification(`Secrets Binding '${r.data.alias}' created.`, 'success'); }
     async function updateSecretsBinding(id, payload) { const r = await apiClient.put(`/api/admin/secrets-bindings/${id}`, payload); const i = secretsBindings.value.findIndex(b => b.id === id); if (i !== -1) secretsBindings.value[i] = r.data; uiStore.addNotification(`Secrets Binding '${r.data.alias}' updated.`, 'success'); }
     async function deleteSecretsBinding(id) { await apiClient.delete(`/api/admin/secrets-bindings/${id}`); secretsBindings.value = secretsBindings.value.filter(b => b.id !== id); uiStore.addNotification('Secrets Binding deleted.', 'success'); }
+    async function fetchSecretsBindingModels(id) { const r = await apiClient.get(`/api/admin/secrets-bindings/${id}/models`); return r.data; }
+    async function saveSecretsModelAlias(id, payload) { const r = await apiClient.put(`/api/admin/secrets-bindings/${id}/alias`, payload); const i = secretsBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(secretsBindings.value[i], r.data); }
+    async function deleteSecretsModelAlias(id, originalModelName) { const r = await apiClient.delete(`/api/admin/secrets-bindings/${id}/alias`, { data: { original_model_name: originalModelName } }); const i = secretsBindings.value.findIndex(b => b.id === id); if (i !== -1) Object.assign(secretsBindings.value[i], r.data); }
+    async function executeSecretsBindingCommand(id, cmd, params = {}, profileAlias = null, profile = null) { const body = { command_name: cmd, parameters: params, profile_alias: profileAlias }; if (profile) body.profile = profile; const r = await apiClient.post(`/api/admin/secrets-bindings/${id}/execute_command`, body); return r.data; }
+    async function resolveSecretsBindingCommandParam(id, payload) { const r = await apiClient.post(`/api/admin/secrets-bindings/${id}/resolve_command_param`, payload); return r.data; }
 
     // RAG
     async function fetchRagBindings(force = false) { if (!force && ragBindings.value.length > 0) return; isLoadingRagBindings.value = true; try { const r = await apiClient.get('/api/admin/rag-bindings'); ragBindings.value = r.data; } catch(e) { console.error(e); } finally { isLoadingRagBindings.value = false; } }
@@ -1282,6 +1287,7 @@ export const useAdminStore = defineStore('admin', () => {
         fetchTtvBindings, fetchAvailableTtvBindingTypes, addTtvBinding, updateTtvBinding, deleteTtvBinding, fetchTtvBindingModels, saveTtvModelAlias, deleteTtvModelAlias, executeTtvBindingCommand, resolveTtvBindingCommandParam,
         fetchTtmBindings, fetchAvailableTtmBindingTypes, addTtmBinding, updateTtmBinding, deleteTtmBinding, fetchTtmBindingModels, saveTtmModelAlias, deleteTtmModelAlias, executeTtmBindingCommand, resolveTtmBindingCommandParam,
         fetchSecretsBindings, fetchAvailableSecretsBindingTypes, addSecretsBinding, updateSecretsBinding, deleteSecretsBinding,
+        fetchSecretsBindingModels, saveSecretsModelAlias, deleteSecretsModelAlias, executeSecretsBindingCommand, resolveSecretsBindingCommandParam,
         fetchRagBindings, fetchAvailableRagBindingTypes, addRagBinding, updateRagBinding, deleteRagBinding, fetchRagBindingModels, saveRagModelAlias, deleteRagModelAlias, fetchRagModelsForType, addOrUpdateRagAlias, deleteRagAlias, fetchAvailableRagVectorizers,
 
         fetchZooRepositories, addZooRepository, deleteZooRepository, pullZooRepository, pullAllZooRepositories,

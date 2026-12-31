@@ -1,6 +1,6 @@
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue';
+import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useDiscussionsStore } from '../../stores/discussions';
 import { useVoicesStore } from '../../stores/voices';
@@ -25,6 +25,9 @@ import IconPlayCircle from '../../assets/icons/IconPlayCircle.vue';
 import IconPlus from '../../assets/icons/IconPlus.vue';
 import IconWeb from '../../assets/icons/ui/IconWeb.vue';
 import IconPaperclip from '../../assets/icons/ui/IconPaperclip.vue';
+import IconArrowDownTray from '../../assets/icons/IconArrowDownTray.vue';
+import IconChatBubbleLeftRight from '../../assets/icons/IconChatBubbleLeftRight.vue';
+import VisualizerStage from './VisualizerStage.vue';
 
 const props = defineProps({
     // Selected voice project, owned by the Voices Studio sidebar (the shared
@@ -115,6 +118,17 @@ const workspaceTab = ref('source');
 // When the user plays a specific HTML file from the workspace list, this title
 // overrides the auto-detected latest HTML artefact for the preview iframe.
 const previewOverrideTitle = ref('');
+// File currently opened in the center stage (owned here so BOTH the file rail
+// and the stage stay in sync, and the stage iframe can be recorded for export).
+const selectedFile = ref('');
+const transcribingFile = ref('');
+
+const companionTabs = [
+    { id: 'chat', label: 'Chat' },
+    { id: 'settings', label: 'Settings' },
+    { id: 'material', label: 'Material' },
+];
+
 
 const VIZ_LANGUAGES = [
     { code: 'auto', name: 'Auto-detect' },
@@ -999,31 +1013,38 @@ function serveHtmlUrl(title, version = null) {
     return `/api/discussions/${vizDiscussionId.value}/artefacts/${encodeURIComponent(title)}/serve_html?${params.toString()}`;
 }
 
+/**
+ * Open the modal player for the HTML file currently shown in the center stage
+ * (falls back to the latest generated HTML when nothing is selected).
+ */
 function openPreview() {
-    if (!previewArtefact.value) {
+    const title = isSelectedHtml.value ? selectedFile.value : previewArtefact.value?.title;
+    if (!title) {
         uiStore.addNotification('Build the visualizer first.', 'warning');
         return;
     }
-    previewNonce.value = Date.now();
-    showPreview.value = true;
-    // The modal player is how Play reaches the user regardless of which
-    // companion tab is open (the inline preview lives inside a tab).
-    openPlayer(previewUrl.value);
-}
-
-/**
- * Play a specific HTML file picked from the workspace file list: mark it as the
- * preview artefact by title and open it in the player modal.
- */
-function playHtmlFromWorkspace(title) {
-    if (!title || !vizDiscussionId.value) return;
     previewOverrideTitle.value = title;
     previewNonce.value = Date.now();
     showPreview.value = true;
-    openPlayer(serveHtmlUrl(title));
+    openPlayer(serveHtmlUrl(title, selectedFileArtefact.value?.version));
 }
 
 const exportingVideo = ref(false);
+
+/**
+ * Pick the iframe to record: the center stage when the open file is HTML,
+ * otherwise the modal player. Returns null when neither has a live frame.
+ */
+async function resolveRecordIframe() {
+    if (isSelectedHtml.value && stageRef.value) {
+        const frame = await stageRef.value.getStageIframe();
+        if (frame) return { iframe: frame, title: selectedFile.value };
+    }
+    if (playerIframe.value) {
+        return { iframe: playerIframe.value, title: previewArtefact.value?.title || '' };
+    }
+    return null;
+}
 
 /**
  * Record the running visualizer (canvas + audio) into a downloadable video.
@@ -1032,15 +1053,15 @@ const exportingVideo = ref(false);
  */
 async function exportVideoFromPlayer() {
     if (exportingVideo.value || exportBusy.value) return;
-    const iframe = playerIframe.value;
-    if (!iframe) {
+    const target = await resolveRecordIframe();
+    if (!target) {
         uiStore.addNotification('Open the visualizer first.', 'warning');
         return;
     }
     exportingVideo.value = true;
     try {
-        const blob = await recordVideo(iframe);
-        const base = (previewArtefact.value?.title || 'visualizer').replace(/\.[A-Za-z0-9]+$/, '');
+        const blob = await recordVideo(target.iframe);
+        const base = (target.title || 'visualizer').replace(/\.[A-Za-z0-9]+$/, '');
         const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
         downloadBlob(blob, `${base}.${ext}`);
         uiStore.addNotification('Video exported.', 'success');
@@ -1048,6 +1069,54 @@ async function exportVideoFromPlayer() {
         uiStore.addNotification(e?.message || 'Could not export the video.', 'error');
     } finally {
         exportingVideo.value = false;
+    }
+}
+
+/** The file opened in the center stage. */
+const selectedFileArtefact = computed(() =>
+    (Array.isArray(allProjectArtefacts.value) ? allProjectArtefacts.value : [])
+        .find(a => a && a.title === selectedFile.value) || null
+);
+
+const selectedExt = computed(() => {
+    const m = /\.([A-Za-z0-9]+)$/.exec(selectedFile.value || '');
+    return m ? m[1].toLowerCase() : '';
+});
+
+const isSelectedHtml = computed(() => ['html', 'htm'].includes(selectedExt.value));
+
+/** serve_html URL for the file currently open in the stage (HTML only). */
+const stageServeUrl = computed(() => {
+    if (!vizDiscussionId.value || !selectedFile.value || !isSelectedHtml.value) return '';
+    return serveHtmlUrl(selectedFile.value, selectedFileArtefact.value?.version) || '';
+});
+
+const stageRef = ref(null);
+
+/** Open a file in the center stage. */
+function selectWorkspaceFile(title) {
+    selectedFile.value = title || '';
+    if (isSelectedHtml.value) {
+        previewOverrideTitle.value = selectedFile.value;
+        previewNonce.value = Date.now();
+    }
+}
+
+/** Refresh the project files after a stage edit/upload. */
+async function refreshWorkspaceFiles() {
+    if (!vizDiscussionId.value) return;
+    try { await discussionsStore.fetchArtefacts(vizDiscussionId.value); } catch (_) { /* noop */ }
+}
+
+/** Transcribe the audio file opened in the stage. */
+async function transcribeStageFile() {
+    if (!selectedFile.value || transcribingFile.value) return;
+    transcribingFile.value = true;
+    try {
+        const title = selectedFile.value;
+        await handleWorkspaceAudioTranscribe({ title });
+    } finally {
+        transcribingFile.value = false;
     }
 }
 
@@ -1087,13 +1156,66 @@ async function downloadBundle() {
 }
 
 
+/**
+ * Companion-driven video export (export_visualizer_video tool).
+ *
+ * The backend asks the tab that owns the live visualizer to record it and upload
+ * the WebM, which is then stored as a workspace artefact. Mirrors the Apps Studio
+ * screenshot round-trip: WS request → window event → record → POST back.
+ */
+async function handleCompanionVideoExport(event) {
+    const detail = event?.detail || {};
+    const requestId = detail.request_id || '';
+    const discussionId = detail.discussion_id || vizDiscussionId.value;
+    if (!discussionId) return;
+    if (exportingVideo.value || exportBusy.value) return;
+
+    // Make sure the visualizer we are about to record is actually on stage.
+    const title = detail.title
+        || (isSelectedHtml.value ? selectedFile.value : '')
+        || previewArtefact.value?.title
+        || '';
+    if (title && title !== selectedFile.value) {
+        selectWorkspaceFile(title);
+        await nextTick();
+        // Give the stage iframe a moment to load the page before capturing.
+        await new Promise(resolve => setTimeout(resolve, 800));
+    }
+
+    const target = await resolveRecordIframe();
+    if (!target) return;
+
+    exportingVideo.value = true;
+    try {
+        const blob = await recordVideo(target.iframe);
+        const form = new FormData();
+        form.append('request_id', requestId);
+        form.append('title', target.title || title || 'visualizer');
+        form.append('file', blob, `${(target.title || 'visualizer').replace(/\.[A-Za-z0-9]+$/, '')}.webm`);
+        await apiClient.post(`/api/voices-studio/video-export/${discussionId}`, form, {
+            headers: { 'Content-Type': 'multipart/form-data' },
+        });
+        uiStore.addNotification('Visualizer video exported to the workspace.', 'success');
+        await refreshWorkspaceFiles();
+        const base = (target.title || 'visualizer').replace(/\.[A-Za-z0-9]+$/, '');
+        selectWorkspaceFile(`${base}.webm`);
+    } catch (e) {
+        console.warn('Companion video export failed:', e);
+        uiStore.addNotification(e?.message || 'Could not export the visualizer video.', 'error');
+    } finally {
+        exportingVideo.value = false;
+    }
+}
+
 onMounted(() => {
     if (Array.isArray(voices.value) && voices.value.length === 0) {
         voicesStore.fetchVoices();
     }
+    window.addEventListener('lollms:visualizer-video-export', handleCompanionVideoExport);
 });
 
 onUnmounted(() => {
+    window.removeEventListener('lollms:visualizer-video-export', handleCompanionVideoExport);
     if (recordedAudioUrl.value) {
         try { URL.revokeObjectURL(recordedAudioUrl.value); } catch (_) { /* noop */ }
     }
@@ -1109,47 +1231,381 @@ watch(() => previewArtefact.value?.updated_at, () => {
 </script>
 
 <template>
-    <div class="h-full w-full flex min-h-0 bg-gray-50 dark:bg-gray-950">
-        <!-- Left: artefact workspace (Apps Studio split layout) -->
-        <div class="flex-1 min-w-0 p-5 sm:p-6 overflow-y-auto custom-scrollbar">
-            <div class="w-full max-w-6xl mx-auto">
-                <div class="w-full space-y-6">
-                    <!-- No project selected -->
-                    <div v-if="!activeProject" class="text-center py-10 text-sm text-gray-400 italic">
-                        Select or create a voice project in the sidebar to begin.
-                    </div>
+    <div class="relative h-full w-full flex flex-col min-h-0 overflow-hidden bg-gray-50 dark:bg-gray-950">
+        <!-- No project selected -->
+        <div v-if="!activeProject" class="h-full w-full flex items-center justify-center text-sm text-gray-400 italic">
+            Select or create a voice project in the sidebar to begin.
+        </div>
 
-                    <!-- ACTIVE PROJECT -->
-                    <template v-else>
-                        <!-- Studio bar: project title + companion toggle (Apps Studio layout) -->
-                        <div class="flex items-center justify-between gap-3">
-                            <div class="min-w-0">
-                                <h2 class="text-base font-bold text-gray-900 dark:text-white truncate">
-                                    {{ activeProject.title }}
-                                </h2>
-                                <p class="text-[11px] text-gray-500 truncate">Text Visualizer workspace</p>
+        <!-- ACTIVE PROJECT: full-bleed studio (rail | stage | companion) -->
+        <template v-else>
+            <!-- Studio bar: project title + companion toggle -->
+            <div class="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 shrink-0">
+                <div class="min-w-0">
+                    <h2 class="text-sm font-bold text-gray-900 dark:text-white truncate">
+                        {{ activeProject.title }}
+                    </h2>
+                    <p class="text-[11px] text-gray-500 truncate">Text Visualizer workspace</p>
+                </div>
+                <button
+                    type="button"
+                    class="btn btn-secondary btn-xs flex items-center gap-1.5 shrink-0"
+                    :class="companionOpen ? 'ring-2 ring-indigo-400' : ''"
+                    :title="companionOpen ? 'Hide the companion' : 'Show the companion'"
+                    @click="companionOpen = !companionOpen"
+                >
+                    <IconChatBubbleLeftRight class="w-3.5 h-3.5 text-indigo-500" />
+                    <span>Companion</span>
+                </button>
+            </div>
+
+            <!-- Body: file rail | center stage | companion -->
+            <div class="flex-1 min-h-0 flex overflow-hidden">
+                <!-- Left: file rail (fixed width) -->
+                <aside class="w-[260px] shrink-0 h-full min-h-0 border-r border-gray-200 dark:border-gray-800">
+                    <WorkspaceFilesPanel
+                        :discussion-id="vizDiscussionId"
+                        :files="allProjectArtefacts"
+                        :selected="selectedFile"
+                        @download-bundle="downloadBundle"
+                        @select="selectWorkspaceFile"
+                        @updated="refreshWorkspaceFiles"
+                    />
+                </aside>
+
+                <!-- Center: the stage takes ALL remaining space -->
+                <section class="flex-1 min-w-0 min-h-0 h-full overflow-hidden">
+                    <VisualizerStage
+                        ref="stageRef"
+                        :discussion-id="vizDiscussionId"
+                        :file="selectedFileArtefact"
+                        :selected="selectedFile"
+                        :serve-url="stageServeUrl"
+                        :export-busy="exportingVideo || exportBusy"
+                        :transcribing="transcribingFile"
+                        @play="openPreview"
+                        @export-video="exportVideoFromPlayer"
+                        @transcribe-audio="transcribeStageFile"
+                        @updated="refreshWorkspaceFiles"
+                    />
+                </section>
+
+                <!-- Right: docked companion column -->
+                <aside
+                    v-if="companionOpen"
+                    class="w-[440px] shrink-0 h-full min-h-0 border-l border-gray-200 dark:border-gray-800"
+                >
+                    <VisualizerCompanion
+                        :open="companionOpen"
+                        :discussion-id="vizDiscussionId"
+                        :project-title="activeProject?.title || ''"
+                        :tabs="companionTabs"
+                        @update:open="companionOpen = $event"
+                    >
+                        <!-- Settings tab: source + design brief + transcript -->
+                        <template #tab-settings>
+                            <div class="space-y-3">
+                                <!-- Source card -->
+                                <div class="bg-white dark:bg-gray-800 p-4 rounded-2xl border border-gray-200 dark:border-gray-700 space-y-4">
+                                    <div class="flex items-center justify-between border-b dark:border-gray-700 pb-3 gap-2 flex-wrap">
+                                        <div class="flex items-center gap-2 min-w-0">
+                                            <span class="text-[10px] font-black uppercase tracking-widest text-indigo-500">Project</span>
+                                        </div>
+                                        <div class="flex items-center gap-2">
+                                            <label class="text-[10px] font-bold uppercase tracking-wider text-gray-400">Language</label>
+                                            <select v-model="vizLanguage" class="input-field !text-xs max-w-[150px]">
+                                                <option v-for="lang in VIZ_LANGUAGES" :key="lang.code" :value="lang.code">{{ lang.name }}</option>
+                                            </select>
+                                        </div>
+                                    </div>
+
+                                    <!-- Source mode toggle -->
+                                    <div class="flex items-center gap-1 bg-gray-100 dark:bg-gray-900 p-1 rounded-xl w-fit">
+                                        <button @click="sourceMode = 'audio'" class="px-3 py-1.5 text-[10px] font-black uppercase rounded-lg transition-all" :class="sourceMode === 'audio' ? 'bg-white dark:bg-gray-700 text-indigo-600 shadow-sm' : 'text-gray-500'">Audio</button>
+                                        <button @click="sourceMode = 'text'" class="px-3 py-1.5 text-[10px] font-black uppercase rounded-lg transition-all" :class="sourceMode === 'text' ? 'bg-white dark:bg-gray-700 text-indigo-600 shadow-sm' : 'text-gray-500'">Paste Text</button>
+                                    </div>
+
+                                    <!-- Audio capture -->
+                                    <div v-if="sourceMode === 'audio'" class="space-y-3">
+                                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                            <div class="p-4 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700 flex flex-col items-center justify-center text-center space-y-2">
+                                                <span class="text-[10px] font-bold uppercase tracking-wider text-gray-400">Record</span>
+                                                <button @click="toggleRecording" class="btn btn-sm w-full py-2 flex items-center justify-center gap-2" :class="isRecording ? 'btn-danger animate-pulse' : 'btn-primary'" :disabled="isTranscribing">
+                                                    <IconStopCircle v-if="isRecording" class="w-4 h-4" />
+                                                    <IconMicrophone v-else class="w-4 h-4" />
+                                                    <span>{{ isRecording ? 'Stop Recording' : 'Start Recording' }}</span>
+                                                </button>
+                                            </div>
+                                            <div class="p-4 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700 flex flex-col items-center justify-center text-center space-y-2">
+                                                <span class="text-[10px] font-bold uppercase tracking-wider text-gray-400">Upload Audio</span>
+                                                <label class="btn btn-secondary btn-sm w-full py-2 flex items-center justify-center gap-2 cursor-pointer" :class="{'opacity-50 pointer-events-none': isTranscribing}">
+                                                    <IconArrowUpTray class="w-4 h-4" />
+                                                    <span>Select Audio File</span>
+                                                    <input type="file" @change="handleFileUpload" class="hidden" accept="audio/*,.wav,.mp3,.ogg,.m4a">
+                                                </label>
+                                            </div>
+                                        </div>
+
+                                        <!-- Synthesize a voice from text and use it as the source audio -->
+                                        <div class="p-3 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700 space-y-2">
+                                            <span class="text-xs font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5">
+                                                <IconSparkles class="w-3.5 h-3.5 text-indigo-500" /> Synthesize Voice
+                                            </span>
+                                            <div class="flex flex-col gap-2">
+                                                <select v-model="synthVoiceId" class="input-field !text-xs flex-1 min-w-0" :disabled="synthBusy">
+                                                    <option value="">Active voice (default)</option>
+                                                    <option v-for="v in voices" :key="v.id" :value="v.id">{{ v.alias }}</option>
+                                                </select>
+                                                <button
+                                                    @click="synthesizeVoiceAsSource"
+                                                    type="button"
+                                                    class="btn btn-primary btn-sm py-2 px-4 flex items-center justify-center gap-2"
+                                                    :disabled="synthBusy || isTranscribing || !resolveSynthText()"
+                                                    title="Synthesize the current text with the chosen voice and use it as the source audio"
+                                                >
+                                                    <IconAnimateSpin v-if="synthBusy" class="w-4 h-4 animate-spin" />
+                                                    <IconSparkles v-else class="w-4 h-4" />
+                                                    <span>{{ synthBusy ? 'Synthesizing…' : 'Synthesize Audio' }}</span>
+                                                </button>
+                                            </div>
+                                            <p class="text-[10px] text-gray-400">Uses the text above (paste text or transcribed) and the selected voice. The synthesized audio becomes the project's source audio for the rest of the workflow.</p>
+                                        </div>
+
+                                        <div v-if="recordedAudioUrl" class="p-3 bg-gray-50 dark:bg-gray-900/50 rounded-xl border dark:border-gray-700 space-y-1">
+                                            <div class="flex items-center justify-between">
+                                                <span class="text-[10px] font-bold text-gray-400 uppercase">Source Audio (bundled with the project)</span>
+                                                <span v-if="sourceAudioUploaded" class="text-[10px] font-bold text-emerald-600 flex items-center gap-1">
+                                                    <IconCheckCircle class="w-3 h-3" /> Saved to workspace
+                                                </span>
+                                            </div>
+                                            <audio :src="recordedAudioUrl" controls class="w-full h-8"></audio>
+                                        </div>
+
+                                        <!-- Live transcription progress bar + Stop -->
+                                        <div v-if="isTranscribing || (transcribeProgress > 0 && transcribeProgress < 100)" class="space-y-1">
+                                            <div class="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider gap-2">
+                                                <span class="text-indigo-500 truncate">{{ transcribeStage || 'Transcribing…' }}</span>
+                                                <div class="flex items-center gap-2 shrink-0">
+                                                    <span class="text-gray-400">{{ Math.round(transcribeProgress) }}%</span>
+                                                    <button
+                                                        v-if="isTranscribing"
+                                                        @click="stopTranscription"
+                                                        class="btn btn-danger btn-xs flex items-center gap-1"
+                                                        title="Stop transcription"
+                                                    >
+                                                        <IconStopCircle class="w-3 h-3" />
+                                                        <span>Stop</span>
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            <div class="w-full h-2 rounded-full bg-gray-200 dark:bg-gray-700 overflow-hidden">
+                                                <div
+                                                    class="h-full rounded-full bg-gradient-to-r from-indigo-500 to-fuchsia-500 transition-all duration-300"
+                                                    :style="{ width: Math.max(2, transcribeProgress) + '%' }"
+                                                ></div>
+                                            </div>
+                                        </div>
+                                        <div v-if="transcribeError" class="text-[11px] font-medium text-red-500 flex items-center gap-1.5">
+                                            <IconStopCircle class="w-3.5 h-3.5" /> {{ transcribeError }}
+                                        </div>
+
+                                        <div class="flex justify-end">
+                                            <button @click="runTranscription" :disabled="isBusy || !recordedAudioBlob" class="btn btn-primary px-5 py-2 rounded-2xl shadow-lg flex items-center gap-2">
+                                                <IconAnimateSpin v-if="isTranscribing" class="w-4 h-4 animate-spin" />
+                                                <IconCheckCircle v-else class="w-4 h-4" />
+                                                <span>{{ isTranscribing ? 'Transcribing…' : 'Transcribe with Timestamps' }}</span>
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    <!-- Text input -->
+                                    <div v-else class="space-y-2">
+                                        <div class="flex items-center justify-between gap-2">
+                                            <label class="text-xs font-black uppercase tracking-widest text-gray-400">Text to Visualize</label>
+                                            <button
+                                                @click="openAiTextModal"
+                                                type="button"
+                                                class="btn btn-secondary btn-xs flex items-center gap-1.5"
+                                                title="Rewrite this text with AI, or create text from a prompt if empty"
+                                            >
+                                                <IconSparkles class="w-3.5 h-3.5 text-indigo-500" />
+                                                <span>{{ manualText.trim() ? 'Rewrite with AI' : 'Write with AI' }}</span>
+                                            </button>
+                                        </div>
+                                        <textarea v-model="manualText" rows="8" class="w-full p-3 bg-gray-50 dark:bg-gray-900 rounded-xl border dark:border-gray-700 text-sm leading-relaxed resize-y" placeholder="Paste the text you want to visualize. Without timestamps the animation will be paced evenly across the text."></textarea>
+
+                                        <div class="p-3 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700 space-y-2">
+                                            <span class="text-xs font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5">
+                                                <IconSparkles class="w-3.5 h-3.5 text-indigo-500" /> Generate Audio from Text
+                                            </span>
+                                            <div class="flex flex-col gap-2">
+                                                <select v-model="synthVoiceId" class="input-field !text-xs flex-1 min-w-0" :disabled="synthBusy || isTranscribing">
+                                                    <option value="">Active voice (default)</option>
+                                                    <option v-for="v in voices" :key="v.id" :value="v.id">{{ v.alias }}</option>
+                                                </select>
+                                                <button
+                                                    @click="synthesizeVoiceAsSource"
+                                                    type="button"
+                                                    class="btn btn-primary btn-sm py-2 px-4 flex items-center justify-center gap-2"
+                                                    :disabled="synthBusy || isTranscribing || !manualText.trim()"
+                                                    title="Synthesize this text with the chosen voice, then transcribe it to get the timing waypoints"
+                                                >
+                                                    <IconAnimateSpin v-if="synthBusy || isTranscribing" class="w-4 h-4 animate-spin" />
+                                                    <IconSparkles v-else class="w-4 h-4" />
+                                                    <span>{{ synthBusy ? 'Synthesizing…' : (isTranscribing ? 'Transcribing…' : 'Generate Audio from Text') }}</span>
+                                                </button>
+                                            </div>
+                                            <p class="text-[10px] text-gray-400">An audio track is required for this studio: the text is spoken with the selected voice, then transcribed to obtain per-word timing waypoints. The synthesized audio becomes the project's source audio.</p>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <!-- Design brief & generation -->
+                                <div v-if="hasSource" class="bg-white dark:bg-gray-800 p-4 rounded-2xl border border-gray-200 dark:border-gray-700 space-y-3">
+                                    <div class="border-b dark:border-gray-700 pb-3">
+                                        <h3 class="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                                            <IconCode class="w-4 h-4 text-indigo-500" /> Animation Design Brief
+                                        </h3>
+                                        <p class="text-[11px] text-gray-500">Describe the look, the sync behavior, and the library. The assistant builds a self-contained HTML artefact synced to the timestamps.</p>
+                                    </div>
+
+                                    <div class="space-y-3">
+                                        <div>
+                                            <label class="text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1 block">Visual Style</label>
+                                            <textarea v-model="visualStyle" rows="2" class="input-field w-full text-xs resize-none" placeholder="e.g. Retro VHS glitch with big bold words"></textarea>
+                                        </div>
+                                        <div>
+                                            <label class="text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1 block">Animation Library</label>
+                                            <select v-model="library" class="input-field w-full text-xs">
+                                                <option v-for="lib in ANIMATION_LIBRARIES" :key="lib.value" :value="lib.value">{{ lib.label }}</option>
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label class="text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1 block">Sync Focus (what lights up with the words)</label>
+                                            <textarea v-model="syncFocus" rows="2" class="input-field w-full text-xs resize-none" placeholder="e.g. Each spoken word scales up and fades as said; a waveform pulses to the beat."></textarea>
+                                        </div>
+                                    </div>
+
+                                    <WaitingIndicator
+                                        v-if="isGenerating"
+                                        :detail="generatingActivity.detail"
+                                        :phase="generatingActivity.phase"
+                                    />
+
+                                    <div class="flex justify-end gap-2">
+                                        <button
+                                            v-if="isGenerating"
+                                            @click="stopVisualizerGeneration"
+                                            class="btn btn-danger px-5 py-2 rounded-xl shadow-lg flex items-center gap-2"
+                                            title="Stop generating the visualizer"
+                                        >
+                                            <IconStopCircle class="w-4 h-4" />
+                                            <span>Stop</span>
+                                        </button>
+                                        <button v-else @click="generateVisualizer" :disabled="isGenerating" class="btn btn-primary px-5 py-2 rounded-xl shadow-lg flex items-center gap-2">
+                                            <IconSparkles class="w-4 h-4" />
+                                            <span>Build Visualizer</span>
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <!-- Timed transcript -->
+                                <div v-if="sourceMode === 'audio' && hasSource" class="bg-white dark:bg-gray-800 p-4 rounded-2xl border border-gray-200 dark:border-gray-700 space-y-3">
+                                    <div class="flex items-center justify-between">
+                                        <span class="text-xs font-black uppercase tracking-widest text-primary flex items-center gap-2">
+                                            <IconPencil class="w-4 h-4" /> Timed Transcript
+                                        </span>
+                                        <span class="text-[10px] text-gray-400">{{ timedSegments.length }} segment(s) · editable</span>
+                                    </div>
+                                    <textarea v-model="transcript" rows="8" class="w-full p-3 bg-gray-50 dark:bg-gray-900 rounded-xl border dark:border-gray-700 text-sm leading-relaxed resize-y" placeholder="Editable transcript…"></textarea>
+                                    <details v-if="timedSegments.length" class="text-[11px]">
+                                        <summary class="cursor-pointer font-bold text-gray-500">Show timing segments</summary>
+                                        <ul class="mt-2 space-y-0.5 font-mono text-gray-600 dark:text-gray-400 max-h-40 overflow-y-auto custom-scrollbar">
+                                            <li v-for="(seg, i) in timedSegments" :key="i">[{{ formatTimestamp(seg.start) }} - {{ seg.end != null ? formatTimestamp(seg.end) : '…' }}] {{ seg.text }}</li>
+                                        </ul>
+                                    </details>
+                                </div>
+
+                                <!-- Refine an existing visualizer -->
+                                <div v-if="previewArtefact" class="bg-white dark:bg-gray-800 p-4 rounded-2xl border border-gray-200 dark:border-gray-700 space-y-3">
+                                    <div class="border-b dark:border-gray-700 pb-3">
+                                        <h3 class="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                                            <IconPencil class="w-4 h-4 text-indigo-500" /> Refine the Visualization
+                                        </h3>
+                                        <p class="text-[11px] text-gray-500">Describe what to change. The assistant updates the existing HTML in place, keeping the audio in sync.</p>
+                                    </div>
+                                    <WaitingIndicator
+                                        v-if="isGenerating"
+                                        :detail="generatingActivity.detail || 'Updating the visualizer…'"
+                                        :phase="generatingActivity.phase"
+                                    />
+                                    <div class="space-y-2">
+                                        <textarea
+                                            v-model="updatePrompt"
+                                            rows="3"
+                                            class="input-field w-full text-sm resize-none"
+                                            placeholder="e.g. Make the bars blue and add a bouncing title; speed up the word transitions."
+                                            @keydown.enter.exact.prevent="updateVisualizer"
+                                        ></textarea>
+                                        <div class="flex justify-end gap-2">
+                                            <button
+                                                v-if="isGenerating"
+                                                @click="stopVisualizerGeneration"
+                                                class="btn btn-danger px-4 py-2 rounded-xl shadow-lg flex items-center gap-2"
+                                                title="Stop updating the visualizer"
+                                            >
+                                                <IconStopCircle class="w-4 h-4" />
+                                                <span>Stop</span>
+                                            </button>
+                                            <button
+                                                v-else
+                                                @click="updateVisualizer"
+                                                :disabled="isGenerating || !updatePrompt.trim()"
+                                                class="btn btn-primary px-4 py-2 rounded-xl shadow-lg flex items-center gap-2"
+                                            >
+                                                <IconSparkles class="w-4 h-4" />
+                                                <span>Update Visualizer</span>
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
                             </div>
-                            <button
-                                type="button"
-                                class="btn btn-secondary btn-xs flex items-center gap-1.5 shrink-0"
-                                :class="companionOpen ? 'ring-2 ring-indigo-400' : ''"
-                                :title="companionOpen ? 'Hide the companion' : 'Show the companion'"
-                                @click="companionOpen = !companionOpen"
-                            >
-                                <IconChatBubbleLeftRight class="w-3.5 h-3.5 text-indigo-500" />
-                                <span>Companion</span>
-                            </button>
-                        </div>
+                        </template>
 
-                        <!-- Main area: the artefacts workspace (list + editor/preview) -->
-                        <WorkspaceFilesPanel
-                            :discussion-id="vizDiscussionId"
-                            :files="allProjectArtefacts"
-                            @download-bundle="downloadBundle"
-                            @play-html="playHtmlFromWorkspace"
-                            @transcribe-audio="handleWorkspaceAudioTranscribe"
-                        /></
-                        <!-- Visualizer player modal (Play + Export video) -->
+                        <!-- Material tab -->
+                        <template #tab-material>
+                            <div class="bg-white dark:bg-gray-800 p-4 rounded-2xl border border-gray-200 dark:border-gray-700 space-y-3">
+                                <div class="border-b dark:border-gray-700 pb-3">
+                                    <h3 class="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                                        <IconPaperclip class="w-4 h-4 text-indigo-500" /> Project Material
+                                    </h3>
+                                    <p class="text-[11px] text-gray-500">Feed the visualizer more source material — write a note, upload files as-is, or pull in a web page.</p>
+                                </div>
+                                <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                    <button @click="openCreateMaterial" class="p-2.5 rounded-xl text-left transition-colors flex items-center gap-2.5 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-900/50">
+                                        <IconPencil class="w-4 h-4 text-orange-500 shrink-0" />
+                                        <div class="min-w-0"><p class="text-xs font-bold truncate text-gray-800 dark:text-gray-200">Write a Note</p><p class="text-[9px] text-gray-400">Create blank artefact</p></div>
+                                    </button>
+                                    <button @click="triggerMaterialUpload" :disabled="isAddingMaterial" class="p-2.5 rounded-xl text-left transition-colors flex items-center gap-2.5 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-900/50" :class="{ 'opacity-60 pointer-events-none': isAddingMaterial }">
+                                        <IconAnimateSpin v-if="isAddingMaterial" class="w-4 h-4 text-emerald-500 shrink-0 animate-spin" />
+                                        <IconPlus v-else class="w-4 h-4 text-emerald-500 shrink-0" />
+                                        <div class="min-w-0"><p class="text-xs font-bold truncate text-gray-800 dark:text-gray-200">{{ isAddingMaterial ? 'Uploading…' : 'Upload Files' }}</p><p class="text-[9px] text-gray-400">Preserve as-is</p></div>
+                                    </button>
+                                    <button @click="openImportFromInternet" class="p-2.5 rounded-xl text-left transition-colors flex items-center gap-2.5 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-900/50">
+                                        <IconWeb class="w-4 h-4 text-cyan-500 shrink-0" />
+                                        <div class="min-w-0"><p class="text-xs font-bold truncate text-gray-800 dark:text-gray-200">From the Internet</p><p class="text-[9px] text-gray-400">Web, Wiki, YouTube…</p></div>
+                                    </button>
+                                </div>
+                                <input ref="materialFileInput" type="file" multiple class="hidden" @change="handleMaterialFiles" accept=".pdf,.docx,.doc,.txt,.md,.csv,.json,.html,.xml,.py,.js,.ts,.css,image/*">
+                            </div>
+                        </template>
+                    </VisualizerCompanion>
+                </aside>
+            </div>
+        </template>
+
+        <!-- Visualizer player modal (Play + Export video) -->
+        <template v-if="activeProject">
                         <div
                             v-if="playerOpen"
                             class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
@@ -1246,356 +1702,5 @@ watch(() => previewArtefact.value?.updated_at, () => {
                             </div>
                         </div>
                     </template>
-                </div>
-            </div>
-        </div>
-
-        <!-- Right: docked companion column (same layout as Apps Studio) -->
-        <div
-            v-if="activeProject && companionOpen"
-            class="w-[440px] shrink-0 h-full min-h-0"
-        >
-            <VisualizerCompanion
-                :open="companionOpen"
-                :discussion-id="vizDiscussionId"
-                :project-title="activeProject?.title || ''"
-                @update:open="companionOpen = $event"
-            >
-                            <template #tab-build>
-                        <div class="bg-white dark:bg-gray-800 p-4 rounded-2xl border border-gray-200 dark:border-gray-700 space-y-4">
-                            <div class="flex items-center justify-between border-b dark:border-gray-700 pb-3 gap-4 flex-wrap">
-                                <div class="flex items-center gap-2">
-                                    <span class="text-[10px] font-black uppercase tracking-widest text-indigo-500">Project</span>
-                                    <span class="font-bold text-gray-900 dark:text-white">{{ activeProject.title }}</span>
-                                </div>
-                                <div class="flex items-center gap-2">
-                                    <label class="text-[10px] font-bold uppercase tracking-wider text-gray-400">Language</label>
-                                    <select v-model="vizLanguage" class="input-field !text-xs max-w-[170px]">
-                                        <option v-for="lang in VIZ_LANGUAGES" :key="lang.code" :value="lang.code">{{ lang.name }}</option>
-                                    </select>
-
-                                </div>
-                            </div>
-
-                            <!-- Source mode toggle -->
-                            <div class="flex items-center gap-1 bg-gray-100 dark:bg-gray-900 p-1 rounded-xl w-fit">
-                                <button @click="sourceMode = 'audio'" class="px-3 py-1.5 text-[10px] font-black uppercase rounded-lg transition-all" :class="sourceMode === 'audio' ? 'bg-white dark:bg-gray-700 text-indigo-600 shadow-sm' : 'text-gray-500'">Audio</button>
-                                <button @click="sourceMode = 'text'" class="px-3 py-1.5 text-[10px] font-black uppercase rounded-lg transition-all" :class="sourceMode === 'text' ? 'bg-white dark:bg-gray-700 text-indigo-600 shadow-sm' : 'text-gray-500'">Paste Text</button>
-                            </div>
-
-                            <!-- Audio capture -->
-                            <div v-if="sourceMode === 'audio'" class="space-y-3">
-                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                    <div class="p-5 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700 flex flex-col items-center justify-center text-center space-y-3">
-                                        <span class="text-xs font-bold uppercase tracking-wider text-gray-400">Record</span>
-                                        <button @click="toggleRecording" class="btn btn-sm w-full py-2.5 flex items-center justify-center gap-2" :class="isRecording ? 'btn-danger animate-pulse' : 'btn-primary'" :disabled="isTranscribing">
-                                            <IconStopCircle v-if="isRecording" class="w-4 h-4" />
-                                            <IconMicrophone v-else class="w-4 h-4" />
-                                            <span>{{ isRecording ? 'Stop Recording' : 'Start Recording' }}</span>
-                                        </button>
-                                    </div>
-                                    <div class="p-5 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700 flex flex-col items-center justify-center text-center space-y-3">
-                                        <span class="text-xs font-bold uppercase tracking-wider text-gray-400">Upload Audio</span>
-                                        <label class="btn btn-secondary btn-sm w-full py-2.5 flex items-center justify-center gap-2 cursor-pointer" :class="{'opacity-50 pointer-events-none': isTranscribing}">
-                                            <IconArrowUpTray class="w-4 h-4" />
-                                            <span>Select Audio File</span>
-                                            <input type="file" @change="handleFileUpload" class="hidden" accept="audio/*,.wav,.mp3,.ogg,.m4a">
-                                        </label>
-                                    </div>
-                                </div>
-
-                                <!-- Synthesize a voice from text and use it as the source audio -->
-                                <div class="p-4 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700 space-y-2">
-                                    <span class="text-xs font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5">
-                                        <IconSparkles class="w-3.5 h-3.5 text-indigo-500" /> Synthesize Voice
-                                    </span>
-                                    <div class="flex flex-col sm:flex-row gap-2">
-                                        <select v-model="synthVoiceId" class="input-field !text-xs flex-1 min-w-0" :disabled="synthBusy">
-                                            <option value="">Active voice (default)</option>
-                                            <option v-for="v in voices" :key="v.id" :value="v.id">{{ v.alias }}</option>
-                                        </select>
-                                        <button
-                                            @click="synthesizeVoiceAsSource"
-                                            type="button"
-                                            class="btn btn-primary btn-sm py-2.5 px-4 flex items-center justify-center gap-2 shrink-0"
-                                            :disabled="synthBusy || isTranscribing || !resolveSynthText()"
-                                            title="Synthesize the current text with the chosen voice and use it as the source audio"
-                                        >
-                                            <IconAnimateSpin v-if="synthBusy" class="w-4 h-4 animate-spin" />
-                                            <IconSparkles v-else class="w-4 h-4" />
-                                            <span>{{ synthBusy ? 'Synthesizing…' : 'Synthesize Audio' }}</span>
-                                        </button>
-                                    </div>
-                                    <p class="text-[10px] text-gray-400">Uses the text above (paste text or transcribed) and the selected voice. The synthesized audio becomes the project's source audio for the rest of the workflow.</p>
-                                </div>
-
-                                <div v-if="recordedAudioUrl" class="p-3 bg-gray-50 dark:bg-gray-900/50 rounded-xl border dark:border-gray-700 space-y-1">
-                                    <div class="flex items-center justify-between">
-                                        <span class="text-[10px] font-bold text-gray-400 uppercase">Source Audio (bundled with the project)</span>
-                                        <span v-if="sourceAudioUploaded" class="text-[10px] font-bold text-emerald-600 flex items-center gap-1">
-                                            <IconCheckCircle class="w-3 h-3" /> Saved to workspace
-                                        </span>
-                                    </div>
-                                    <audio :src="recordedAudioUrl" controls class="w-full h-8"></audio>
-                                </div>
-
-                                <!-- Live transcription progress bar + Stop -->
-                                <div v-if="isTranscribing || (transcribeProgress > 0 && transcribeProgress < 100)" class="space-y-1">
-                                    <div class="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider gap-2">
-                                        <span class="text-indigo-500 truncate">{{ transcribeStage || 'Transcribing…' }}</span>
-                                        <div class="flex items-center gap-2 shrink-0">
-                                            <span class="text-gray-400">{{ Math.round(transcribeProgress) }}%</span>
-                                            <button
-                                                v-if="isTranscribing"
-                                                @click="stopTranscription"
-                                                class="btn btn-danger btn-xs flex items-center gap-1"
-                                                title="Stop transcription"
-                                            >
-                                                <IconStopCircle class="w-3 h-3" />
-                                                <span>Stop</span>
-                                            </button>
-                                        </div>
-                                    </div>
-                                    <div class="w-full h-2 rounded-full bg-gray-200 dark:bg-gray-700 overflow-hidden">
-                                        <div
-                                            class="h-full rounded-full bg-gradient-to-r from-indigo-500 to-fuchsia-500 transition-all duration-300"
-                                            :style="{ width: Math.max(2, transcribeProgress) + '%' }"
-                                        ></div>
-                                    </div>
-                                </div>
-                                <div v-if="transcribeError" class="text-[11px] font-medium text-red-500 flex items-center gap-1.5">
-                                    <IconStopCircle class="w-3.5 h-3.5" /> {{ transcribeError }}
-                                </div>
-
-                                <div class="flex justify-end">
-                                    <button @click="runTranscription" :disabled="isBusy || !recordedAudioBlob" class="btn btn-primary px-6 py-2.5 rounded-2xl shadow-lg flex items-center gap-2">
-                                        <IconAnimateSpin v-if="isTranscribing" class="w-4 h-4 animate-spin" />
-                                        <IconCheckCircle v-else class="w-4 h-4" />
-                                        <span>{{ isTranscribing ? 'Transcribing…' : 'Transcribe with Timestamps' }}</span>
-                                    </button>
-                                </div>
-                            </div>
-
-                            <!-- Text input -->
-                            <div v-else class="space-y-2">
-                                <div class="flex items-center justify-between gap-2">
-                                    <label class="text-xs font-black uppercase tracking-widest text-gray-400">Text to Visualize</label>
-                                    <button
-                                        @click="openAiTextModal"
-                                        type="button"
-                                        class="btn btn-secondary btn-xs flex items-center gap-1.5"
-                                        title="Rewrite this text with AI, or create text from a prompt if empty"
-                                    >
-                                        <IconSparkles class="w-3.5 h-3.5 text-indigo-500" />
-                                        <span>{{ manualText.trim() ? 'Rewrite with AI' : 'Write with AI' }}</span>
-                                    </button>
-                                </div>
-                                <textarea v-model="manualText" rows="8" class="w-full p-4 bg-gray-50 dark:bg-gray-900 rounded-xl border dark:border-gray-700 text-sm leading-relaxed resize-y" placeholder="Paste the text you want to visualize. Without timestamps the animation will be paced evenly across the text."></textarea>
-
-                                <!-- Generate audio from the pasted text (TTS), then transcribe for waypoints -->
-                                <div class="p-4 bg-gray-50 dark:bg-gray-900/50 rounded-2xl border dark:border-gray-700 space-y-2">
-                                    <span class="text-xs font-bold uppercase tracking-wider text-gray-400 flex items-center gap-1.5">
-                                        <IconSparkles class="w-3.5 h-3.5 text-indigo-500" /> Generate Audio from Text
-                                    </span>
-                                    <div class="flex flex-col sm:flex-row gap-2">
-                                        <select v-model="synthVoiceId" class="input-field !text-xs flex-1 min-w-0" :disabled="synthBusy || isTranscribing">
-                                            <option value="">Active voice (default)</option>
-                                            <option v-for="v in voices" :key="v.id" :value="v.id">{{ v.alias }}</option>
-                                        </select>
-                                        <button
-                                            @click="synthesizeVoiceAsSource"
-                                            type="button"
-                                            class="btn btn-primary btn-sm py-2.5 px-4 flex items-center justify-center gap-2 shrink-0"
-                                            :disabled="synthBusy || isTranscribing || !manualText.trim()"
-                                            title="Synthesize this text with the chosen voice, then transcribe it to get the timing waypoints"
-                                        >
-                                            <IconAnimateSpin v-if="synthBusy || isTranscribing" class="w-4 h-4 animate-spin" />
-                                            <IconSparkles v-else class="w-4 h-4" />
-                                            <span>{{ synthBusy ? 'Synthesizing…' : (isTranscribing ? 'Transcribing…' : 'Generate Audio from Text') }}</span>
-                                        </button>
-                                    </div>
-                                    <p class="text-[10px] text-gray-400">An audio track is required for this studio: the text is spoken with the selected voice, then transcribed to obtain per-word timing waypoints. The synthesized audio becomes the project's source audio.</p>
-                                </div>
-                            </div>
-                        </div>
-                        <!-- Design brief & generation -->
-                        <div v-if="hasSource" class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-4">
-                            <div class="border-b dark:border-gray-700 pb-3">
-                                <h3 class="text-base font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                                    <IconCode class="w-5 h-5 text-indigo-500" /> Animation Design Brief
-                                </h3>
-                                <p class="text-xs text-gray-500">Describe the look, the sync behavior, and the library. The assistant builds a self-contained HTML artefact synced to the timestamps.</p>
-                            </div>
-
-                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                <div>
-                                    <label class="text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1 block">Visual Style</label>
-                                    <textarea v-model="visualStyle" rows="2" class="input-field w-full text-xs resize-none" placeholder="e.g. Retro VHS glitch with big bold words"></textarea>
-                                </div>
-                                <div>
-                                    <label class="text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1 block">Animation Library</label>
-                                    <select v-model="library" class="input-field w-full text-xs">
-                                        <option v-for="lib in ANIMATION_LIBRARIES" :key="lib.value" :value="lib.value">{{ lib.label }}</option>
-                                    </select>
-                                </div>
-                            </div>
-
-                            <div>
-                                <label class="text-[10px] font-black uppercase tracking-widest text-gray-400 mb-1 block">Sync Focus (what lights up with the words)</label>
-                                <textarea v-model="syncFocus" rows="2" class="input-field w-full text-xs resize-none" placeholder="e.g. Each spoken word scales up and fades as said; a waveform pulses to the beat."></textarea>
-                            </div>
-
-                            <WaitingIndicator
-                                v-if="isGenerating"
-                                :detail="generatingActivity.detail"
-                                :phase="generatingActivity.phase"
-                            />
-
-                            <div class="flex justify-end gap-2">
-                                <button
-                                    v-if="isGenerating"
-                                    @click="stopVisualizerGeneration"
-                                    class="btn btn-danger px-6 py-2.5 rounded-xl shadow-lg flex items-center gap-2"
-                                    title="Stop generating the visualizer"
-                                >
-                                    <IconStopCircle class="w-4 h-4" />
-                                    <span>Stop</span>
-                                </button>
-                                <button v-else @click="generateVisualizer" :disabled="isGenerating" class="btn btn-primary px-6 py-2.5 rounded-xl shadow-lg flex items-center gap-2">
-                                    <IconSparkles class="w-4 h-4" />
-                                    <span>Build Visualizer</span>
-                                </button>
-                            </div>
-                        </div>
-                        <!-- Timed transcript -->
-                        <div v-if="sourceMode === 'audio' && hasSource" class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-3">
-                            <div class="flex items-center justify-between">
-                                <span class="text-xs font-black uppercase tracking-widest text-primary flex items-center gap-2">
-                                    <IconPencil class="w-4 h-4" /> Timed Transcript
-                                </span>
-                                <span class="text-[10px] text-gray-400">{{ timedSegments.length }} segment(s) · editable</span>
-                            </div>
-                            <textarea v-model="transcript" rows="10" class="w-full p-4 bg-gray-50 dark:bg-gray-900 rounded-xl border dark:border-gray-700 text-sm leading-relaxed resize-y" placeholder="Editable transcript…"></textarea>
-                            <details v-if="timedSegments.length" class="text-[11px]">
-                                <summary class="cursor-pointer font-bold text-gray-500">Show timing segments</summary>
-                                <ul class="mt-2 space-y-0.5 font-mono text-gray-600 dark:text-gray-400 max-h-40 overflow-y-auto custom-scrollbar">
-                                    <li v-for="(seg, i) in timedSegments" :key="i">[{{ formatTimestamp(seg.start) }} - {{ seg.end != null ? formatTimestamp(seg.end) : '…' }}] {{ seg.text }}</li>
-                                </ul>
-                            </details>
-                        </div>
-                            </template>
-
-                            <template #tab-preview>
-                        <!-- Live preview player -->
-                        <div v-if="previewArtefact" class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-3">
-                            <div class="flex items-center justify-between">
-                                <span class="text-xs font-black uppercase tracking-widest text-gray-400 flex items-center gap-2">
-                                    <IconPlayCircle class="w-4 h-4 text-emerald-500" /> Live Preview
-                                </span>
-                                <div class="flex items-center gap-1.5">
-                                    <button
-                                        v-if="previewArtefact"
-                                        @click="openPlayer(previewUrl)"
-                                        class="btn btn-secondary btn-xs flex items-center gap-1.5"
-                                        :disabled="exportingVideo || exportBusy"
-                                        title="Record the animation and its audio into a video file"
-                                    >
-                                        <IconAnimateSpin v-if="exportingVideo || exportBusy" class="w-3.5 h-3.5 animate-spin" />
-                                        <IconArrowDownTray v-else class="w-3.5 h-3.5" />
-                                        <span>{{ exportingVideo || exportBusy ? 'Recording…' : 'Export Video' }}</span>
-                                    </button>
-                                    <button @click="openPreview" class="btn btn-primary btn-xs flex items-center gap-1.5">
-                                        <IconPlayCircle class="w-3.5 h-3.5" />
-                                        <span>Play Visualizer</span>
-                                    </button>
-                                </div>
-                            </div>
-                            <div v-if="showPreview && previewUrl" class="rounded-2xl overflow-hidden border dark:border-gray-700 bg-black">
-                                <iframe
-                                    :key="previewNonce"
-                                    :src="previewUrl"
-                                    class="w-full"
-                                    style="height: 520px; border: 0;"
-                                    title="Visualizer preview"
-                                    allow="autoplay"
-                                ></iframe>
-                            </div>
-                            <p v-else class="text-[11px] text-gray-400 italic">
-                                Click <strong>Play Visualizer</strong> to run the generated HTML with its synced audio in place.
-                            </p>
-                        </div>
-                        <!-- Refine / update the existing visualizer -->
-                        <div v-if="previewArtefact" class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-3">
-                            <div class="border-b dark:border-gray-700 pb-3">
-                                <h3 class="text-base font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                                    <IconPencil class="w-5 h-5 text-indigo-500" /> Refine the Visualization
-                                </h3>
-                                <p class="text-xs text-gray-500">Describe what to change in the generated visualizer. The assistant updates the existing HTML in place, keeping the audio in sync.</p>
-                            </div>
-                            <WaitingIndicator
-                                v-if="isGenerating"
-                                :detail="generatingActivity.detail || 'Updating the visualizer…'"
-                                :phase="generatingActivity.phase"
-                            />
-
-                            <div class="flex items-end gap-2">
-                                <textarea
-                                    v-model="updatePrompt"
-                                    rows="3"
-                                    class="input-field flex-1 text-sm resize-none"
-                                    placeholder="e.g. Make the bars blue and add a bouncing title; slow down the word transitions; use a darker background."
-                                    @keydown.enter.exact.prevent="updateVisualizer"
-                                ></textarea>
-                                <button
-                                    v-if="isGenerating"
-                                    @click="stopVisualizerGeneration"
-                                    class="btn btn-danger px-5 py-3 rounded-xl shadow-lg flex items-center gap-2 shrink-0"
-                                    title="Stop updating the visualizer"
-                                >
-                                    <IconStopCircle class="w-4 h-4" />
-                                    <span>Stop</span>
-                                </button>
-                                <button
-                                    v-else
-                                    @click="updateVisualizer"
-                                    :disabled="isGenerating || !updatePrompt.trim()"
-                                    class="btn btn-primary px-5 py-3 rounded-xl shadow-lg flex items-center gap-2 shrink-0"
-                                >
-                                    <IconSparkles class="w-4 h-4" />
-                                    <span>Update Visualizer</span>
-                                </button>
-                            </div>
-                        </div>
-                            </template>
-
-                            <template #tab-material>
-                        <!-- Add more material to the backing discussion -->
-                        <div class="bg-white dark:bg-gray-800 p-6 rounded-3xl border border-gray-200 dark:border-gray-700 shadow-md space-y-3">
-                            <div class="border-b dark:border-gray-700 pb-3">
-                                <h3 class="text-base font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                                    <IconPaperclip class="w-5 h-5 text-indigo-500" /> Project Material
-                                </h3>
-                                <p class="text-xs text-gray-500">Feed the visualizer more source material — write a note, upload files as-is, or pull in a web page. Everything lands in the backing discussion's workspace and becomes available to the assistant.</p>
-                            </div>
-                            <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                                <button @click="openCreateMaterial" class="p-2.5 rounded-xl text-left transition-colors flex items-center gap-2.5 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-900/50">
-                                    <IconPencil class="w-4 h-4 text-orange-500 shrink-0" />
-                                    <div class="min-w-0"><p class="text-xs font-bold truncate text-gray-800 dark:text-gray-200">Write a Note</p><p class="text-[9px] text-gray-400">Create blank artefact</p></div>
-                                </button>
-                                <button @click="triggerMaterialUpload" :disabled="isAddingMaterial" class="p-2.5 rounded-xl text-left transition-colors flex items-center gap-2.5 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-900/50" :class="{ 'opacity-60 pointer-events-none': isAddingMaterial }">
-                                    <IconAnimateSpin v-if="isAddingMaterial" class="w-4 h-4 text-emerald-500 shrink-0 animate-spin" />
-                                    <IconPlus v-else class="w-4 h-4 text-emerald-500 shrink-0" />
-                                    <div class="min-w-0"><p class="text-xs font-bold truncate text-gray-800 dark:text-gray-200">{{ isAddingMaterial ? 'Uploading…' : 'Upload Files' }}</p><p class="text-[9px] text-gray-400">Preserve as-is</p></div>
-                                </button>
-                                <button @click="openImportFromInternet" class="p-2.5 rounded-xl text-left transition-colors flex items-center gap-2.5 border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-900/50">
-                                    <IconWeb class="w-4 h-4 text-cyan-500 shrink-0" />
-                                    <div class="min-w-0"><p class="text-xs font-bold truncate text-gray-800 dark:text-gray-200">From the Internet</p><p class="text-[9px] text-gray-400">Web, Wiki, YouTube…</p></div>
-                                </button>
-                            </div>
-                            <input ref="materialFileInput" type="file" multiple class="hidden" @change="handleMaterialFiles" accept=".pdf,.docx,.doc,.txt,.md,.csv,.json,.html,.xml,.py,.js,.ts,.css,image/*">
-                        </div>
-                            </template>
-                        </VisualizerCompanion>
-        </div><!-- /docked companion -->
     </div>
 </template>

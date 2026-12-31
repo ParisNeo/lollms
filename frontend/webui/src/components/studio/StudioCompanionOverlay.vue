@@ -160,8 +160,8 @@
         </footer>
       </template>
 
-      <!-- CAPABILITIES TAB -->
-      <div v-else-if="activeTab === 'capabilities'" class="flex-1 overflow-y-auto custom-scrollbar p-4 space-y-4">
+      <!-- SETTINGS TAB: capability toggles + toolset configuration -->
+      <div v-else-if="activeTab === 'settings'" class="flex-1 overflow-y-auto custom-scrollbar p-4 space-y-4">
         <p class="text-[11px] text-gray-500">
           Capability groups relevant to {{ profile.title }}. Toggles apply to this companion.
         </p>
@@ -184,9 +184,16 @@
             </span>
           </label>
         </div>
+
+        <div class="pt-3 border-t border-gray-200 dark:border-gray-800">
+          <h4 class="text-[10px] font-black uppercase tracking-widest text-gray-400 mb-2">
+            Toolset configuration
+          </h4>
+          <ToolsetConfigPanel :accent-bg="accent.bg" />
+        </div>
       </div>
 
-      <!-- TOOLS TAB -->
+      <!-- EXTRA TAB (studio-specific, label from the profile) -->
       <div v-else class="flex-1 overflow-y-auto custom-scrollbar p-4 space-y-3">
         <p class="text-[11px] text-gray-500">
           Studio-specific tools this companion owns beyond generic chat:
@@ -211,9 +218,14 @@ import { ref, computed, watch, nextTick } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useDiscussionsStore } from '../../stores/discussions';
 import MessageContentRenderer from '../ui/MessageContentRenderer/MessageContentRenderer.vue';
+import ToolsetConfigPanel from './ToolsetConfigPanel.vue';
 import IconPaperclip from '../../assets/icons/ui/IconPaperclip.vue';
 import { capabilityGroups } from '../../utils/capabilityRegistry';
-import { resolveCompanionProfile, companionAccentClasses } from '../../utils/studioCompanionProfiles';
+import {
+  resolveCompanionProfile,
+  companionAccentClasses,
+  companionTabsFor,
+} from '../../utils/studioCompanionProfiles';
 import { buildContextParts, sumContextParts } from '../../services/contextStatusParts';
 
 const props = defineProps({
@@ -232,11 +244,8 @@ const { messages, generationInProgress, activeDiscussionContextStatus } = storeT
 const resolvedProfile = computed(() => resolveCompanionProfile(props.profile));
 const accent = computed(() => companionAccentClasses(resolvedProfile.value.accent));
 
-const tabs = [
-    { id: 'chat', label: 'Chat' },
-    { id: 'capabilities', label: 'Capabilities' },
-    { id: 'tools', label: 'Tools' },
-];
+// Every companion shares the same three tabs: Chat, Settings, <studio extra>.
+const tabs = computed(() => companionTabsFor(resolvedProfile.value));
 const activeTab = ref('chat');
 
 const draft = ref('');

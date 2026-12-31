@@ -114,9 +114,30 @@ _registry_build_locks: Dict[str, threading.Lock] = {}
 _registry_lock = threading.RLock()
 
 def _registry_key(payload: Dict[str, Any]) -> str:
+    """Hash a client payload into a registry cache key.
+
+    Two kinds of value must never be hashed verbatim (nor leak through a
+    printed key): MCP bearer tokens, and the *resolved* credentials inside
+    ``host_tool_configs``. Credential-shaped fields (``*_key`` / ``*_secret`` /
+    ``*_token`` / ``*_password`` / ``apikey``) are replaced by a short digest of
+    their value, so a credential rotation still invalidates the cache entry
+    without the raw value ever entering the key material.
+    """
+    _SECRET_SUFFIXES = ("_key", "_secret", "_token", "_password", "apikey", "api_key")
+
+    def _is_secret_key(k: Any) -> bool:
+        name = str(k).lower()
+        return any(name.endswith(s) for s in _SECRET_SUFFIXES) or name == "token"
+
     def mask(o):
         if isinstance(o, dict):
-            return {k: ("<t>" if k == "token" and isinstance(v, str) else mask(v)) for k, v in o.items()}
+            out = {}
+            for k, v in o.items():
+                if _is_secret_key(k) and isinstance(v, str):
+                    out[k] = hashlib.sha1(v.encode()).hexdigest()[:12]
+                else:
+                    out[k] = mask(v)
+            return out
         if isinstance(o, list):
             return [mask(i) for i in o]
         return o
@@ -881,6 +902,16 @@ def invalidate_user_mcp_cache(username: str):
         # after the user edits its settings.
         session.pop("mcp_failures", None)
         print(f"INFO: Fully invalidated MCP caches for user: {username}")
+
+def invalidate_all_user_mcp_caches():
+    """Drop the tools cache of every live user session.
+
+    Used when a *server-wide* toolset default changes: each cached LollmsClient
+    embeds the resolved tool config, so every session must rebuild.
+    """
+    for uname in list(user_sessions.keys()):
+        invalidate_user_mcp_cache(uname)
+
 
 def reload_lollms_client_mcp(username: str):
     invalidate_user_mcp_cache(username)
@@ -2000,6 +2031,57 @@ def build_lollms_client_from_params(
                         client_init_params["tools_binding_profiles"],
                         client_init_params["tools_model_profiles"],
                     )
+
+        # ── LCP toolsets: host-provided, validated, secret-aware config ──────
+        # The LCP binding is added as a *second* tools binding profile when the
+        # user has configured at least one toolset. Configuration is per-user:
+        # plain values + secret references live in `users.toolset_configs`,
+        # credentials are resolved here from the tenant vault.
+        try:
+            from backend.toolset_config import (
+                build_host_tool_configs,
+                resolve_effective_store,
+            )
+            _user_row = db.query(DBUser).filter(DBUser.username == username).first()
+            # Effective config = admin server defaults merged with the user's
+            # own overrides (user wins field-by-field).
+            _stored_toolsets = (
+                resolve_effective_store(db, _user_row) if _user_row is not None else {}
+            )
+            if _stored_toolsets:
+                _host_tool_configs, _toolset_warnings = build_host_tool_configs(
+                    db, username, _stored_toolsets
+                )
+                for _w in _toolset_warnings:
+                    ASCIIColors.warning(f"[toolsets] {_w}")
+                if _host_tool_configs:
+                    _tools_bp = client_init_params.setdefault("tools_binding_profiles", {})
+                    _tools_mp = client_init_params.setdefault("tools_model_profiles", {})
+                    _mcp_exists = "mcp_main" in _tools_bp
+                    _tools_bp["lcp_main"] = {
+                        "binding_name": "lcp",
+                        "binding_config": {
+                            # The LCP binding defaults to its own bundled
+                            # tools folder when `tools_folders` is omitted.
+                            "host_tool_configs": _host_tool_configs,
+                        },
+                        # Only one default profile is allowed per modality: the
+                        # MCP profile keeps priority when it is present.
+                        "is_default": not _mcp_exists,
+                    }
+                    if not _mcp_exists:
+                        _tools_mp["lcp_default_toolset"] = {
+                            "binding_profile_name": "lcp_main",
+                            "model_name": "default",
+                            "is_default": True,
+                        }
+                    _enforce_single_default_invariant(
+                        "tools",
+                        client_init_params["tools_binding_profiles"],
+                        client_init_params["tools_model_profiles"],
+                    )
+        except Exception as _toolset_err:  # never break engine build on config issues
+            ASCIIColors.warning(f"[toolsets] host tool config skipped: {_toolset_err}")
 
         # ── Resource-coordination pre-capture ───────────────────────────────
         # Record the ENGINE ``binding_name`` of every modality this build is

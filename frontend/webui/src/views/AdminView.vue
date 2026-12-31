@@ -77,6 +77,7 @@ const sections = [
   { type: 'link', id: 'stt_bindings', name: 'STT (Transcription)', icon: markRaw(IconMicrophone) },
   { type: 'link', id: 'rag_bindings', name: 'RAG (Knowledge)', icon: markRaw(IconDatabase) },
   { type: 'link', id: 'secrets_bindings', name: 'Secrets (Secret Providers)', icon: markRaw(IconKey) },
+  { type: 'link', id: 'toolsets', name: 'Toolsets (Tools Config)', icon: markRaw(IconCog) },
   { type: 'link', id: 'builders', name: 'Document Builders', icon: markRaw(IconFileText) },
   { type: 'link', id: 'ai_bot', name: 'AI System Bot', icon: markRaw(IconLollms) },
 

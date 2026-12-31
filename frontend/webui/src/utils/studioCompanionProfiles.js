@@ -14,6 +14,8 @@
  *   - extraTools    : human-labelled studio-specific tools the companion owns
  *   - attachKinds   : what the composer's attach menu offers
  *   - starters      : ready-made prompts shown in the empty state
+ *   - extraTabLabel : label of the companion's third tab. Every companion has
+ *                     the same three tabs: Chat, Settings and this one.
  *
  * Keeping profiles as data (not components) is what lets us unify the UI.
  */
@@ -39,6 +41,7 @@ export const STUDIO_COMPANION_PROFILES = {
             'generate textures via the image binding',
         ],
         attachKinds: ['image', 'file'],
+        extraTabLabel: 'Versions',
         starters: [
             'Build the main screen of this app.',
             'The app throws an error — read the console and fix it.',
@@ -63,6 +66,7 @@ export const STUDIO_COMPANION_PROFILES = {
             'edit / extend an existing track',
         ],
         attachKinds: ['audio', 'file'],
+        extraTabLabel: 'Tools',
         starters: [
             'Write a 2-verse song about a night train.',
             'Turn this style into a generation prompt.',
@@ -89,6 +93,7 @@ export const STUDIO_COMPANION_PROFILES = {
             'apply masks, crops, resizes and colour adjustments',
         ],
         attachKinds: ['image', 'file'],
+        extraTabLabel: 'Tools',
         starters: [
             'Describe this image in detail and suggest improvements.',
             'Composite these two images side by side.',
@@ -115,6 +120,7 @@ export const STUDIO_COMPANION_PROFILES = {
             'run the visualisation and record it to a video (landscape 16:9 or short 9:16)',
         ],
         attachKinds: ['audio', 'file'],
+        extraTabLabel: 'Material',
         starters: [
             'Transcribe this audio with timestamps.',
             'Build an audio-synced HTML lyric visualiser.',
@@ -141,6 +147,7 @@ export const STUDIO_COMPANION_PROFILES = {
             'build the whole book as PDF / CBZ / ZIP / HTML',
         ],
         attachKinds: ['image', 'file'],
+        extraTabLabel: 'Tools',
         starters: [
             'Turn this storyboard into comic page 1.',
             'Create a character sheet for the hero.',
@@ -164,12 +171,24 @@ export const STUDIO_COMPANION_PROFILES = {
             'create skills and toolsets for the persona',
         ],
         attachKinds: ['file'],
+        extraTabLabel: 'Tools',
         starters: [
             'Rewrite the persona to sound warmer.',
             'Add a skill that summarises long documents.',
         ],
     },
 };
+
+/** The canonical three-tab layout every companion shares. */
+export function companionTabsFor(profileOrId) {
+    const profile = resolveCompanionProfile(profileOrId);
+    const extra = profile.extraTabLabel || 'Tools';
+    return [
+        { id: 'chat', label: 'Chat' },
+        { id: 'settings', label: 'Settings' },
+        { id: 'extra', label: extra },
+    ];
+}
 
 /** Resolve a profile by id or object; falls back to the apps profile. */
 export function resolveCompanionProfile(profileOrId) {
