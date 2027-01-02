@@ -42,6 +42,10 @@ export const useAuthStore = defineStore('auth', () => {
     const myTokenQuota = ref(null);
     const isLoadingMyTokenQuota = ref(false);
 
+    // Shape mirrors GET /api/auth/me/disk-quota. ``null`` until fetched.
+    const myDiskQuota = ref(null);
+    const isLoadingMyDiskQuota = ref(false);
+
     // --- WebSocket State ---
     const ws = ref(null);
     const wsConnected = ref(false);
@@ -129,10 +133,31 @@ export const useAuthStore = defineStore('auth', () => {
         }
     }
 
+    async function fetchMyDiskQuota() {
+        if (!token.value) { myDiskQuota.value = null; return null; }
+        isLoadingMyDiskQuota.value = true;
+        try {
+            const response = await apiClient.get('/api/auth/me/disk-quota');
+            myDiskQuota.value = response.data;
+            return response.data;
+        } catch (error) {
+            console.warn('Could not fetch disk quota.', error);
+            return null;
+        } finally {
+            isLoadingMyDiskQuota.value = false;
+        }
+    }
+
     async function fetchWelcomeInfo() {
         try {
             const welcomeInfoResponse = await apiClient.get('/api/welcome-info');
             funFact.value = welcomeInfoResponse.data.fun_fact;
+            try {
+                const { useStudiosStore } = await import('./studios');
+                useStudiosStore().applyEnabledList(welcomeInfoResponse.data.enabled_studios);
+            } catch (studioError) {
+                console.warn('Could not apply studio visibility.', studioError);
+            }
             welcomeText.value = welcomeInfoResponse.data.welcome_text;
             welcomeSlogan.value = welcomeInfoResponse.data.welcome_slogan;
             welcome_logo_url.value = welcomeInfoResponse.data.welcome_logo_url;
@@ -275,7 +300,16 @@ export const useAuthStore = defineStore('auth', () => {
                     if (data.data.is_error) uiStore.addNotification(data.data.message, 'error');
                     break;
                 case 'notification':
-                    uiStore.addNotification(data.data.message, data.data.type || 'info', data.data.duration || 3000);
+                    uiStore.addNotification(
+                        data.data.message,
+                        data.data.type || 'info',
+                        data.data.duration ?? 3000,
+                        Boolean(data.data.persistent),
+                        data.data.sender ?? null,
+                        data.data.icon ?? null,
+                        data.data.stableId ?? null,
+                        data.data.action ?? null
+                    );
                     break;
                 case 'new_post':
                     getSocialStore().then(s => s.handleNewPost(data.data));
@@ -437,6 +471,15 @@ export const useAuthStore = defineStore('auth', () => {
                     // (capture_app_screenshot tool); the workspace rasterizes the
                     // iframe and POSTs the PNG back to the server.
                     window.dispatchEvent(new CustomEvent('lollms:apps-preview-screenshot', {
+                        detail: data.data || {},
+                    }));
+                    break;
+                }
+                case 'apps_preview_interact_request': {
+                    // The companion asked to DRIVE the running preview (click,
+                    // type, select, eval, snapshot); the workspace performs the
+                    // action on the same-origin iframe and POSTs the result back.
+                    window.dispatchEvent(new CustomEvent('lollms:apps-preview-interact', {
                         detail: data.data || {},
                     }));
                     break;
@@ -846,6 +889,7 @@ export const useAuthStore = defineStore('auth', () => {
         token.value = null;
         settingsPolicy.value = {};
         myTokenQuota.value = null;
+        myDiskQuota.value = null;
         localStorage.removeItem('lollms-token');
         disconnectWebSocket();
     }
@@ -1002,6 +1046,7 @@ export const useAuthStore = defineStore('auth', () => {
         user, token, isAuthenticating, isAuthenticated, isAdmin,
         settingsPolicy, fieldPolicy, isFieldLocked, isFieldForced, fetchSettingsPolicy,
         myTokenQuota, isLoadingMyTokenQuota, fetchMyTokenQuota,
+        myDiskQuota, isLoadingMyDiskQuota, fetchMyDiskQuota,
         loadingMessage, loadingProgress, funFact, welcomeText, welcomeSlogan, welcome_logo_url, welcome_fun_fact_color, welcome_fun_fact_category, wsConnected,
         ssoClientConfig, isFetchingFunFact,
         latex_builder_enabled, export_to_txt_enabled, export_to_markdown_enabled, export_to_html_enabled, export_to_pdf_enabled, export_to_docx_enabled, export_to_xlsx_enabled, export_to_pptx_enabled,

@@ -17,6 +17,7 @@ import IconDocumentText from '../../assets/icons/IconDocumentText.vue';
 import IconFileText from '../../assets/icons/IconFileText.vue';
 import IconPresentationChartBar from '../../assets/icons/IconPresentationChartBar.vue';
 import TokenQuotaPanel from './TokenQuotaPanel.vue';
+import DiskQuotaPanel from './DiskQuotaPanel.vue';
 
 ChartJS.register(
   Title, Tooltip, Legend,
@@ -420,6 +421,7 @@ watch(() => props.userId, (newId) => {
 
         <!-- Token quota management (admin controls) -->
         <TokenQuotaPanel :user-id="userId" :username="username" />
+        <DiskQuotaPanel class="mt-4" :user-id="userId" :username="username" />
 
         <!-- Input vs Output tokens per day (distinct cost curves) -->
         <div v-if="hasInputOutputSeries" class="rounded-2xl border p-4" style="border-color: var(--border-main); background-color: var(--bg-card);">

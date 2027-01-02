@@ -219,6 +219,12 @@ def _bootstrap_global_settings(connection):
         "token_quota_input_max": { "value": 0, "type": "integer", "description": "Default maximum input (prompt) tokens per user per period. 0 = unlimited.", "category": "Token Quota" },
         "token_quota_output_max": { "value": 0, "type": "integer", "description": "Default maximum output (completion) tokens per user per period. 0 = unlimited.", "category": "Token Quota" },
         "token_quota_period": { "value": "monthly", "type": "string", "description": "Default quota reset period: 'daily', 'weekly', or 'monthly'.", "category": "Token Quota" },
+
+        # ── Disk Quota (per-user storage limit) ──
+        # Global defaults applied to every non-exempt user. Per-user overrides
+        # (disk_quota_* columns on the user) take precedence. 0 = unlimited.
+        "disk_quota_enabled": { "value": False, "type": "boolean", "description": "Master switch for per-user disk-space quota enforcement.", "category": "Disk Quota" },
+        "disk_quota_limit_bytes": { "value": 0, "type": "integer", "description": "Default maximum disk space (bytes) per user. 0 = unlimited.", "category": "Disk Quota" },
     }
 
     select_keys_query = text("SELECT key FROM global_configs")
@@ -1009,6 +1015,9 @@ def run_schema_migrations_and_bootstrap(connection, inspector):
             "token_quota_input_max": "INTEGER",
             "token_quota_output_max": "INTEGER",
             "token_quota_period": "VARCHAR",
+            "disk_quota_exempt": "BOOLEAN DEFAULT 0 NOT NULL",
+            "disk_quota_enabled": "BOOLEAN",
+            "disk_quota_limit_bytes": "BIGINT",
         }
         for col_name, col_sql_def in new_quota_cols.items():
             if col_name not in user_columns_db:

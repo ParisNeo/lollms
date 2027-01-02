@@ -212,14 +212,29 @@ def mission_for_discussion(discussion) -> str:
 
 
 def seed_studio_companion(discussion, profile_id: str) -> Dict[str, Any]:
-    """Seed a discussion's companion config with the profile's default caps.
+    """Seed a discussion's companion config AND its companion handbag.
 
-    Reuses ``apps_studio_templates.read_companion/write_companion`` so the single
-    companion-config storage key stays authoritative. Never raises.
+    Two things are seeded:
+
+    * the companion config (capability toggles + profile id) — reusing
+      ``apps_studio_templates.read_companion/write_companion`` so the single
+      companion-config storage key stays authoritative;
+    * the companion's OWN personality handbag (``SOUL.md`` + ``handbag.yaml`` +
+      skills + the studio's toolsets), through ``backend.studio_personality``.
+      The generation loop then just chats with that personality; the studio's
+      tools reach the model because they live in the handbag.
+
+    Never raises.
     """
     profile = get_profile(profile_id)
     if not profile:
         return {}
+    try:
+        from backend.studio_personality import ensure_studio_handbag
+
+        ensure_studio_handbag(profile["id"])
+    except Exception:
+        pass
     try:
         from backend.routers.apps_studio_templates import read_companion, write_companion
 

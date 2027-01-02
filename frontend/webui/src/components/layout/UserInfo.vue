@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '../../stores/auth';
 import { useUiStore } from '../../stores/ui';
 import { useDataStore } from '../../stores/data';
+import { useStudiosStore } from '../../stores/studios';
 import UserAvatar from '../ui/Cards/UserAvatar.vue';
 
 // --- Import icons ---
@@ -34,8 +35,14 @@ import IconVideoCamera from '../../assets/icons/IconVideoCamera.vue';
 const authStore = useAuthStore();
 const uiStore = useUiStore();
 const dataStore = useDataStore();
+const studiosStore = useStudiosStore();
 const route = useRoute();
 const router = useRouter();
+
+// Studios deactivated globally by the administrator must vanish from the menu.
+function studioEnabled(id) {
+    return studiosStore.isEnabled(id);
+}
 
 const isMenuOpen = ref(false);
 const activeSubMenu = ref(null); // null, 'apps', 'studios'
@@ -249,7 +256,7 @@ const vOnClickOutside = {
                             <div class="px-4 py-1.5 text-[10px] font-black uppercase text-gray-400 tracking-widest">LoLLMs Studios</div>
 
                             <!-- Discussion Studio -->
-                            <button @click="openDiscussionStudio" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isDiscussionActive}">
+                            <button v-if="studioEnabled('chat')" @click="openDiscussionStudio" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isDiscussionActive}">
                                 <IconMessage class="h-5 w-5 text-blue-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Discussion Studio</span>
@@ -258,7 +265,7 @@ const vOnClickOutside = {
                             </button>
 
                             <!-- Notes Studio -->
-                            <router-link to="/notes-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isNotesStudioActive}">
+                            <router-link v-if="studioEnabled('notes')" to="/notes-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isNotesStudioActive}">
                                 <IconPencil class="h-5 w-5 text-amber-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Notes Studio</span>
@@ -267,7 +274,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Skills Studio -->
-                            <router-link to="/skills-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isSkillsStudioActive}">
+                            <router-link v-if="studioEnabled('skills')" to="/skills-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isSkillsStudioActive}">
                                 <IconSparkles class="h-5 w-5 text-teal-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Skills Studio</span>
@@ -276,7 +283,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Artefacts Studio -->
-                            <router-link to="/artefacts-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isArtefactsStudioActive}">
+                            <router-link v-if="studioEnabled('artefacts')" to="/artefacts-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isArtefactsStudioActive}">
                                 <IconFileText class="h-5 w-5 text-blue-600 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Artefacts Studio</span>
@@ -285,7 +292,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Apps Studio -->
-                            <router-link to="/apps-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isAppsStudioActive}">
+                            <router-link v-if="studioEnabled('apps')" to="/apps-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isAppsStudioActive}">
                                 <IconSquares2x2 class="h-5 w-5 text-emerald-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Apps Studio</span>
@@ -294,7 +301,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Notebook Studio -->
-                            <router-link to="/notebooks" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isNotebooksActive}">
+                            <router-link v-if="studioEnabled('notebooks')" to="/notebooks" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isNotebooksActive}">
                                 <IconServer class="h-5 w-5 text-purple-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Notebook Studio</span>
@@ -303,7 +310,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Data Studio -->
-                            <router-link to="/datastores" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isDataStoresActive}">
+                            <router-link v-if="studioEnabled('data')" to="/datastores" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isDataStoresActive}">
                                 <IconDatabase class="h-5 w-5 text-green-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Data Studio</span>
@@ -312,7 +319,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Flow Studio -->
-                            <router-link to="/flow-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isFlowStudioActive}">
+                            <router-link v-if="studioEnabled('flows')" to="/flow-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isFlowStudioActive}">
                                 <IconShare class="h-5 w-5 text-cyan-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Flow Studio</span>
@@ -321,7 +328,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Image Studio -->
-                            <router-link to="/image-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isImageStudioActive}">
+                            <router-link v-if="studioEnabled('images')" to="/image-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isImageStudioActive}">
                                 <IconPhoto class="h-5 w-5 text-pink-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Image Studio</span>
@@ -330,7 +337,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Character Studio -->
-                            <router-link to="/character-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isCharacterStudioActive}">
+                            <router-link v-if="studioEnabled('characters')" to="/character-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isCharacterStudioActive}">
                                 <IconUserCircle class="h-5 w-5 text-purple-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Character Studio</span>
@@ -339,7 +346,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Comic Book Studio -->
-                            <router-link to="/comic-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isComicStudioActive}">
+                            <router-link v-if="studioEnabled('comics')" to="/comic-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isComicStudioActive}">
                                 <IconBookOpen class="h-5 w-5 text-indigo-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Comic Book Studio</span>
@@ -348,7 +355,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Voices Studio -->
-                            <router-link to="/voices-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isVoicesStudioActive}">
+                            <router-link v-if="studioEnabled('voices')" to="/voices-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isVoicesStudioActive}">
                                 <IconMicrophone class="w-5 h-5 text-pink-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Voices Studio</span>
@@ -357,7 +364,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Music Studio -->
-                            <router-link to="/music-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isMusicStudioActive}">
+                            <router-link v-if="studioEnabled('music')" to="/music-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isMusicStudioActive}">
                                 <IconMusicalNote class="h-5 w-5 text-amber-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Music Studio</span>
@@ -366,7 +373,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Video Studio -->
-                            <router-link to="/video-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isVideoStudioActive}">
+                            <router-link v-if="studioEnabled('video')" to="/video-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isVideoStudioActive}">
                                 <IconVideoCamera class="h-5 w-5 text-red-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Video Studio</span>
@@ -375,7 +382,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- Personality Studio -->
-                            <router-link to="/personality-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isPersonalityStudioActive}">
+                            <router-link v-if="studioEnabled('personalities')" to="/personality-studio" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isPersonalityStudioActive}">
                                 <IconUserCircle class="h-5 w-5 text-orange-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">Personality Studio</span>
@@ -384,7 +391,7 @@ const vOnClickOutside = {
                             </router-link>
 
                             <!-- News Studio -->
-                            <router-link to="/news" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isNewsStudioActive}">
+                            <router-link v-if="studioEnabled('news')" to="/news" @click="closeMenu" class="menu-item flex items-center gap-3" :class="{'bg-blue-50 dark:bg-blue-900/20': isNewsStudioActive}">
                                 <IconBookOpen class="h-5 w-5 text-gray-500 shrink-0" />
                                 <div class="flex flex-col text-left min-w-0">
                                     <span class="font-bold truncate">News Studio</span>

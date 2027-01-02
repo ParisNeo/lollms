@@ -13,6 +13,7 @@ from backend.db.models.news import NewsArticle
 from backend.models.fun_fact import WelcomeInfo
 from backend.settings import settings
 from backend.config import APP_DATA_DIR
+from backend.studios_catalog import get_enabled_studios
 
 ui_router = APIRouter()
 
@@ -33,6 +34,8 @@ async def get_welcome_info(db: Session = Depends(get_db)):
     Prioritizes forced system announcements if enabled by an administrator.
     """
     
+    enabled_studios = get_enabled_studios(db)
+
     # 1. Check for Forced System Message (Announcement)
     force_enabled = settings.get("force_welcome_message", False)
     if force_enabled:
@@ -55,6 +58,7 @@ async def get_welcome_info(db: Session = Depends(get_db)):
             export_to_docx_enabled=settings.get("export_to_docx_enabled", False),
             export_to_xlsx_enabled=settings.get("export_to_xlsx_enabled", False),
             export_to_pptx_enabled=settings.get("export_to_pptx_enabled", False),
+            enabled_studios=enabled_studios,
         )
 
     # 2. Random Fun Fact Logic (Default)
@@ -110,6 +114,7 @@ async def get_welcome_info(db: Session = Depends(get_db)):
         export_to_docx_enabled=settings.get("export_to_docx_enabled", False),
         export_to_xlsx_enabled=settings.get("export_to_xlsx_enabled", False),
         export_to_pptx_enabled=settings.get("export_to_pptx_enabled", False),
+        enabled_studios=enabled_studios,
     )
 
 @ui_router.get("/api/fun-fact", include_in_schema=True)

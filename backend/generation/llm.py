@@ -44,7 +44,7 @@ from sqlalchemy.sql import func
 from ascii_colors import ASCIIColors, trace_exception
 
 # Local Application Imports
-from backend.config import APP_VERSION, SERVER_CONFIG
+from backend.config import APP_VERSION, SERVER_CONFIG, APP_DATA_DIR
 from backend.db import get_db
 from backend.db.models.config import TTIBinding as DBTTIBinding
 from backend.db.models.generation_metric import record_generation_metric
@@ -1558,6 +1558,18 @@ def build_llm_generation_router(router: APIRouter):
             except Exception:
                 _app_companion_caps = {}
 
+            # `read_companion` only stores the keys the user EXPLICITLY toggled
+            # (an absent key means "inherit"). For the console + asset tooling
+            # that inheritance must mean ON, not OFF: a fresh app project has
+            # never opened the companion settings panel, so an absent key used
+            # to strip the runtime-console tools and leave the assistant
+            # debugging blind while the preview threw errors it could not see.
+            # An explicit False still turns them off (the settings panel wins).
+            for _default_on in ("console", "assets"):
+                _app_companion_caps[_default_on] = bool(
+                    _app_companion_caps.get(_default_on, True)
+                )
+
             # Companion capability toggles override the user's global chat flags
             # for THIS app turn only: the settings panel controls the app build
             # the same way the composer controls a normal discussion. Applied on
@@ -1589,859 +1601,6 @@ def build_llm_generation_router(router: APIRouter):
                         pass
             except Exception:
                 pass
-
-        if (discussion_obj.metadata or {}).get('app_project_kind') == 'app':
-            from backend.routers.apps_studio_console import describe_for_agent
-
-            def tool_read_app_console(level: str = "error", limit: int = 40, clear: bool = False):
-                """Read the running app preview's captured console output."""
-                try:
-                    return describe_for_agent(
-                        discussion_id,
-                        current_user.username,
-                        level=level or "error",
-                        limit=limit or 40,
-                        clear=bool(clear),
-                    )
-                except Exception as ex:
-                    return {"success": False, "error": f"Could not read the app console: {ex}"}
-
-            agentic_tools["read_app_console"] = {
-                "name": "read_app_console",
-                "description": (
-                    "Read the browser console of the RUNNING app preview: JavaScript errors, "
-                    "uncaught exceptions, unhandled promise rejections, failed network requests, "
-                    "and console.error/console.warn output captured from the iframe. "
-                    "Call this FIRST whenever the user says the app is broken, blank, stuck or "
-                    "misbehaving, instead of guessing the cause from the source code."
-                ),
-                "parameters": [
-                    {"name": "level", "type": "str", "optional": True, "description": "Minimum severity to return: 'error' (default) or 'warn'."},
-                    {"name": "limit", "type": "int", "optional": True, "description": "Maximum number of entries to return (default 40)."},
-                    {"name": "clear", "type": "bool", "optional": True, "description": "Clear the buffer after reading, so the next verification starts clean."},
-                ],
-                "output": [
-                    {"name": "success", "type": "bool"},
-                    {"name": "report", "type": "str"},
-                    {"name": "entries", "type": "list"},
-                ],
-                "callable": tool_read_app_console,
-            }
-
-            # Start the app + wait + read its console. `read_app_console` only sees
-            # what the browser already ran; this tool (re)loads the preview, gives
-            # the app time to boot and report, then returns what the browser saw.
-            # It is the loop that closes "I wrote it but cannot see it run".
-            import asyncio as _asyncio
-
-            def _load_app_discussion():
-                """Resolve the app project whatever account actually owns it."""
-                app_discussion = get_user_discussion(
-                    owner_username, discussion_id, create_if_missing=False
-                )
-                if app_discussion is None and owner_username != current_user.username:
-                    app_discussion = get_user_discussion(
-                        current_user.username, discussion_id, create_if_missing=False
-                    )
-                if not app_discussion:
-                    raise RuntimeError("This app project is no longer available.")
-                return app_discussion
-
-            def _app_serve_info():
-                """Resolve owner/slug/url for the current app project."""
-                from backend.routers.apps_studio import (
-                    _owner_of,
-                    _read_settings,
-                    app_serve_url,
-                )
-
-                app_discussion = _load_app_discussion()
-                owner = _owner_of(app_discussion)
-                settings = _read_settings(app_discussion)
-                slug = settings.get("slug", "")
-                return owner, slug, app_serve_url(owner, slug), settings
-
-            def _run_async_blocking(coro_factory):
-                """
-                Run an async coroutine factory to completion from SYNC code.
-
-                The agentic tool executor calls tool callables synchronously, so a
-                tool MUST return a real dict, never a coroutine. Any tool that
-                needs an awaited dependency runs it in a dedicated thread with its
-                own event loop (works even when a loop is already running).
-                """
-                import concurrent.futures as _cf
-
-                def _runner():
-                    return _asyncio.run(coro_factory())
-
-                with _cf.ThreadPoolExecutor(max_workers=1) as pool:
-                    return pool.submit(_runner).result()
-
-            def tool_start_app_and_check(
-                wait_seconds: float = 2.0,
-                level: str = "error",
-                limit: int = 40,
-                reload_preview: bool = True,
-            ):
-                """
-                (Re)load the running app preview, wait, then read its console.
-
-                Clears the caller's console buffer first, asks the browser to reload
-                the preview iframe over the user's WebSocket, waits `wait_seconds`
-                for the app to boot and report, then returns the captured console.
-                Use this after writing code OR whenever a fix needs to be verified.
-                """
-                try:
-                    from backend.routers.apps_studio_console import (
-                        clear_console_entries,
-                        describe_for_agent,
-                    )
-                    from backend.ws_manager import manager
-
-                    owner, slug, url, settings = _app_serve_info()
-
-                    # Start from a clean buffer so stale errors never masquerade as
-                    # regressions from the current edit.
-                    try:
-                        clear_console_entries(discussion_id, current_user.username)
-                    except Exception:
-                        pass
-
-                    reloaded = False
-                    if reload_preview:
-                        try:
-                            manager.send_personal_message_sync(
-                                {
-                                    "type": "apps_preview_reload",
-                                    "data": {
-                                        "discussion_id": discussion_id,
-                                        "owner": owner,
-                                        "slug": slug,
-                                        "entry": settings.get("entry", "index.html"),
-                                    },
-                                },
-                                current_user.id,
-                            )
-                            reloaded = True
-                        except Exception:
-                            reloaded = False
-
-                    # Clamp the wait so a runaway argument cannot block the turn.
-                    try:
-                        delay = float(wait_seconds)
-                    except (TypeError, ValueError):
-                        delay = 2.0
-                    delay = max(0.0, min(delay, 15.0))
-                    if reloaded and delay:
-                        import time as _time
-                        _time.sleep(delay)
-
-                    report = describe_for_agent(
-                        discussion_id,
-                        current_user.username,
-                        level=level or "error",
-                        limit=limit or 40,
-                        clear=False,
-                    )
-                    report["app_url"] = url
-                    report["reloaded"] = reloaded
-                    report["waited_seconds"] = delay
-                    if not reloaded:
-                        report["note"] = (
-                            "The preview reload signal could not be delivered (the Apps "
-                            "Studio tab may not be open). Open the app preview and retry, "
-                            "or read the console with read_app_console after reloading."
-                        )
-                    return report
-                except Exception as ex:
-                    return {
-                        "success": False,
-                        "error": f"Could not start and check the app: {ex}",
-                    }
-
-            def tool_wait_app_console(
-                wait_seconds: float = 2.0,
-                level: str = "error",
-                limit: int = 40,
-            ):
-                """Wait `wait_seconds`, then read the app's captured console."""
-                try:
-                    report = tool_start_app_and_check(
-                        wait_seconds=wait_seconds,
-                        level=level,
-                        limit=limit,
-                        reload_preview=False,
-                    )
-                    return report
-                except Exception as ex:
-                    return {"success": False, "error": f"Could not read the app console: {ex}"}
-
-            agentic_tools["start_app_and_check"] = {
-                "name": "start_app_and_check",
-                "description": (
-                    "Reload the running app preview, wait a moment, and read its browser "
-                    "console. This is the fastest way to VERIFY a change: it clears the "
-                    "stale console buffer, asks the preview to reload, waits for the app "
-                    "to boot and report, then returns errors, exceptions and failed "
-                    "requests. Use it after editing code and after applying a fix."
-                ),
-                "parameters": [
-                    {"name": "wait_seconds", "type": "float", "optional": True, "description": "Seconds to wait for the app to boot before reading (default 2, max 15)."},
-                    {"name": "level", "type": "str", "optional": True, "description": "Minimum severity to return: 'error' (default) or 'warn'."},
-                    {"name": "limit", "type": "int", "optional": True, "description": "Maximum number of entries to return (default 40)."},
-                    {"name": "reload_preview", "type": "bool", "optional": True, "description": "Reload the preview iframe before waiting (default true). Set false to just wait and read."},
-                ],
-                "output": [
-                    {"name": "success", "type": "bool"},
-                    {"name": "report", "type": "str"},
-                    {"name": "entries", "type": "list"},
-                    {"name": "app_url", "type": "str"},
-                ],
-                "callable": tool_start_app_and_check,
-            }
-
-            agentic_tools["wait_app_console"] = {
-                "name": "wait_app_console",
-                "description": (
-                    "Wait a few seconds for the app to settle, then read the console "
-                    "WITHOUT reloading. Use it when the app is already running and you "
-                    "only need to give it time to reach a later failure (async load, "
-                    "animation, a delayed network request)."
-                ),
-                "parameters": [
-                    {"name": "wait_seconds", "type": "float", "optional": True, "description": "Seconds to wait before reading (default 2, max 15)."},
-                    {"name": "level", "type": "str", "optional": True, "description": "Minimum severity to return: 'error' (default) or 'warn'."},
-                    {"name": "limit", "type": "int", "optional": True, "description": "Maximum number of entries to return (default 40)."},
-                ],
-                "output": [
-                    {"name": "success", "type": "bool"},
-                    {"name": "report", "type": "str"},
-                    {"name": "entries", "type": "list"},
-                ],
-                "callable": tool_wait_app_console,
-            }
-
-            def tool_capture_app_screenshot(
-                wait_seconds: float = 0.0,
-                reload_preview: bool = False,
-            ):
-                """
-                Capture a screenshot of the running app preview and return it.
-
-                Asks the viewer's browser (over the user WebSocket) to rasterize the
-                preview iframe, waits for the PNG, stores it for the viewer and
-                returns base64 ``images`` so a vision-capable model SEES the UI.
-                """
-                try:
-                    import base64 as _b64
-                    from backend.routers.apps_studio_console import (
-                        clear_console_entries,
-                        describe_for_agent,
-                    )
-                    from backend.routers.apps_studio_screenshot import (
-                        describe_screenshot_for_agent,
-                        request_viewer_screenshot,
-                    )
-                    from backend.ws_manager import manager
-
-                    owner, slug, url, settings = _app_serve_info()
-
-                    if reload_preview:
-                        try:
-                            manager.send_personal_message_sync(
-                                {
-                                    "type": "apps_preview_reload",
-                                    "data": {
-                                        "discussion_id": discussion_id,
-                                        "owner": owner,
-                                        "slug": slug,
-                                        "entry": settings.get("entry", "index.html"),
-                                    },
-                                },
-                                current_user.id,
-                            )
-                        except Exception:
-                            pass
-
-                    try:
-                        delay = float(wait_seconds or 0.0)
-                    except (TypeError, ValueError):
-                        delay = 0.0
-                    delay = max(0.0, min(delay, 15.0))
-                    # When we just asked the preview to reload, always give the
-                    # browser a moment to re-fetch and paint the document — a zero
-                    # delay raced the reload and produced a blank capture (FAILED).
-                    if reload_preview and delay < 0.8:
-                        delay = 0.8
-                    if delay:
-                        import time as _time
-                        _time.sleep(delay)
-
-                    # request_viewer_screenshot blocks on a threading.Event until the
-                    # browser POSTs the PNG (or the timeout elapses), so it is safe to
-                    # call directly from this synchronous tool.
-                    outcome = request_viewer_screenshot(
-                        user_id=current_user.id,
-                        discussion_id=discussion_id,
-                        owner=owner,
-                        slug=slug,
-                    )
-                    if not outcome.get("captured"):
-                        return {
-                            "success": False,
-                            "captured": False,
-                            "app_url": url,
-                            "report": outcome.get("error") or "The screenshot could not be captured.",
-                            "hint": (
-                                "Keep the Apps Studio tab open in 'Preview' or "
-                                "'Companion + UI' mode so the preview iframe exists, "
-                                "then call capture_app_screenshot again."
-                            ),
-                        }
-
-                    # Persist the PNG beside the user's temp uploads so the
-                    # image-filename injection path also works for non-VLM flows.
-                    screenshot_path = ""
-                    try:
-                        from backend.routers.apps_studio_screenshot import read_screenshot
-                        entry = read_screenshot(discussion_id, current_user.username)
-                        if entry and entry.get("png"):
-                            from backend.db.helpers import get_user_temp_uploads_path
-                            folder = get_user_temp_uploads_path(current_user.username)
-                            folder.mkdir(parents=True, exist_ok=True)
-                            out = folder / f"app_screenshot_{slug or 'app'}.png"
-                            out.write_bytes(entry["png"])
-                            screenshot_path = str(out)
-                    except Exception:
-                        screenshot_path = ""
-
-                    result = describe_screenshot_for_agent(
-                        discussion_id,
-                        current_user.username,
-                        screenshot_path=screenshot_path or None,
-                    )
-                    result["app_url"] = url
-                    if not (getattr(getattr(lc, "llm", None), "supports_vision", True)):
-                        # A text-only model cannot see the attached PNG. Say so
-                        # explicitly instead of handing back a base64 blob it
-                        # will never decode, so it falls back to the console.
-                        result["vision_note"] = (
-                            "This model has no vision input: you cannot SEE this "
-                            "image. Diagnose with read_app_console (errors), "
-                            "list_app_assets (missing art) and by re-reading the "
-                            "source code instead of guessing from the picture."
-                        )
-
-                    # Also include the console summary in the same answer: visual
-                    # state plus runtime errors is what actually debugs a UI.
-                    try:
-                        console = describe_for_agent(
-                            discussion_id,
-                            current_user.username,
-                            level="error",
-                            limit=20,
-                            clear=False,
-                        )
-                        result["console_errors"] = console.get("errors", 0)
-                        result["console_report"] = console.get("report", "")
-                    except Exception:
-                        pass
-                    return result
-                except Exception as ex:
-                    return {
-                        "success": False,
-                        "captured": False,
-                        "error": f"Could not capture the app screenshot: {ex}",
-                    }
-
-            agentic_tools["capture_app_screenshot"] = {
-                "name": "capture_app_screenshot",
-                "description": (
-                    "Capture a screenshot of the RUNNING app preview and return it as "
-                    "an image the model can SEE (vision models receive it directly). "
-                    "Use it to diagnose layout, styling, blank-screen, overlap or "
-                    "wrong-render problems that the console cannot show. Pairs with "
-                    "read_app_console: the screenshot shows WHAT is wrong, the console "
-                    "shows WHY. The Apps Studio tab must be open on the live preview."
-                ),
-                "parameters": [
-                    {"name": "wait_seconds", "type": "float", "optional": True, "description": "Extra seconds to wait before capturing (default 0, max 15)."},
-                    {"name": "reload_preview", "type": "bool", "optional": True, "description": "Reload the preview before capturing so the latest code is shown (default false)."},
-                ],
-                "output": [
-                    {"name": "success", "type": "bool"},
-                    {"name": "captured", "type": "bool"},
-                    {"name": "report", "type": "str"},
-                    {"name": "images", "type": "list"},
-                    {"name": "width", "type": "int"},
-                    {"name": "height", "type": "int"},
-                    {"name": "console_errors", "type": "int"},
-                ],
-                "callable": tool_capture_app_screenshot,
-            }
-
-            def tool_export_visualizer_video(title: str = "", timeout_seconds: float = 0):
-                """
-                Record the running visualizer (canvas + audio) to a video file.
-
-                Asks the viewer's browser (over the user WebSocket) to capture the
-                live stage iframe and upload the WebM; the video is stored as a
-                project workspace artefact. The Voice Studio tab must be open on
-                the visualizer.
-                """
-                try:
-                    from backend.routers.voices_studio_video import (
-                        request_viewer_video_export,
-                    )
-
-                    meta = getattr(discussion_obj, "metadata", None) or {}
-                    if not meta.get("voice_project_kind"):
-                        return {
-                            "success": False,
-                            "error": "This tool only works inside a Voice Studio project.",
-                        }
-
-                    try:
-                        wait_s = float(timeout_seconds or 0)
-                    except (TypeError, ValueError):
-                        wait_s = 0.0
-                    kwargs = {
-                        "user_id": current_user.id,
-                        "discussion_id": discussion_id,
-                        "title": title or "",
-                    }
-                    if wait_s > 0:
-                        kwargs["timeout"] = wait_s
-                    outcome = request_viewer_video_export(**kwargs)
-
-                    if outcome.get("timed_out"):
-                        return {
-                            "success": False,
-                            "timed_out": True,
-                            "error": (
-                                "The browser did not finish recording in time. Keep the "
-                                "Voice Studio tab open on the visualizer and try again."
-                            ),
-                        }
-                    if outcome.get("error"):
-                        return {"success": False, "error": outcome["error"]}
-
-                    artefact = outcome.get("artefact")
-                    return {
-                        "success": bool(artefact),
-                        "artefact": artefact or "",
-                        "bytes": int(outcome.get("bytes") or 0),
-                        "hint": (
-                            f"The recorded video is saved in the workspace as "
-                            f"'{artefact}'. It is downloadable from the Files rail."
-                        ),
-                    }
-                except Exception as ex:
-                    return {"success": False, "error": f"Could not export the video: {ex}"}
-
-            agentic_tools["export_visualizer_video"] = {
-                "name": "export_visualizer_video",
-                "description": (
-                    "Record the running visualizer (its canvas animation + synced "
-                    "audio) into a video file (WebM) and save it in the project "
-                    "workspace. Use it when the user asks to export, render or "
-                    "download the visualizer as a video. The browser does the "
-                    "recording, so keep the Voice Studio tab open on the visualizer."
-                ),
-                "parameters": [
-                    {"name": "title", "type": "str", "optional": True, "description": "Optional base name for the exported video file."},
-                    {"name": "timeout_seconds", "type": "float", "optional": True, "description": "Optional max seconds to wait for the recording (default: until it finishes)."},
-                ],
-                "output": [
-                    {"name": "success", "type": "bool"},
-                    {"name": "artefact", "type": "str"},
-                    {"name": "bytes", "type": "int"},
-                ],
-                "callable": tool_export_visualizer_video,
-            }
-
-            # Asset tools: a game (or any media app) is built against binary
-            # files the model cannot read, so it must be able to produce a
-            # texture and then VERIFY what actually landed instead of assuming.
-            from backend.routers.apps_studio_3d_assets import (
-                describe_for_agent as _describe_assets,
-                generate_texture_for_app as _generate_texture,
-                TEXTURE_KINDS as _TEXTURE_KINDS,
-                TEXTURE_SIZES as _TEXTURE_SIZES,
-            )
-
-            def _app_asset_context():
-                """Resolve the project root + settings for the asset helpers."""
-                from backend.routers.apps_studio import (
-                    _materialize_files,
-                    _owner_of,
-                    _read_settings,
-                )
-
-                app_discussion = _load_app_discussion()
-                owner = _owner_of(app_discussion)
-                # The app's own project id — NEVER the chat id: a tool that writes
-                # binaries must target the project folder that the serve path and
-                # the prune pass use (they key on `app_discussion.id`).
-                root = _materialize_files(owner, app_discussion, str(app_discussion.id))
-                return app_discussion, owner, root, _read_settings(app_discussion)
-
-            def tool_list_app_assets(path: str = ""):
-                """List the app's binary assets (textures, models, audio) with shape."""
-                try:
-                    app_discussion, _owner, root, settings = _app_asset_context()
-                    return _describe_assets(
-                        app_discussion, root, settings, only_path=path or None
-                    )
-                except Exception as ex:
-                    return {"success": False, "error": f"Could not inspect the assets: {ex}"}
-
-            def tool_inspect_asset(path: str):
-                """Inspect ONE asset: dimensions, power-of-two, glTF meshes/animations."""
-                if not str(path or "").strip():
-                    return {"success": False, "error": "A path is required."}
-                return tool_list_app_assets(path)
-
-            def tool_generate_app_texture(
-                prompt: str,
-                path: str,
-                kind: str = "tileable",
-                width: int = 512,
-                height: int = 512,
-                overwrite: bool = True,
-            ):
-                """Generate a texture with the image binding and write it into the app."""
-                try:
-                    app_discussion, owner, _root, _settings = _app_asset_context()
-                    return _run_async_blocking(
-                        lambda: _generate_texture(
-                            app_discussion,
-                            owner,
-                            str(app_discussion.id),
-                            current_user,
-                            prompt=prompt,
-                            target_path=path,
-                            kind=kind,
-                            width=width,
-                            height=height,
-                            overwrite=bool(overwrite),
-                        )
-                    )
-                except Exception as ex:
-                    return {"success": False, "error": f"Texture generation failed: {ex}"}
-
-            agentic_tools["list_app_assets"] = {
-                "name": "list_app_assets",
-                "description": (
-                    "List every binary asset of this app (textures, glTF/GLB models, audio, "
-                    "fonts) with the facts that matter for rendering: image dimensions, "
-                    "power-of-two verdict, glTF mesh/material/texture/animation counts, and "
-                    "whether each asset is actually referenced by the app's code. Call this "
-                    "whenever you need to know what art exists, before loading a file, or "
-                    "after generating/uploading something. Missing and unreferenced assets "
-                    "are reported explicitly. Pass `path` to inspect a single asset."
-                ),
-                "parameters": [
-                    {"name": "path", "type": "str", "optional": True, "description": "Optional relative asset path to inspect on its own."},
-                ],
-                "output": [
-                    {"name": "success", "type": "bool"},
-                    {"name": "report", "type": "str"},
-                    {"name": "entries", "type": "list"},
-                ],
-                "callable": tool_list_app_assets,
-            }
-
-            agentic_tools["inspect_asset"] = {
-                "name": "inspect_asset",
-                "description": (
-                    "Inspect ONE asset in depth. For images: width, height, aspect, "
-                    "power-of-two and squareness (non-power-of-two textures break repeat "
-                    "wrapping and lose mipmaps). For .glb/.gltf/.obj: node, mesh, primitive, "
-                    "material, texture and animation counts, animation names, whether it is "
-                    "skinned or has morph targets, and which images it references externally. "
-                    "Use it to confirm a model has the animation you want to play before you "
-                    "write code that plays it."
-                ),
-                "parameters": [
-                    {"name": "path", "type": "str", "description": "Relative path of the asset to inspect, e.g. 'models/hero.glb'."},
-                ],
-                "output": [
-                    {"name": "success", "type": "bool"},
-                    {"name": "report", "type": "str"},
-                    {"name": "entries", "type": "list"},
-                ],
-                "callable": tool_inspect_asset,
-            }
-
-            agentic_tools["generate_app_texture"] = {
-                "name": "generate_app_texture",
-                "description": (
-                    "Generate a texture with the platform's text-to-image binding and write "
-                    "it directly into this app, then report its real dimensions. The prompt "
-                    "is automatically wrapped in material constraints (seamless, flat "
-                    "lighting, no text, no frame) according to `kind`. Referenced like any "
-                    "other file: `<img src=\"textures/x.png\">` or "
-                    "`new THREE.TextureLoader().load('textures/x.png')`. "
-                    f"kinds: {', '.join(_TEXTURE_KINDS)}. "
-                    f"sizes snap to {', '.join(str(s) for s in _TEXTURE_SIZES)}."
-                ),
-                "parameters": [
-                    {"name": "prompt", "type": "str", "description": "What the texture depicts, e.g. 'weathered grey cobblestone'."},
-                    {"name": "path", "type": "str", "description": "Destination path inside the app, ending in .png/.jpg/.webp, e.g. 'textures/cobble.png'."},
-                    {"name": "kind", "type": "str", "optional": True, "description": f"One of {', '.join(_TEXTURE_KINDS)} (default 'tileable')."},
-                    {"name": "width", "type": "int", "optional": True, "description": "Requested width; snapped to the nearest supported power of two (default 512)."},
-                    {"name": "height", "type": "int", "optional": True, "description": "Requested height; snapped to the nearest supported power of two (default 512)."},
-                    {"name": "overwrite", "type": "bool", "optional": True, "description": "Replace an existing file at that path (default true). Set false to keep existing art."},
-                ],
-                "output": [
-                    {"name": "success", "type": "bool"},
-                    {"name": "path", "type": "str"},
-                    {"name": "width", "type": "int"},
-                    {"name": "height", "type": "int"},
-                    {"name": "asset", "type": "dict"},
-                ],
-                "callable": tool_generate_app_texture,
-            }
-
-            # App icon: prefer a TTI-generated icon.png the model can inspect and
-            # iterate on; SVG stays available when text-to-image is unavailable or
-            # when a crisp vector mark is the better fit.
-            from backend.routers.apps_studio_icon import (
-                generate_app_icon_for_app as _generate_icon,
-                set_app_icon_svg as _set_icon_svg,
-            )
-
-            def tool_generate_app_icon(prompt: str, overwrite: bool = True):
-                """Generate icon.png with TTI and return the image for inspection."""
-                try:
-                    app_discussion, owner, _root, _settings = _app_asset_context()
-                    return _run_async_blocking(
-                        lambda: _generate_icon(
-                            app_discussion,
-                            owner,
-                            str(app_discussion.id),
-                            current_user,
-                            prompt=prompt,
-                            overwrite=bool(overwrite),
-                        )
-                    )
-                except Exception as ex:
-                    return {"success": False, "error": f"Icon generation failed: {ex}"}
-
-            def tool_set_app_icon_svg(svg: str):
-                """Write a hand-authored SVG as the app icon."""
-                try:
-                    app_discussion, owner, _root, _settings = _app_asset_context()
-                    written = _set_icon_svg(app_discussion, owner, str(app_discussion.id), svg)
-                    return {
-                        "success": True,
-                        "path": written["path"],
-                        "bytes": written["bytes"],
-                        "hint": "The SVG icon is saved as icon.svg and set as the app icon.",
-                    }
-                except Exception as ex:
-                    return {"success": False, "error": f"Could not set the SVG icon: {ex}"}
-
-            agentic_tools["generate_app_icon"] = {
-                "name": "generate_app_icon",
-                "description": (
-                    "Generate the app's icon (`icon.png`) with the platform's text-to-image "
-                    "binding and set it as the app icon. Returns the rendered image so a "
-                    "vision model can look at it and regenerate a clearer mark if needed. "
-                    "Use a single-subject, no-text description of the app's theme. When "
-                    "text-to-image is unavailable, author an SVG and call `set_app_icon_svg` "
-                    "instead — both formats are accepted, exported and published."
-                ),
-                "parameters": [
-                    {"name": "prompt", "type": "str", "description": "What the icon should depict (single subject, no text)."},
-                    {"name": "overwrite", "type": "bool", "optional": True, "description": "Replace an existing icon.png (default true)."},
-                ],
-                "output": [
-                    {"name": "success", "type": "bool"},
-                    {"name": "path", "type": "str"},
-                    {"name": "images", "type": "list"},
-                ],
-                "callable": tool_generate_app_icon,
-            }
-
-            agentic_tools["set_app_icon_svg"] = {
-                "name": "set_app_icon_svg",
-                "description": (
-                    "Set the app's icon to a hand-authored SVG (`icon.svg`). Use this when "
-                    "text-to-image is not available, or when a sharp vector mark is the "
-                    "better fit. Pass complete SVG markup (an `<svg>...</svg>` element); "
-                    "scripts are rejected. The icon is served, exported and published."
-                ),
-                "parameters": [
-                    {"name": "svg", "type": "str", "description": "Complete SVG markup for the icon."},
-                ],
-                "output": [
-                    {"name": "success", "type": "bool"},
-                    {"name": "path", "type": "str"},
-                ],
-                "callable": tool_set_app_icon_svg,
-            }
-
-        # The `console` capability toggle must actually remove console access,
-        # not merely hide it from the prompt: strip the console tools when off.
-        if (discussion_obj.metadata or {}).get('app_project_kind') == 'app' and not _app_companion_caps.get("console"):
-            for _console_tool in ("read_app_console", "start_app_and_check", "wait_app_console"):
-                agentic_tools.pop(_console_tool, None)
-
-        # The `images` capability unlocks text-to-image generation for the
-        # companion (generic asset generation beyond the built-in texture/icon
-        # helpers, which stay available so a game can always ship art).
-        if (discussion_obj.metadata or {}).get('app_project_kind') == 'app' and _app_companion_caps.get("images"):
-            if owner_db_user.image_generation_enabled:
-                def _save_bytes_as_app_asset(relative: str, data: bytes) -> dict:
-                    """Write raw image bytes into the app's served assets (one code path)."""
-                    try:
-                        from backend.routers.apps_studio import _read_settings
-                        from backend.routers.apps_studio_3d_assets import _safe_texture_path, write_texture
-
-                        app_discussion, owner, _root, _settings = _app_asset_context()
-                        rel = _safe_texture_path(relative)
-                        written = write_texture(
-                            app_discussion, owner, str(app_discussion.id), rel, data, overwrite=True
-                        )
-                        return {"success": True, "path": written.get("path", rel), "bytes": len(data)}
-                    except Exception as ex:
-                        return {"success": False, "error": f"Could not save the image as an app asset: {ex}"}
-
-                def tool_generate_image(prompt: str, path: str = ""):
-                    """Generate an image and optionally save it straight into the app's assets."""
-                    result = _generate_companion_image(prompt, current_user)
-                    if path and result.get("success") and result.get("images"):
-                        try:
-                            import base64 as _b64
-
-                            data = _b64.b64decode(result["images"][0])
-                            saved = _save_bytes_as_app_asset(path, data)
-                            if not saved.get("success"):
-                                return {
-                                    "success": False,
-                                    "images": result.get("images", []),
-                                    "report": result.get("report", "") + " " + saved.get("error", ""),
-                                }
-                            result["saved_asset"] = saved.get("path")
-                            result["report"] = (
-                                result.get("report", "")
-                                + f" Saved into the app assets as `{saved.get('path')}` — reference it as "
-                                + f"`{saved.get('path')}` in index.html."
-                            )
-                        except Exception as ex:
-                            result["report"] = result.get("report", "") + f" (Could not save it: {ex})"
-                    return result
-
-                def _latest_chat_image_b64() -> str:
-                    """Newest image attached in this discussion (user upload or generated)."""
-                    candidates = []
-                    try:
-                        for img in (discussion_obj.get_discussion_images() or []):
-                            data = img.get("data") if isinstance(img, dict) else None
-                            if data:
-                                candidates.append((str(data), bool(img.get("active", True))))
-                    except Exception:
-                        pass
-                    try:
-                        for msg in (discussion_obj.messages or [])[-6:][::-1]:
-                            try:
-                                for data in (msg.get_active_images() or []):
-                                    if data:
-                                        candidates.append((str(data), True))
-                                        break
-                            except Exception:
-                                continue
-                            if candidates:
-                                break
-                    except Exception:
-                        pass
-                    for data, _active in candidates:
-                        if data:
-                            return data
-                    return ""
-
-                def tool_save_image_to_app(image_b64: str = "", path: str = ""):
-                    """Save a chat image (attached by the user or generated) into the app's assets."""
-                    try:
-                        import base64 as _b64
-
-                        raw = str(image_b64 or "").strip() or _latest_chat_image_b64()
-                        if raw.startswith("data:"):
-                            raw = raw.split(",", 1)[-1]
-                        if not raw:
-                            return {"success": False, "error": "No image is attached to this conversation to save."}
-                        if not str(path or "").strip():
-                            return {"success": False, "error": "A destination path is required (e.g. images/photo.png)."}
-                        return _save_bytes_as_app_asset(path, _b64.b64decode(raw))
-                    except Exception as ex:
-                        return {"success": False, "error": f"Could not decode the image: {ex}"}
-
-                agentic_tools["generate_image"] = {
-                    "name": "generate_image",
-                    "description": (
-                        "Generate an image with the platform's text-to-image binding. "
-                        "Pass `path` (e.g. images/hero.png) to also save it straight into "
-                        "the app's served assets so index.html can reference it; omit "
-                        "`path` to just return it for inspiration. Use it for illustrations, "
-                        "photos, icons, textures or any visual asset the app needs."
-                    ),
-                    "parameters": [
-                        {"name": "prompt", "type": "str", "description": "Detailed description of the image to generate."},
-                        {"name": "path", "type": "str", "description": "Optional app-relative .png/.jpg/.webp path to save the image into the app's assets."},
-                    ],
-                    "output": [
-                        {"name": "success", "type": "bool"},
-                        {"name": "images", "type": "list"},
-                        {"name": "report", "type": "str"},
-                    ],
-                    "callable": tool_generate_image,
-                }
-
-                agentic_tools["save_image_to_app"] = {
-                    "name": "save_image_to_app",
-                    "description": (
-                        "Save an image attached to this conversation by the user (or generated), "
-                        "or any base64 image, into the app's served assets so index.html can "
-                        "reference it by path. Call it with just `path` to save the newest image "
-                        "attached in the chat."
-                    ),
-                    "parameters": [
-                        {"name": "path", "type": "str", "description": "App-relative .png/.jpg/.webp destination, e.g. images/photo.png."},
-                        {"name": "image_b64", "type": "str", "description": "Optional base64 image data; omit to use the newest image in the conversation."},
-                    ],
-                    "output": [
-                        {"name": "success", "type": "bool"},
-                        {"name": "path", "type": "str"},
-                    ],
-                    "callable": tool_save_image_to_app,
-                }
-
-                def _generate_companion_image(prompt: str, user):
-                    """Generate one image via the viewer's TTI binding, return base64 for vision."""
-                    try:
-                        import base64 as _b64
-
-                        from backend.routers.apps_studio_3d_assets import generate_texture_bytes
-
-                        data, mime = _run_async_blocking(
-                            lambda: generate_texture_bytes(user, prompt, "tileable", 512, 512)
-                        )
-                        if not data:
-                            return {"success": False, "images": [], "report": "The image engine returned no data."}
-                        b64 = _b64.b64encode(data).decode("utf-8")
-                        return {
-                            "success": True,
-                            "images": [b64],
-                            "report": (
-                                f"Generated an image ({len(data)} bytes, {mime}) for the prompt: {prompt[:120]}. "
-                                "Reference it in the app or keep it as an asset."
-                            ),
-                        }
-                    except Exception as ex:
-                        return {"success": False, "images": [], "report": f"Image generation failed: {ex}"}
 
         # Get personality from DB if active.
         # App-companion discussions (Apps Studio) must NEVER inherit the user's global
@@ -3094,7 +2253,14 @@ def build_llm_generation_router(router: APIRouter):
                 )
 
                 _companion = read_companion(discussion_obj)
-                _capability_brief = build_capability_brief(_companion["capabilities"])
+                # Use the SAME resolved capability map the tool registry was
+                # built from (`_app_companion_caps`), not the raw stored dict:
+                # the raw dict omits every key the user never toggled, which
+                # silently dropped the console / asset doctrine from the prompt
+                # while the matching tools were mounted.
+                _capability_brief = build_capability_brief(
+                    _app_companion_caps or _companion["capabilities"]
+                )
                 if _capability_brief:
                     preamble_parts.append(_capability_brief)
 
@@ -3414,14 +2580,28 @@ def build_llm_generation_router(router: APIRouter):
 
         from backend.personalities import get_active_personality
 
-        # Apps Studio companion discussions must not inherit the user's global
-        # personality (its SOUL persona + persona-builder tools derail the model
-        # from writing app files). Keep the plain platform persona while still
-        # attaching the RAG datastores registered above, so the app agent has the
-        # same knowledge-base access as a normal discussion.
-        hb_personality = (
-            None if _is_app_discussion else get_active_personality(owner_db_user, db)
-        )
+        # A project discussion belongs to its STUDIO, and the studio owns the
+        # personality that drives it: `backend.studio_personality` seeds a real
+        # handbag per studio (SOUL.md + skills + the studio's own toolsets) and
+        # returns the loaded personality here. The generation loop stays a pure
+        # chat engine — it never builds a studio tool itself, it just chats with
+        # the personality the studio handed it.
+        #
+        # A studio discussion must NOT inherit the user's global active
+        # personality: its SOUL + persona-builder tools would derail the model
+        # from the studio's own job.
+        hb_personality = None
+        try:
+            from backend.studio_personality import get_studio_personality
+
+            hb_personality = get_studio_personality(
+                discussion_obj, user=current_user, db=db, lollms_client=lc
+            )
+        except Exception as _studio_pers_err:
+            trace_exception(_studio_pers_err)
+            hb_personality = None
+        if hb_personality is None and not _is_app_discussion:
+            hb_personality = get_active_personality(owner_db_user, db)
         if hb_personality is not None:
             # Handbag-first runtime: SOUL.md seeds the system prompt; the
             # dynamic preamble is prepended and user RAG sources are merged.
@@ -3988,6 +3168,19 @@ def build_llm_generation_router(router: APIRouter):
                             user_message=final_prompt, 
                             personality=active_personality,
                             branch_tip_id=effective_parent_id,
+                            # HAND THE AGENTIC TOOL REGISTRY TO THE CHAT PIPELINE.
+                            # `agentic_tools` holds every host-provided tool for this
+                            # turn: the Apps Studio companion tools (read_app_console,
+                            # start_app_and_check, wait_app_console,
+                            # capture_app_screenshot, list_app_assets, inspect_asset,
+                            # generate_app_texture, generate_app_icon, set_app_icon_svg,
+                            # generate_image, save_image_to_app), the RAG search tools,
+                            # internet_search / fetch_and_analyze_article, the memory
+                            # tools, schedule_task, the MCP tools and the admin
+                            # model-profile tools. Without this kwarg the registry is
+                            # built and then thrown away, so the model never sees a
+                            # single tool (the Apps companion was debugging blind).
+                            tools=agentic_tools or None,
                             images=images_for_message,
                             streaming_callback=llm_callback, 
 
@@ -4001,6 +3194,9 @@ def build_llm_generation_router(router: APIRouter):
                             max_nb_rounds=effective_max_rounds,
                             add_user_message=False,
 
+                            # Per-user capability flags — the app-companion turn uses
+                            # exactly the same capabilities as any other discussion
+                            # (tool-schema size is handled inside lollms_client).
                             enable_image_generation=owner_db_user.image_generation_enabled,
                             enable_image_editing=owner_db_user.image_editing_enabled,
                             auto_activate_artefacts=owner_db_user.auto_activate_artefacts,
@@ -4012,14 +3208,14 @@ def build_llm_generation_router(router: APIRouter):
                             enable_notes=owner_db_user.note_generation_enabled,
                             enable_skills=owner_db_user.skills_building_enabled,
                             enable_forms=owner_db_user.form_building_enabled,
-                            
+
                             enable_powerpoint=owner_db_user.powerpoint_enabled,
                             enable_word=owner_db_user.word_enabled,
                             enable_excel=owner_db_user.excel_enabled,
                             enable_pptx_builder=owner_db_user.enable_pptx_builder,
                             enable_powerbi=owner_db_user.enable_powerbi,
                             enable_outlook=owner_db_user.enable_outlook,
-                            
+
                             enable_silent_artefact_explanation=True,
                             enable_artefacts=owner_db_user.artefacts_enabled,
                             enable_books=owner_db_user.enable_books,

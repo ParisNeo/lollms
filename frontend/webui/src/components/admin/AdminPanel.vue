@@ -45,6 +45,7 @@ const TaskManager = defineAsyncComponent(() => import('./TaskManager.vue'));
 const EmailMarketing = defineAsyncComponent(() => import('./EmailMarketing.vue'));
 const LogsAndAnalysis = defineAsyncComponent(() => import('./LogsAndAnalysis.vue'));
 const ToolsetsManagement = defineAsyncComponent(() => import('./ToolsetsManagement.vue'));
+const StudioControllers = defineAsyncComponent(() => import('./StudioControllers.vue'));
 const SettingsPolicyManagement = defineAsyncComponent(() => import('./SettingsPolicyManagement.vue'));
 const AdminAlertsPanel = defineAsyncComponent(() => import('./AdminAlertsPanel.vue'));
 
@@ -180,6 +181,7 @@ function handleDashboardNavigation(payload) {
             :initial-modality="activeTab.replace('_bindings', '')"
         />
         <ToolsetsManagement v-else-if="activeTab === 'toolsets'" />
+        <StudioControllers v-else-if="activeTab === 'studios_controller' || activeTab === 'studios'" />
         <BuildersSettings v-else-if="activeTab === 'builders'" />
         <AiBotSettings v-else-if="activeTab === 'ai_bot'" />
 

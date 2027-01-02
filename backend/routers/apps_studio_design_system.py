@@ -1695,9 +1695,9 @@ def build_design_brief(
 
     lines.append(
         "9. APP ICON: give the app a real icon (shown in the Apps Studio list, the "
-        "sidebar and the published menu). Prefer `generate_app_icon` (text-to-image) "
+        "sidebar and the published menu). Prefer `tool_generate_app_icon` (text-to-image) "
         "when available — it returns the rendered image so you can look at it and "
-        "regenerate a clearer one — otherwise author an SVG and call `set_app_icon_svg`. "
+        "regenerate a clearer one — otherwise author an SVG and call `	ool_set_app_icon_svg`. "
         "The icon is a square, single-subject mark (no text), readable at 32px."
     )
 
@@ -1749,14 +1749,14 @@ def _game_3d_rules() -> List[str]:
         "   set `texture.colorSpace = THREE.SRGBColorSpace` for colour maps (a wrong colour"
         "   space is why generated art looks washed out). Set `wrapS/wrapT` to"
         "   `THREE.RepeatWrapping` with `repeat.set(n, n)` for tiling ground.",
-        "13. GENERATING TEXTURES: call `generate_app_texture` to create a texture and write it"
+        "13. GENERATING TEXTURES: call `tool_generate_app_texture` to create a texture and write it"
         "   straight into the app, then reference the returned `path`. Choose `kind`: `tileable`"
         "   for ground/walls, `sprite` for billboards, `skybox` for an equirectangular panorama,"
         "   `ui` for panel surfaces. Sizes are snapped to 256/512/1024 because GPU sampling"
         "   wants power-of-two. Do NOT generate a texture you never reference.",
-        "14. INSPECTING ASSETS: call `list_app_assets` after generating or uploading to verify"
+        "14. INSPECTING ASSETS: call `tool_list_app_assets` after generating or uploading to verify"
         "   what actually landed (a silent 0-byte write is a real failure mode), and check"
-        "   `inspect_asset` for dimensions, power-of-two and glTF mesh/animation counts."
+        "   `tool_inspect_asset` for dimensions, power-of-two and glTF mesh/animation counts."
         "   Never assume a model has animations - read them, then play them by name.",
         "15. GLTF MODELS: `await new GLTFLoader().loadAsync('models/thing.glb')` -> use"
         "   `gltf.scene`. Enable `castShadow`/`receiveShadow` deliberately and configure the"
@@ -1813,7 +1813,7 @@ def build_capability_brief(capabilities: Dict[str, Any]) -> str:
     # know it can SEE the UI — not only when the console toggle is on. Tying it
     # to `console` left default apps with a model that "did not have the tool".
     blocks.append(
-        "- SCREENSHOT: call `capture_app_screenshot` to SEE the running UI (the image"
+        "- SCREENSHOT: call `tool_capture_app_screenshot` to SEE the running UI (the image"
         " is returned to you for vision models). It works whenever the app preview is"
         " open beside the companion; pass `reload_preview=true` to capture the latest"
         " code. Use it for layout, styling, blank-screen, overlap or wrong-render"
@@ -1855,32 +1855,50 @@ def build_capability_brief(capabilities: Dict[str, Any]) -> str:
         )
     if capabilities.get("console"):
         blocks.append(
-            "- CONSOLE + RUN: after editing code, call `start_app_and_check` to reload the"
+            "- CONSOLE + RUN: after editing code, call `tool_start_app_and_check` to reload the"
             " preview, wait a few seconds, and read the browser console (errors, exceptions,"
             " failed requests). To let a slow async step settle without reloading, use"
-            " `wait_app_console`. When the user reports a bug, call `read_app_console` first"
-            " instead of guessing from the source."
+            " `tool_wait_app_console`. When the user reports a bug, call `tool_read_app_console`"
+            " first instead of guessing from the source."
         )
         blocks.append(
-            "- SCREENSHOT + CONSOLE: combine `capture_app_screenshot` (WHAT is wrong,"
-            " visually) with `read_app_console` (WHY, runtime errors) when diagnosing a"
+            "- SCREENSHOT + CONSOLE: combine `tool_capture_app_screenshot` (WHAT is wrong,"
+            " visually) with `tool_read_app_console` (WHY, runtime errors) when diagnosing a"
             " broken render."
+        )
+        blocks.append(
+            "- FUNCTIONAL TESTING (drive the app like a user): you can press the app's own"
+            " buttons and type into its fields, then observe the result. Workflow:"
+            " 1) `tool_inspect_app_dom` to list the interactive elements and their"
+            " selectors; 2) `tool_click_app` / `tool_type_in_app` / `tool_select_app_option`"
+            " / `tool_press_app_key` to act; 3) `tool_wait_for_app_element` for anything"
+            " async; 4) `tool_capture_app_screenshot` + `tool_read_app_console` to see what"
+            " happened; 5) `tool_run_app_script` to read app state (e.g. `window.score`)."
+            " Do this for the PRIMARY flow of any app with controls (start a game, submit a"
+            " form, open a menu, add a todo) BEFORE you claim it works — a button wired to"
+            " nothing, a form that never validates, or an event listener that throws are"
+            " invisible in the source and only show up when actually clicked."
+        )
+        blocks.append(
+            "- Selectors: prefer stable ones — `#id`, `[data-testid=...]`, `[aria-label=...]`"
+            " or `tag.class`. When you write new UI, give key controls an `id` or"
+            " `data-testid` so you (and future tests) can target them reliably."
         )
     if capabilities.get("images"):
         blocks.append(
             "- IMAGES: this app needs real images, not placeholders. Use"
-            " `generate_app_texture` (kind: concept / ui / sprite / tileable) or the"
+            " `tool_generate_app_texture` (kind: concept / ui / sprite / tileable) or the"
             " image-generation tool to create them, then display them with normal <img>"
             " tags or CSS backgrounds. Never hotlink an external image URL that could"
             " break, and never leave a grey box where a picture belongs."
         )
     if capabilities.get("assets"):
         blocks.append(
-            "- ASSETS: this app ships real art. Use `generate_app_texture` to create"
-            " textures (kind: tileable / sprite / skybox / ui / concept) and `list_app_assets`"
-            " + `inspect_asset` to verify what exists and what shape it has. Never reference"
-            " an asset you have not confirmed exists, and never ship a placeholder gradient"
-            " when a texture can be generated."
+            "- ASSETS: this app ships real art. Use `tool_generate_app_texture` to create"
+            " textures (kind: tileable / sprite / skybox / ui / concept) and"
+            " `tool_list_app_assets` + `tool_inspect_asset` to verify what exists and what"
+            " shape it has. Never reference an asset you have not confirmed exists, and"
+            " never ship a placeholder gradient when a texture can be generated."
         )
     if capabilities.get("multiplayer"):
         blocks.append(

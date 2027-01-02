@@ -1059,6 +1059,7 @@
 
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
+import { useRoute } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import { useAppsStore } from '../../stores/apps';
 import { useUiStore } from '../../stores/ui';
@@ -1097,6 +1098,9 @@ import IconPlayCircle from '../../assets/icons/IconPlayCircle.vue';
 
 const appsStore = useAppsStore();
 const uiStore = useUiStore();
+// Router access must be obtained in setup scope: `useRoute()` calls inject(),
+// which is only legal while the component is being set up (not in onMounted).
+const route = useRoute();
 const dataStore = useDataStore();
 
 const {
@@ -2080,12 +2084,15 @@ async function rasterizeElementToPngDataUrl(root) {
     });
     const url = URL.createObjectURL(svgBlob);
     try {
-        const image = await new Promise((resolve, reject) => {
+        const image = await withDeadline(new Promise((resolve, reject) => {
             const img = new Image();
             img.onload = () => resolve(img);
             img.onerror = () => reject(new Error('The preview could not be rasterized.'));
             img.src = url;
-        });
+        }), 3000);
+        if (!image) {
+            throw new Error('The preview could not be rasterized (timed out).');
+        }
         const canvas = document.createElement('canvas');
         // Cap the capture so a huge page cannot exhaust the canvas or the wire.
         const scale = Math.min(1, 1600 / Math.max(width, height), 1400 / width);
@@ -2109,24 +2116,273 @@ async function rasterizeElementToPngDataUrl(root) {
  * Resolve once the preview iframe holds a parsed document element (after any
  * in-flight reload), waiting at most ~2 s. Returns the root element or null.
  */
+// Race a promise against a timeout so a blocked/busy preview iframe (which
+// shares the main thread with the host page) can NEVER leave an await hanging
+// forever. Without this, requestAnimationFrame / Image.onload would never
+// settle when the app is stuck in a busy loop, and the backend tool would wait
+// out its whole timeout instead of getting a clear "preview is unresponsive"
+// answer back.
+function withDeadline(promise, ms) {
+    return Promise.race([
+        promise,
+        new Promise((resolve) => setTimeout(() => resolve(null), ms)),
+    ]);
+}
+
 async function waitForPreviewDocument(host) {
-    const deadline = Date.now() + 2000;
-    // Give the browser a chance to swap in a freshly-reloaded document.
+    // Keep the whole wait well inside the backend's interaction budget
+    // (INTERACT_WAIT_SECONDS = 12s) so the answer always arrives in time.
+    const deadline = Date.now() + 1200;
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    await sleep(120);
+    // Give the browser a chance to swap in a freshly-reloaded document.
+    await withDeadline(sleep(80), 300);
     while (Date.now() < deadline) {
         const doc = host?.contentDocument;
         const root = doc?.documentElement;
-        const ready = doc && (doc.readyState === 'complete' || doc.readyState === 'interactive');
-        if (root && ready) {
-            // One more frame so layout/paint of the parsed document is done.
-            await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+        // Any parsed document will do: a cross-origin or cookie-poisoned
+        // preview never reaches readyState === 'complete', and refusing it
+        // only burns the budget the real answer needs.
+        if (root) {
+            if (doc.readyState === 'complete' || doc.readyState === 'interactive') {
+                // One more frame so layout/paint of the parsed document is done,
+                // but bounded: a busy loop could otherwise stall this rAF forever.
+                await withDeadline(
+                    new Promise((resolve) => requestAnimationFrame(() => resolve())),
+                    300
+                );
+            }
             return root;
         }
-        await sleep(100);
+        await withDeadline(sleep(80), 300);
     }
     const doc = host?.contentDocument;
     return doc?.documentElement || null;
+}
+
+/** Escape a value for safe interpolation into a CSS selector attribute. */
+function cssAttrValue(value) {
+    return String(value == null ? '' : value).replace(/["\\]/g, '\\$&');
+}
+
+/** Describe one element for the companion (tag, id, text, selector). */
+function describePreviewElement(el) {
+    if (!el || !el.tagName) return null;
+    const tag = el.tagName.toLowerCase();
+    const id = el.id ? `#${el.id}` : '';
+    let cls = '';
+    if (el.classList && el.classList.length) {
+        cls = '.' + Array.from(el.classList).slice(0, 3).join('.');
+    }
+    let selector = id || (tag + cls);
+    if (!id && el.getAttribute && el.getAttribute('data-testid')) {
+        selector = `[data-testid="${cssAttrValue(el.getAttribute('data-testid'))}"]`;
+    }
+    if (!id && el.getAttribute && el.getAttribute('aria-label')) {
+        selector = `[aria-label="${cssAttrValue(el.getAttribute('aria-label'))}"]`;
+    }
+    const text = (el.innerText || el.textContent || '').trim().slice(0, 80);
+    return {
+        tag,
+        id: el.id || '',
+        name: (el.getAttribute && el.getAttribute('name')) || '',
+        type: (el.getAttribute && el.getAttribute('type')) || '',
+        selector,
+        text,
+        value: typeof el.value === 'string' ? el.value.slice(0, 80) : '',
+        disabled: !!el.disabled,
+    };
+}
+
+/** Dispatch the pointer/mouse sequence a real click produces. */
+function dispatchPreviewClick(doc, el) {
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+    const opts = {
+        bubbles: true,
+        cancelable: true,
+        view: doc.defaultView,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+    };
+    const view = doc.defaultView || window;
+    const PointerEvt = view.PointerEvent || view.MouseEvent;
+    el.dispatchEvent(new PointerEvt('pointerdown', opts));
+    el.dispatchEvent(new view.MouseEvent('mousedown', opts));
+    el.dispatchEvent(new PointerEvt('pointerup', opts));
+    el.dispatchEvent(new view.MouseEvent('mouseup', opts));
+    if (typeof el.click === 'function') {
+        el.click();
+    } else {
+        el.dispatchEvent(new view.MouseEvent('click', opts));
+    }
+}
+
+/** Run one companion command against the live preview document. */
+async function executePreviewInteraction(doc, request) {
+    const windowRef = doc.defaultView || window;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const action = String(request.action || 'snapshot');
+    const selector = String(request.selector || '').trim();
+    const timeoutMs = Math.max(200, Math.min(Number(request.timeout_ms) || 3000, 10000));
+
+    const find = () => (selector ? doc.querySelector(selector) : null);
+
+    if (action === 'snapshot') {
+        const nodes = Array.from(doc.querySelectorAll(
+            'button, a, input, select, textarea, [role="button"], [role="link"], [role="menuitem"], [contenteditable="true"]'
+        ))
+            .filter((el) => el.offsetParent !== null || el.getClientRects().length)
+            .slice(0, 120)
+            .map(describePreviewElement)
+            .filter(Boolean);
+        return {
+            ok: true,
+            result: {
+                url: doc.location ? String(doc.location.href) : '',
+                title: doc.title || '',
+                count: nodes.length,
+                elements: nodes,
+            },
+        };
+    }
+
+    if (action === 'wait_for') {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+            const el = find();
+            if (el) return { ok: true, result: { found: true, element: describePreviewElement(el) } };
+            await sleep(60);
+        }
+        return { ok: false, error: `Timed out waiting for '${selector}'.` };
+    }
+
+    if (action === 'eval') {
+        const script = String(request.script || '');
+        if (!script.trim()) return { ok: false, error: 'A script is required for the eval action.' };
+        try {
+            // The preview is a same-origin sandboxed document, so the companion
+            // may evaluate an expression there — never in the host page.
+            const value = windowRef.eval(script);
+            return { ok: true, result: { value: typeof value === 'string' ? value : JSON.stringify(value ?? null) } };
+        } catch (e) {
+            return { ok: false, error: `Script error: ${e && e.message ? e.message : e}` };
+        }
+    }
+
+    const el = find();
+    if (!el) {
+        return { ok: false, error: `No element matches selector '${selector || '(empty)'}'.` };
+    }
+
+    if (action === 'click') {
+        if (el.disabled) return { ok: false, error: 'The element is disabled.' };
+        dispatchPreviewClick(doc, el);
+        return { ok: true, result: { clicked: describePreviewElement(el) } };
+    }
+
+    if (action === 'hover') {
+        const view = doc.defaultView || window;
+        const opts = { bubbles: true, cancelable: true, view };
+        el.dispatchEvent(new view.MouseEvent('mouseover', opts));
+        el.dispatchEvent(new view.MouseEvent('mouseenter', opts));
+        return { ok: true, result: { hovered: describePreviewElement(el) } };
+    }
+
+    if (action === 'scroll') {
+        if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center' });
+        return { ok: true, result: { scrolled: describePreviewElement(el) } };
+    }
+
+    if (action === 'type') {
+        const view = doc.defaultView || window;
+        const text = String(request.text ?? '');
+        el.focus?.();
+        if (el.isContentEditable) {
+            el.textContent = text;
+        } else {
+            // Use the native setter so framework-controlled inputs notice.
+            const proto = Object.getPrototypeOf(el);
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            if (setter) setter.call(el, text); else el.value = text;
+        }
+        el.dispatchEvent(new view.Event('input', { bubbles: true }));
+        el.dispatchEvent(new view.Event('change', { bubbles: true }));
+        return { ok: true, result: { typed: describePreviewElement(el) } };
+    }
+
+    if (action === 'select') {
+        const view = doc.defaultView || window;
+        el.value = String(request.value ?? '');
+        el.dispatchEvent(new view.Event('input', { bubbles: true }));
+        el.dispatchEvent(new view.Event('change', { bubbles: true }));
+        return { ok: true, result: { selected: describePreviewElement(el) } };
+    }
+
+    if (action === 'key') {
+        const view = doc.defaultView || window;
+        const key = String(request.key || 'Enter');
+        const opts = { key, code: key, bubbles: true, cancelable: true, view };
+        el.dispatchEvent(new view.KeyboardEvent('keydown', opts));
+        el.dispatchEvent(new view.KeyboardEvent('keypress', opts));
+        el.dispatchEvent(new view.KeyboardEvent('keyup', opts));
+        return { ok: true, result: { key } };
+    }
+
+    return { ok: false, error: `Unsupported action '${action}'.` };
+}
+
+/**
+ * Handle the companion's interaction request: run the command against the
+ * live preview iframe and POST the outcome back to unblock the tool call.
+ */
+async function onPreviewInteractRequest(event) {
+    const request = event?.detail || {};
+    const requestId = request.request_id || '';
+    const owner = request.owner || activeApp.value?.owner || '';
+    const slug = request.slug || activeApp.value?.slug || '';
+    if (!owner || !slug) return;
+
+    let payload = { ok: false, result: {}, error: '' };
+    try {
+        const host = previewFrame.value;
+        const root = await waitForPreviewDocument(host);
+        if (!root) {
+            payload.error = 'The app preview is not available.';
+        } else {
+            // Budget the action itself so wait + action + POST stay under the
+            // backend wait; the handler always answers with a verdict.
+            const outcome = await withDeadline(
+                executePreviewInteraction(root.ownerDocument, request),
+                4500
+            );
+            if (!outcome) {
+                payload = {
+                    ok: false,
+                    result: {},
+                    error: 'The app preview did not respond in time — the app may be stuck in a busy loop.',
+                };
+            } else {
+                payload = {
+                    ok: !!outcome.ok,
+                    result: outcome.result || {},
+                    error: outcome.error || '',
+                };
+            }
+        }
+    } catch (e) {
+        payload.error = (e && e.message) ? e.message : 'The interaction could not be executed.';
+    }
+
+    try {
+        const query = requestId ? `?request_id=${encodeURIComponent(requestId)}` : '';
+        await fetch(`/api/apps-studio/console/${encodeURIComponent(owner)}/${encodeURIComponent(slug)}/interact${query}`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+    } catch (e) {
+        // The backend tool waits out its timeout and reports the failure.
+    }
 }
 
 /**
@@ -2151,12 +2407,17 @@ async function onPreviewScreenshotRequest(event) {
         if (!root) {
             payload.error = 'The app preview is not available.';
         } else {
-            const shot = await rasterizeElementToPngDataUrl(root);
-            payload = {
+            const shot = await withDeadline(rasterizeElementToPngDataUrl(root), 4500);
+            payload = shot ? {
                 png_base64: shot.dataUrl,
                 width: shot.width,
                 height: shot.height,
                 error: '',
+            } : {
+                png_base64: '',
+                width: 0,
+                height: 0,
+                error: 'The preview could not be captured in time — the app may be stuck in a busy loop.',
             };
         }
     } catch (e) {
@@ -2182,8 +2443,21 @@ onMounted(async () => {
     window.addEventListener('lollms:new-app', onCreateAppEvent);
     window.addEventListener('lollms:apps-preview-reload', onPreviewReloadRequest);
     window.addEventListener('lollms:apps-preview-screenshot', onPreviewScreenshotRequest);
+    window.addEventListener('lollms:apps-preview-interact', onPreviewInteractRequest);
     document.addEventListener('click', clampExportMenu);
     if (!appsStore.apps.length) await appsStore.fetchApps();
+
+    // Deep link (e.g. an "Ask the companion to fix it" notification):
+    // /apps-studio?app=<project_id> opens that project straight away.
+    const deepLinkApp = route?.query?.app;
+    if (deepLinkApp && String(deepLinkApp) !== String(activeAppId.value || '')) {
+        try {
+            await appsStore.openAppInStudio(String(deepLinkApp));
+        } catch (e) {
+            // A stale link must not block the workspace from mounting.
+        }
+    }
+
     maybeShowOnboarding();
     if (activeAppId.value) {
         await appsStore.loadApp(activeAppId.value);
@@ -2201,6 +2475,7 @@ onUnmounted(() => {
     window.removeEventListener('lollms:new-app', onCreateAppEvent);
     window.removeEventListener('lollms:apps-preview-reload', onPreviewReloadRequest);
     window.removeEventListener('lollms:apps-preview-screenshot', onPreviewScreenshotRequest);
+    window.removeEventListener('lollms:apps-preview-interact', onPreviewInteractRequest);
     document.removeEventListener('click', clampExportMenu);
 });
 </script>

@@ -2910,7 +2910,7 @@ onUnmounted(() => {
                     <button v-if="!generationInProgress" @click="handleSendMessage" class="w-9 h-9 flex items-center justify-center bg-blue-600 hover:bg-blue-700 text-white rounded-xl shadow-sm transition-all active:scale-95 cursor-pointer">
                          <IconSend class="w-5 h-5" />
                     </button>
-                    <button v-else @click="handleStopGeneration" class="w-9 h-9 flex items-center justify-center bg-red-500 hover:bg-red-600 text-white rounded-xl shadow-sm transition-all active:scale-95" title="Stop Generation">
+                    <button v-else @click="handleStopGeneration" class="stop-btn-pulse w-9 h-9 flex items-center justify-center bg-red-500 hover:bg-red-600 text-white rounded-xl shadow-sm transition-all active:scale-95" title="Stop Generation">
                         <IconStopCircle class="w-5 h-5" />
                     </button>
                 </div>
@@ -3239,7 +3239,14 @@ textarea { scrollbar-width: thin; scrollbar-color: rgba(156, 163, 175, 0.5) tran
 .rec-slide-enter-active, .rec-slide-leave-active { transition: all 0.2s ease; }
 .rec-slide-enter-from, .rec-slide-leave-to { opacity: 0; transform: translateY(6px); }
 
+/* STOP button: breathing red glow + soft pulse while a generation runs. */
+.stop-btn-pulse { animation: stop-btn-pulse 1.4s ease-in-out infinite; }
+@keyframes stop-btn-pulse {
+    0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgb(239 68 68 / 0.55); }
+    50%      { transform: scale(1.04); box-shadow: 0 0 0 6px rgb(239 68 68 / 0); }
+}
+
 @media (prefers-reduced-motion: reduce) {
-    .rec-bar, .rec-halo, .rec-wave-bar, .rec-timer { animation: none !important; }
+    .rec-bar, .rec-halo, .rec-wave-bar, .rec-timer, .stop-btn-pulse { animation: none !important; }
 }
 </style>

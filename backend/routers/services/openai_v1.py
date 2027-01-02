@@ -509,8 +509,18 @@ _IMAGE_MAGIC_BYTES = {
 # variants (-VL, -Vision, Pixtral, LLaVA, etc.) are excluded by the negative
 # lookahead / explicit alternation so we never reject a valid vision request.
 _TEXT_ONLY_MODEL_PATTERNS: List[Tuple["re.Pattern[str]", str]] = [
-    # DeepSeek text-only families (V2/V3/V4, Coder, R1) — but NOT *-VL variants.
-    (re.compile(r"deepseek[-_]?(?:v\d|r\d|coder|math|chat)(?![-_]?vl)", re.IGNORECASE), "DeepSeek-text"),
+    # DeepSeek text-only families (V3/R1/Coder/Math/Chat) — but NOT *-VL/-Vision
+    # variants, and NOT the newer multimodal V4.x releases (e.g. V4.1-Flash, V4-VL).
+    (re.compile(
+        r"deepseek[-_]?(?:"
+        # v3 (and earlier v2) bare = text; any v4* is multimodal (v4, v4.1,
+        # v4-flash, v4-vl all exempted); v*.x (e.g. v4.1) = vision.
+        r"v[23](?!\.\d|[-_]?(?:vl|vision|flash))"
+        r"|r\d(?![-_]?(?:vl|vision))"               # r1 = text
+        r"|coder|math|chat"                          # coder/math/chat = text
+        r")(?![-_]?(?:vl|vision))",
+        re.IGNORECASE,
+    ), "DeepSeek-text"),
     # Llama 2/3/3.1/3.2 text-only — but NOT Llama-3.2-Vision / Llama-3.3-Vision.
     (re.compile(r"llama[-_]?(?:2|3(?:\.\d)?)(?![-_]?vision)", re.IGNORECASE), "Llama-text"),
     # Qwen 2/2.5/3 text-only — but NOT Qwen-VL / Qwen2-VL / Qwen2.5-VL.
@@ -1545,6 +1555,21 @@ async def chat_completions(
     if images:
         vision_flag: Optional[bool] = None
         profile_title: Optional[str] = None
+        # 0. Per-request override: a client that knows its backing model is
+        # multimodal can declare it via `extra_body.vision_enabled = true`.
+        # This is the highest-priority authority (beats profile + heuristic)
+        # so an under-declared server profile cannot reject a valid request.
+        try:
+            _eb = getattr(request, "extra_body", None)
+            if isinstance(_eb, str):
+                try:
+                    _eb = json.loads(_eb)
+                except Exception:
+                    _eb = None
+            if isinstance(_eb, dict) and _eb.get("vision_enabled") is True:
+                vision_flag = True
+        except Exception:
+            pass
         try:
             _, profile_key, profile_info = await loop.run_in_executor(
                 executor,
@@ -1553,10 +1578,11 @@ async def chat_completions(
             if profile_info is not None:
                 # The profile builder emits `vision_enabled` and `has_vision`
                 # (NOT `supports_vision`). Accept all three for forward-compat.
-                for key in ("vision_enabled", "has_vision", "supports_vision"):
-                    if key in profile_info and profile_info[key] is not None:
-                        vision_flag = bool(profile_info[key])
-                        break
+                if vision_flag is not True:
+                    for key in ("vision_enabled", "has_vision", "supports_vision"):
+                        if key in profile_info and profile_info[key] is not None:
+                            vision_flag = bool(profile_info[key])
+                            break
                 profile_title = (
                     profile_info.get("title")
                     or profile_info.get("name")

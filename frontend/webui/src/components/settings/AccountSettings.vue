@@ -94,6 +94,59 @@ function formatInt(n) {
     return (Number(n) || 0).toLocaleString();
 }
 
+// ── Disk usage & quota ──────────────────────────────────────────────────────
+// Pulled from GET /api/auth/me/disk-quota. Shows total usage and, when a limit
+// is active, a green→red progress bar reflecting remaining space.
+const diskQuota = computed(() => authStore.myDiskQuota);
+const isLoadingDiskQuota = computed(() => authStore.isLoadingMyDiskQuota);
+
+const diskHasLimit = computed(() => {
+    const q = diskQuota.value;
+    return Boolean(q && Number(q.limit_bytes) > 0);
+});
+
+const diskPercent = computed(() => {
+    const p = Number(diskQuota.value?.percent_used) || 0;
+    return Math.min(100, Math.round(p));
+});
+
+// Green when plenty of space remains → red when full.
+const diskBarColor = computed(() => {
+    const p = diskPercent.value;
+    if (p >= 100) return '#ef4444';
+    if (p >= 85) return '#f97316';
+    if (p >= 60) return '#f59e0b';
+    if (p >= 30) return '#84cc16';
+    return '#22c55e';
+});
+
+const diskStatusLabel = computed(() => {
+    const q = diskQuota.value;
+    if (!q) return null;
+    if (q.exempt) return 'Exempt — no storage limit applies to your account';
+    if (!diskHasLimit.value) return 'No storage limit configured — your usage is shown for information only';
+    if (q.enforced && q.exhausted) return 'Storage quota exhausted — delete files or ask an administrator to raise your limit';
+    if (q.enforced) return 'Storage quota active';
+    return 'Storage limit set (not currently enforced)';
+});
+
+const diskStatusTone = computed(() => {
+    const q = diskQuota.value;
+    if (!q) return 'neutral';
+    if (q.exempt || !diskHasLimit.value) return 'ok';
+    if (q.enforced && q.exhausted) return 'danger';
+    if (diskPercent.value >= 85) return 'active';
+    return 'ok';
+});
+
+function formatBytes(num) {
+    let v = Number(num) || 0;
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return i === 0 ? `${Math.round(v)} B` : `${v.toFixed(1)} ${units[i]}`;
+}
+
 const isAdmin = computed(() => authStore.isAdmin);
 const isTtsConfigured = computed(() => !!user.value?.tts_binding_model_name);
 const isSttConfigured = computed(() => !!user.value?.stt_binding_model_name);
@@ -114,6 +167,7 @@ function populateProfileForm() {
 onMounted(() => {
     populateProfileForm();
     authStore.fetchMyTokenQuota();
+    authStore.fetchMyDiskQuota();
 });
 
 watch(user, populateProfileForm, { deep: true });
@@ -415,6 +469,78 @@ async function handleGenerateAvatar() {
                         Period: <span class="font-mono uppercase">{{ quota.period }}</span>
                         <template v-if="quotaResetLabel && !quotaIsUnlimited"> · Resets {{ quotaResetLabel }}</template>
                     </p>
+                </div>
+            </div>
+        </div>
+
+        <!-- Disk Usage & Quota Section -->
+        <div class="bg-white dark:bg-gray-800 shadow-md rounded-lg">
+            <div class="p-4 sm:p-6">
+                <div class="flex items-start justify-between gap-3 flex-wrap">
+                    <div>
+                        <h2 class="text-xl font-bold leading-6 text-gray-900 dark:text-white">Disk Usage &amp; Quota</h2>
+                        <p class="mt-1 max-w-2xl text-sm text-gray-500 dark:text-gray-400">
+                            Storage consumed by your artefacts, discussions, workspaces, projects and images.
+                        </p>
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-sm" @click="authStore.fetchMyDiskQuota()" :disabled="isLoadingDiskQuota">
+                        {{ isLoadingDiskQuota ? 'Refreshing...' : 'Refresh' }}
+                    </button>
+                </div>
+            </div>
+            <div class="border-t border-gray-200 dark:border-gray-700 p-4 sm:p-6">
+                <div v-if="isLoadingDiskQuota && !diskQuota" class="text-sm text-gray-500 dark:text-gray-400">Loading your disk usage…</div>
+                <div v-else-if="!diskQuota" class="text-sm text-gray-500 dark:text-gray-400">
+                    Disk usage information is unavailable right now.
+                </div>
+                <div v-else class="space-y-5">
+                    <!-- Status banner -->
+                    <div
+                        class="rounded-lg px-4 py-3 text-sm font-medium border"
+                        :class="{
+                            'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-900/30 dark:border-emerald-700 dark:text-emerald-200': diskStatusTone === 'ok',
+                            'bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-900/30 dark:border-amber-700 dark:text-amber-200': diskStatusTone === 'active',
+                            'bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-900/30 dark:border-rose-700 dark:text-rose-200': diskStatusTone === 'danger',
+                            'bg-gray-50 border-gray-200 text-gray-700 dark:bg-gray-900/30 dark:border-gray-700 dark:text-gray-300': diskStatusTone === 'neutral'
+                        }"
+                    >
+                        {{ diskStatusLabel }}
+                        <span v-if="diskStatusTone === 'danger' && diskQuota.message" class="block mt-1 text-xs font-normal opacity-90">
+                            {{ diskQuota.message }}
+                        </span>
+                    </div>
+
+                    <!-- Usage meter -->
+                    <div>
+                        <div class="flex justify-between text-xs font-semibold mb-1 text-gray-600 dark:text-gray-300">
+                            <span>Your storage usage</span>
+                            <span class="font-mono">
+                                {{ diskQuota.used_label || formatBytes(diskQuota.used_bytes) }}
+                                <template v-if="diskHasLimit"> / {{ diskQuota.limit_label || formatBytes(diskQuota.limit_bytes) }}</template>
+                                <template v-else> · unlimited</template>
+                            </span>
+                        </div>
+                        <div class="h-2.5 rounded-full overflow-hidden bg-gray-200 dark:bg-gray-700">
+                            <div
+                                class="h-full transition-all"
+                                :style="{ width: (diskHasLimit ? diskPercent + '%' : '0%'), backgroundColor: diskBarColor }"
+                            ></div>
+                        </div>
+                        <p v-if="diskHasLimit" class="mt-1 text-[11px] text-gray-500 dark:text-gray-400">
+                            {{ diskPercent }}% used
+                            <template v-if="diskQuota.remaining_bytes !== null && diskQuota.remaining_bytes !== undefined">
+                                · {{ formatBytes(diskQuota.remaining_bytes) }} remaining
+                            </template>
+                        </p>
+                    </div>
+
+                    <!-- Per-category breakdown -->
+                    <div v-if="diskQuota.categories && Object.keys(diskQuota.categories).length" class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                        <div v-for="(bytes, key) in diskQuota.categories" :key="key" class="flex items-center justify-between text-xs text-gray-600 dark:text-gray-300">
+                            <span class="capitalize">{{ String(key).replace(/_/g, ' ') }}</span>
+                            <span class="font-mono">{{ formatBytes(bytes) }}</span>
+                        </div>
+                    </div>
                 </div>
             </div>
         </div>

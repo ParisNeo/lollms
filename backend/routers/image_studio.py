@@ -324,6 +324,13 @@ async def save_canvas_as_new_image(
         filename = f"{uuid.uuid4().hex}.png"
         file_path = user_images_path / filename
 
+        # Enforce the user's disk quota before writing the rendered image.
+        from backend.disk_quota import ensure_user_disk_quota, DiskQuotaExceeded
+        try:
+            ensure_user_disk_quota(current_user, 0)
+        except DiskQuotaExceeded as exc:
+            raise HTTPException(status_code=507, detail=exc.message)
+
         final_img.save(file_path, "PNG")
 
         new_image = UserImage(
@@ -407,6 +414,13 @@ async def upload_images(
         content = await file.read()
         if not content:
             continue
+
+        # Enforce the user's disk quota before persisting the upload.
+        from backend.disk_quota import ensure_user_disk_quota, DiskQuotaExceeded
+        try:
+            ensure_user_disk_quota(current_user, len(content))
+        except DiskQuotaExceeded as exc:
+            raise HTTPException(status_code=507, detail=exc.message)
 
         # ── PDF path: split every page into its own image record ──
         if _is_pdf_upload(file):

@@ -261,6 +261,12 @@ function eventBody(event) {
     }
 }
 
+/** Line count of an event body (empty body => 0). */
+function countLines(text) {
+    if (typeof text !== 'string' || !text) return 0;
+    return text.split('\n').length;
+}
+
 function eventLabel(event, descriptor) {
     const meta = event?.meta || event?.content || {};
     const name = meta.tool_name || meta.name || (typeof meta === 'object' ? meta.id : '');
@@ -458,7 +464,10 @@ function openMessageImage(msg, index) {
 }
 const composerEl = ref(null);
 
-const canMutateDiscussion = computed(() => Boolean(props.canChat - true));
+// The companion panel has no `canChat` prop: it can always edit its own app
+// discussion. (An earlier `Boolean(props.canChat - true)` evaluated `undefined
+// - true` => NaN => false, silently disabling in-place editing.)
+const canMutateDiscussion = computed(() => true);
 
 /** Ceiling per image, matching the main composer's guard. */
 const MAX_PASTED_IMAGE_BYTES = 8_000_000;
@@ -485,6 +494,9 @@ async function saveEdit(message) {
 
     isSending.value = true;
     try {
+        if (discussionsStore.currentDiscussionId !== appId) {
+            await discussionsStore.selectDiscussion(appId, null, true);
+        }
         await discussionsStore.saveMessageChanges({
             messageId: message.id,
             newContent: content,
@@ -497,6 +509,41 @@ async function saveEdit(message) {
         uiStore.addNotification('Could not save this message.', 'error');
     } finally {
         isSending.value = false;
+    }
+}
+
+/**
+ * Persist the edited prompt, then ask the model again from that turn.
+ * The save is what makes the new text authoritative (delete + resend).
+ */
+async function saveAndRegenerate(message) {
+    const appId = activeAppId.value;
+    const content = editingDraft.value.trim();
+    if (!appId || !message || !content || isSending.value || isGenerating.value) return;
+
+    isSending.value = true;
+    let saved = false;
+    try {
+        if (discussionsStore.currentDiscussionId !== appId) {
+            await discussionsStore.selectDiscussion(appId, null, true);
+        }
+        await discussionsStore.saveMessageChanges({
+            messageId: message.id,
+            newContent: content,
+        });
+        saved = true;
+        editingMessageId.value = null;
+        editingDraft.value = '';
+        await reloadMessages();
+        emit('refresh');
+    } catch (e) {
+        uiStore.addNotification('Could not save this message.', 'error');
+    } finally {
+        isSending.value = false;
+    }
+
+    if (saved) {
+        await regenerateFrom({ ...message, content });
     }
 }
 
@@ -1707,9 +1754,10 @@ function openVersionsFor(path) {
                             <div v-if="editingMessageId === msg.id" class="space-y-1">
                                 <textarea
                                     v-model="editingDraft"
+                                    :data-edit-input="msg.id"
                                     rows="3"
                                     class="w-full rounded-lg bg-white/95 text-gray-800 text-[11px] leading-relaxed p-1.5 resize-none focus:outline-none focus:ring-2 focus:ring-blue-400"
-                                    @keydown.enter.exact.prevent="commitEditing(msg)"
+                                    @keydown.enter.exact.prevent="saveEdit(msg)"
                                     @keydown.esc.prevent="cancelEditing"
                                 ></textarea>
                                 <div class="flex items-center gap-1 justify-end">
@@ -1718,8 +1766,14 @@ function openVersionsFor(path) {
                                         class="px-1.5 py-0.5 rounded text-[8px] font-black uppercase tracking-wider text-gray-500 hover:text-gray-800 dark:hover:text-gray-200"
                                     >Cancel</button>
                                     <button
-                                        @click="commitEditing(msg)"
-                                        :disabled="!editingDraft.trim()"
+                                        @click="saveAndRegenerate(msg)"
+                                        :disabled="!editingDraft.trim() || isSending || isGenerating"
+                                        class="px-1.5 py-0.5 rounded bg-white/80 text-blue-700 text-[8px] font-black uppercase tracking-wider disabled:opacity-40"
+                                        title="Save this prompt and regenerate the answer from it"
+                                    >Save &amp; Regenerate</button>
+                                    <button
+                                        @click="saveEdit(msg)"
+                                        :disabled="!editingDraft.trim() || isSending"
                                         class="px-1.5 py-0.5 rounded bg-white text-blue-700 text-[8px] font-black uppercase tracking-wider disabled:opacity-40"
                                     >Save</button>
                                 </div>
@@ -2050,7 +2104,7 @@ function openVersionsFor(path) {
                         v-if="isGenerating"
                         @click="stopGeneration"
                         :disabled="isStopping"
-                        class="btn h-9 px-2.5 text-[10px] font-black uppercase tracking-wider shrink-0 flex items-center gap-1 bg-red-600 hover:bg-red-700 text-white border-red-600 disabled:opacity-70"
+                        class="stop-btn-pulse btn h-9 px-2.5 text-[10px] font-black uppercase tracking-wider shrink-0 flex items-center gap-1 bg-red-600 hover:bg-red-700 text-white border-red-600 disabled:opacity-70"
                         title="Stop the current generation"
                     >
                         <IconAnimateSpin v-if="isStopping" class="w-3 h-3 animate-spin" />
@@ -2596,6 +2650,31 @@ function openVersionsFor(path) {
 
 /* panel entrance */
 .companion-panel { animation: companion-in 0.22s cubic-bezier(0.34, 1.4, 0.64, 1); }
+/* STOP button: breathing red glow + soft pulse while a generation runs, so the
+   active control reads as alive. Disabled once the stop is already in flight
+   (the spinner takes over then). */
+.stop-btn-pulse {
+    animation: stop-btn-pulse 1.4s ease-in-out infinite;
+}
+.stop-btn-pulse:disabled {
+    animation: none;
+}
+@keyframes stop-btn-pulse {
+    0%, 100% {
+        transform: scale(1);
+        box-shadow: 0 0 0 0 rgb(220 38 38 / 0.55);
+    }
+    50% {
+        transform: scale(1.04);
+        box-shadow: 0 0 0 6px rgb(220 38 38 / 0);
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    .stop-btn-pulse {
+        animation: none;
+    }
+}
+
 @keyframes companion-in {
     from { opacity: 0; transform: translateY(10px) scale(0.97); }
     to { opacity: 1; transform: translateY(0) scale(1); }

@@ -39,7 +39,7 @@ __all__ = [
 
 MAX_PROJECTS = 256
 MAX_PNG_BYTES = 8_000_000
-SCREENSHOT_WAIT_SECONDS = 6.0
+SCREENSHOT_WAIT_SECONDS = 10.0
 
 _lock = threading.Lock()
 _shots: "OrderedDict[Tuple[str, str], Dict[str, Any]]" = OrderedDict()
@@ -108,6 +108,7 @@ def request_viewer_screenshot(
     owner: str,
     slug: str,
     timeout: float = SCREENSHOT_WAIT_SECONDS,
+    reload_preview: bool = False,
 ) -> Dict[str, Any]:
     """
     Ask the viewer's browser to capture the running preview and wait for the PNG.
@@ -115,8 +116,31 @@ def request_viewer_screenshot(
     Sends an ``apps_preview_screenshot_request`` WebSocket message carrying a
     request id; the browser POSTs the PNG to the screenshot endpoint, whose
     handler releases the waiter. Returns ``{captured, png, width, height, error}``.
+
+    ``reload_preview`` is honoured here (a reload event is pushed first and the
+    page is given a moment to paint) so callers that use the legacy keyword keep
+    working — the toolset and this endpoint therefore never disagree on the
+    signature.
     """
     from backend.ws_manager import manager
+
+    if reload_preview:
+        try:
+            manager.send_personal_message_sync(
+                {
+                    "type": "apps_preview_reload",
+                    "data": {
+                        "discussion_id": discussion_id,
+                        "owner": owner,
+                        "slug": slug,
+                    },
+                },
+                user_id,
+            )
+            # Let the iframe swap documents and paint before we ask for the PNG.
+            time.sleep(1.2)
+        except Exception:
+            pass
 
     request_id = uuid.uuid4().hex
     event = threading.Event()

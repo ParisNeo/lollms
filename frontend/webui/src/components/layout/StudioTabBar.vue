@@ -4,6 +4,7 @@
         <!-- Studio Tab Switcher (shared across every studio context) -->
         <div class="flex space-x-1 bg-slate-100 dark:bg-gray-800 p-1 rounded-lg overflow-x-auto custom-scrollbar pb-1">
             <button
+                v-if="studioEnabled('chat')"
                 @click="handleTabClick('chat')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'chat' ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -13,7 +14,7 @@
                 <span>CHAT</span>
             </button>
             <button
-                v-if="user"
+                v-if="user && studioEnabled('feed')"
                 @click="handleTabClick('feed')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'feed' ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -23,6 +24,7 @@
                 <span>FEED</span>
             </button>
             <button
+                v-if="studioEnabled('news')"
                 @click="handleTabClick('news')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'news' ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -32,6 +34,7 @@
                 <span>NEWS</span>
             </button>
             <button
+                v-if="studioEnabled('notes')"
                 @click="handleTabClick('notes')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'notes' ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -41,6 +44,7 @@
                 <span>NOTE</span>
             </button>
             <button
+                v-if="studioEnabled('skills')"
                 @click="handleTabClick('skills')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'skills' ? 'bg-white dark:bg-gray-700 text-teal-600 dark:text-teal-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -50,6 +54,7 @@
                 <span>SKILL</span>
             </button>
             <button
+                v-if="studioEnabled('artefacts')"
                 @click="handleTabClick('artefacts')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'artefacts' ? 'bg-white dark:bg-gray-700 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -59,6 +64,7 @@
                 <span>ART</span>
             </button>
             <button
+                v-if="studioEnabled('personalities')"
                 @click="handleTabClick('personalities')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'personalities' ? 'bg-white dark:bg-gray-900/50 text-amber-600 dark:text-amber-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -68,7 +74,7 @@
                 <span>PERS</span>
             </button>
             <button
-                v-if="isImageStudioAvailable"
+                v-if="isImageStudioAvailable && studioEnabled('images')"
                 @click="handleTabClick('images')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'images' ? 'bg-white dark:bg-gray-900/50 text-pink-600 dark:text-pink-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -78,7 +84,7 @@
                 <span>IMG</span>
             </button>
             <button
-                v-if="isMusicStudioAvailable"
+                v-if="isMusicStudioAvailable && studioEnabled('music')"
                 @click="handleTabClick('music')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'music' ? 'bg-white dark:bg-gray-900/50 text-amber-600 dark:text-amber-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -88,7 +94,7 @@
                 <span>MUSIC</span>
             </button>
             <button
-                v-if="isVideoStudioAvailable"
+                v-if="isVideoStudioAvailable && studioEnabled('video')"
                 @click="handleTabClick('video')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'video' ? 'bg-white dark:bg-gray-900/50 text-red-600 dark:text-red-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -98,6 +104,7 @@
                 <span>VIDEO</span>
             </button>
             <button
+                v-if="studioEnabled('notebooks')"
                 @click="handleTabClick('notebooks')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'notebooks' ? 'bg-white dark:bg-gray-900/50 text-purple-600 dark:text-purple-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -107,7 +114,7 @@
                 <span>BOOK</span>
             </button>
             <button
-                v-if="hasActiveVectorizers"
+                v-if="hasActiveVectorizers && studioEnabled('data')"
                 @click="handleTabClick('data')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'data' ? 'bg-white dark:bg-gray-900/50 text-green-600 dark:text-green-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -117,6 +124,7 @@
                 <span>DATA</span>
             </button>
             <button
+                v-if="studioEnabled('flows')"
                 @click="handleTabClick('flows')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'flows' ? 'bg-white dark:bg-gray-900/50 text-cyan-600 dark:text-cyan-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -126,7 +134,7 @@
                 <span>FLOW</span>
             </button>
             <button
-                v-if="isImageStudioAvailable"
+                v-if="isImageStudioAvailable && studioEnabled('characters')"
                 @click="handleTabClick('characters')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'characters' ? 'bg-white dark:bg-gray-900/50 text-purple-600 dark:text-purple-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -136,7 +144,7 @@
                 <span>CHAR</span>
             </button>
             <button
-                v-if="isImageStudioAvailable"
+                v-if="isImageStudioAvailable && studioEnabled('comics')"
                 @click="handleTabClick('comics')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'comics' ? 'bg-white dark:bg-gray-900/50 text-indigo-600 dark:text-indigo-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -146,7 +154,7 @@
                 <span>COMIC</span>
             </button>
             <button
-                v-if="isVoicesStudioAvailable"
+                v-if="isVoicesStudioAvailable && studioEnabled('voices')"
                 @click="handleTabClick('voices')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'voices' ? 'bg-white dark:bg-gray-900/50 text-blue-600 dark:text-blue-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -156,6 +164,7 @@
                 <span>VOICE</span>
             </button>
             <button
+                v-if="studioEnabled('apps')"
                 @click="handleTabClick('apps')"
                 class="flex-1 py-1.5 px-2 text-[9px] font-bold rounded-md transition-colors flex flex-col items-center justify-center min-w-[50px]"
                 :class="activeTab === 'apps' ? 'bg-white dark:bg-gray-900/50 text-emerald-600 dark:text-emerald-400 shadow-sm' : 'text-gray-500 hover:text-gray-700 dark:hover:text-gray-300'"
@@ -177,6 +186,7 @@ import { useAuthStore } from '../../stores/auth';
 import { useDataStore } from '../../stores/data';
 import { useUiStore } from '../../stores/ui';
 import { useImageStore } from '../../stores/images';
+import { useStudiosStore } from '../../stores/studios';
 
 import IconMessage from '../../assets/icons/IconMessage.vue';
 import IconHome from '../../assets/icons/IconHome.vue';
@@ -202,6 +212,12 @@ const authStore = useAuthStore();
 const dataStore = useDataStore();
 const uiStore = useUiStore();
 const imageStore = useImageStore();
+const studiosStore = useStudiosStore();
+
+// A studio deactivated by the administrator must disappear from every surface.
+function studioEnabled(id) {
+    return studiosStore.isEnabled(id);
+}
 
 const { user } = storeToRefs(authStore);
 const { availableVectorizers, availableTtiModels, availableTtsModels, availableTtmModels } = storeToRefs(dataStore);

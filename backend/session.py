@@ -2521,6 +2521,25 @@ def _resolve_universal_model_profile(
     binding_cls = binding_classes.get(modality, DBLLMBinding)
     all_bindings = db.query(binding_cls).filter(binding_cls.is_active == True).all()
 
+    def _normalize_cfg(cfg: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Ensure a resolved profile dict always carries the vision flags.
+
+        Mirrors the normalisation in `_build_universal_profiles_for_modality`
+        (L1193) so downstream consumers (the OpenAI-v1 vision guard, /v1/models
+        capability advertisement) never see a resolved profile that lacks them.
+        """
+        if cfg is None:
+            return None
+        if not isinstance(cfg, dict):
+            return cfg
+        if "vision_enabled" not in cfg or cfg.get("vision_enabled") is None:
+            cfg = dict(cfg)
+            cfg["vision_enabled"] = cfg.get("has_vision", cfg.get("supports_vision", False))
+        if "has_vision" not in cfg or cfg.get("has_vision") is None:
+            cfg = dict(cfg)
+            cfg["has_vision"] = cfg.get("vision_enabled", False)
+        return cfg
+
     if not requested_model or not requested_model.strip():
         if all_bindings:
             first_b = all_bindings[0]
@@ -2532,7 +2551,7 @@ def _resolve_universal_model_profile(
                 p_key = next(iter(aliases))
                 p_val = aliases[p_key]
                 cfg = p_val.get('alias', p_val) if isinstance(p_val, dict) else {"title": str(p_val)}
-                return first_b.alias, p_key, cfg
+                return first_b.alias, p_key, _normalize_cfg(cfg)
             return first_b.alias, first_b.default_model_name, None
         return None, None, None
 
@@ -2559,7 +2578,7 @@ def _resolve_universal_model_profile(
         if suffix_model in aliases:
             p_val = aliases[suffix_model]
             cfg = p_val.get('alias', p_val) if isinstance(p_val, dict) else {"title": str(p_val)}
-            return binding.alias, suffix_model, cfg
+            return binding.alias, suffix_model, _normalize_cfg(cfg)
 
         # 2. Case-insensitive key, title, name, or model_name match
         for p_key, p_val in aliases.items():
@@ -2579,7 +2598,7 @@ def _resolve_universal_model_profile(
                 req_lower == f"{binding.alias}/{p_key}".lower() or
                 req_lower == f"{binding.alias}/{p_title}".lower()
             ):
-                return binding.alias, p_key, cfg
+                return binding.alias, p_key, _normalize_cfg(cfg)
 
     # Pass 2: Fallback for raw physical models running on a binding
     if prefix_alias:

@@ -81,6 +81,7 @@ const ArtefactVersionManagerModal = defineAsyncComponent(() => import('./Artefac
 const NotebookWizardModal = defineAsyncComponent(() => import('./NotebookWizardModal.vue'));
 const AdminCreateUserModal = defineAsyncComponent(() => import('./AdminCreateUserModal.vue'));
 const BulkUserConfigModal = defineAsyncComponent(() => import('./BulkUserConfigModal.vue'));
+const BulkDiskQuotaModal = defineAsyncComponent(() => import('./BulkDiskQuotaModal.vue'));
 const CreateArtefactModal = defineAsyncComponent(() => import('./CreateArtefactModal.vue'));
 const SkillEditorModal = defineAsyncComponent(() => import('./SkillEditorModal.vue'));
 const EmailNotesModal = defineAsyncComponent(() => import('./EmailNotesModal.vue'));
@@ -174,6 +175,13 @@ const FlowWizardModal = defineAsyncComponent(() => import('../flow/FlowWizardMod
       :users="uiStore.modalData('bulkUserConfig')?.users || []"
       @close="uiStore.closeModal('bulkUserConfig')"
       @applied="uiStore.closeModal('bulkUserConfig')"
+    />
+    <BulkDiskQuotaModal
+      v-if="activeModal === 'bulkDiskQuota'"
+      :user-ids="uiStore.modalData('bulkDiskQuota')?.userIds || []"
+      :users="uiStore.modalData('bulkDiskQuota')?.users || []"
+      @close="uiStore.closeModal('bulkDiskQuota')"
+      @applied="uiStore.closeModal('bulkDiskQuota')"
     />
     <CreateArtefactModal v-if="activeModal === 'createArtefact'" />
     <SkillEditorModal v-if="activeModal === 'skillEditor'" />

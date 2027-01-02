@@ -73,6 +73,7 @@ from backend.routers.apps_studio_publish import build_app_publish_router  # noqa
 from backend.routers.apps_studio_github import build_app_github_router  # noqa: E402
 from backend.routers.apps_studio_test import build_app_test_router  # noqa: E402
 from backend.routers.apps_studio_console import build_app_console_router  # noqa: E402
+from backend.routers.apps_studio_interact import build_app_interact_router  # noqa: E402
 from backend.routers.apps_studio_screenshot import build_app_screenshot_router  # noqa: E402
 from backend.routers.apps_studio_assets import build_app_assets_router  # noqa: E402
 from backend.routers.apps_studio_templates import build_app_templates_router  # noqa: E402
@@ -87,6 +88,7 @@ build_app_github_router(apps_studio_router)
 build_app_test_router(apps_studio_router)
 build_app_console_router(apps_studio_router)
 build_app_screenshot_router(apps_studio_router)
+build_app_interact_router(apps_studio_router)
 build_app_assets_router(apps_studio_router)
 build_app_templates_router(apps_studio_router)
 build_app_powers_router(apps_studio_router)
@@ -1544,6 +1546,17 @@ def create_app_project(
     discussion.set_metadata_item("app_project_owner", username)
     _write_settings(discussion, settings)
     discussion.commit()
+
+    # The App Studio companion is a real personality handbag (SOUL + skills +
+    # its own toolsets). Seed it here so the project has a working companion
+    # from the very first turn — the generation loop only chats with the
+    # personality the studio hands it.
+    try:
+        from backend.studio_companion import seed_studio_companion
+
+        seed_studio_companion(discussion, "apps")
+    except Exception as exc:
+        trace_exception(exc)
 
     return {"id": project_id, "owner": username, **settings}
 

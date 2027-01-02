@@ -1081,6 +1081,128 @@ class UserUsageTimelinePoint(BaseModel):
     calls: int = 0
 
 
+class UserUsageDetail(BaseModel):
+    """Rich, lazily-loaded expansion data for one user in the Top Users tab."""
+    user_id: int
+    username: str
+    first_activity: Optional[str] = None
+    last_activity: Optional[str] = None
+    distinct_models: int = 0
+    distinct_sources: int = 0
+    by_source: List[Dict[str, Any]] = []
+    by_model: List[Dict[str, Any]] = []
+    recent: List[Dict[str, Any]] = []
+
+
+@system_management_router.get("/top-users/{user_id}/details", response_model=UserUsageDetail)
+async def get_user_usage_details(
+    user_id: int,
+    source: Optional[str] = Query(None, description="Filter by source: 'chat'/'webui', 'api', or omit for all"),
+    days: int = Query(0, ge=0, le=3650, description="Restrict to the last N days. 0 = all time."),
+    db: Session = Depends(get_db),
+):
+    """
+    Rich breakdown for one user's accordion expansion: per-source totals,
+    per-model totals, recent generations, and the activity envelope.
+
+    Loaded lazily by the frontend only when a row is first expanded so the
+    leaderboard itself stays a single cheap GROUP BY query.
+    """
+    from backend.db.models.generation_metric import GenerationMetric
+
+    user = db.query(DBUser).filter(DBUser.id == user_id).first()
+    username = user.username if user else f"user #{user_id}"
+
+    base_filters = [GenerationMetric.user_id == user_id]
+    if source:
+        source_norm = source.strip().lower()
+        if source_norm in ("webui", "chat"):
+            base_filters.append(GenerationMetric.source == "chat")
+        elif source_norm == "api":
+            base_filters.append(GenerationMetric.source != "chat")
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported source '{source}'. Valid values: 'webui', 'chat', 'api'.",
+            )
+    if days and days > 0:
+        base_filters.append(GenerationMetric.created_at >= datetime.now(timezone.utc) - timedelta(days=days))
+
+    # Per-source totals (chat vs every API surface)
+    source_rows = db.query(
+        GenerationMetric.source,
+        func.coalesce(func.sum(GenerationMetric.prompt_tokens), 0),
+        func.coalesce(func.sum(GenerationMetric.completion_tokens), 0),
+        func.coalesce(func.sum(GenerationMetric.total_tokens), 0),
+        func.count(GenerationMetric.id),
+    ).filter(*base_filters).group_by(GenerationMetric.source).all()
+
+    by_source = []
+    for src, prompt_tokens, completion_tokens, total_tokens, calls in source_rows:
+        label = "WebUI (chat)" if src == "chat" else (src or "unknown")
+        by_source.append({
+            "source": src or "unknown",
+            "label": label,
+            "prompt_tokens": int(prompt_tokens or 0),
+            "completion_tokens": int(completion_tokens or 0),
+            "total_tokens": int(total_tokens or 0),
+            "calls": int(calls or 0),
+        })
+    by_source.sort(key=lambda r: r["total_tokens"], reverse=True)
+
+    # Per-model totals (top 10)
+    model_rows = db.query(
+        GenerationMetric.model_name,
+        func.coalesce(func.sum(GenerationMetric.total_tokens), 0),
+        func.count(GenerationMetric.id),
+    ).filter(*base_filters).group_by(GenerationMetric.model_name).order_by(
+        desc(func.coalesce(func.sum(GenerationMetric.total_tokens), 0))
+    ).limit(10).all()
+
+    by_model = [{
+        "model_name": model_name or "unknown",
+        "total_tokens": int(total_tokens or 0),
+        "calls": int(calls or 0),
+    } for model_name, total_tokens, calls in model_rows]
+
+    # Recent generations (last 10)
+    recent_rows = db.query(
+        GenerationMetric.created_at,
+        GenerationMetric.model_name,
+        GenerationMetric.source,
+        GenerationMetric.total_tokens,
+    ).filter(*base_filters).order_by(desc(GenerationMetric.created_at)).limit(10).all()
+
+    recent = [{
+        "created_at": created_at.isoformat() if created_at else None,
+        "model_name": model_name or "unknown",
+        "source": src or "unknown",
+        "total_tokens": int(total_tokens or 0),
+    } for created_at, model_name, src, total_tokens in recent_rows]
+
+    envelope = db.query(
+        func.min(GenerationMetric.created_at),
+        func.max(GenerationMetric.created_at),
+        func.count(func.distinct(GenerationMetric.model_name)),
+        func.count(func.distinct(GenerationMetric.source)),
+    ).filter(*base_filters).first()
+
+    first_activity = envelope[0].isoformat() if envelope and envelope[0] else None
+    last_activity = envelope[1].isoformat() if envelope and envelope[1] else None
+
+    return UserUsageDetail(
+        user_id=user_id,
+        username=username,
+        first_activity=first_activity,
+        last_activity=last_activity,
+        distinct_models=int(envelope[2] or 0) if envelope else 0,
+        distinct_sources=int(envelope[3] or 0) if envelope else 0,
+        by_source=by_source,
+        by_model=by_model,
+        recent=recent,
+    )
+
+
 @system_management_router.get("/top-users/{user_id}/timeline", response_model=List[UserUsageTimelinePoint])
 async def get_user_usage_timeline(
     user_id: int,

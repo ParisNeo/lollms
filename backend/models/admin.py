@@ -460,6 +460,40 @@ class TokenQuotaStatus(BaseModel):
     reset_at: Optional[datetime.datetime] = None
     usage: TokenQuotaUsage = Field(default_factory=TokenQuotaUsage)
 
+
+class DiskQuotaUpdate(BaseModel):
+    """Admin payload to set a user's disk-space quota overrides."""
+    exempt: Optional[bool] = None
+    enabled: Optional[bool] = None
+    limit_bytes: Optional[int] = None
+
+
+class DiskQuotaBatchUpdate(BaseModel):
+    """Apply the same disk-quota override to one or many users at once."""
+    user_ids: List[int] = Field(default_factory=list)
+    exempt: Optional[bool] = None
+    enabled: Optional[bool] = None
+    limit_bytes: Optional[int] = None
+
+
+class DiskQuotaStatus(BaseModel):
+    """Resolved effective disk quota for a user plus current usage."""
+    user_id: Optional[int] = None
+    username: Optional[str] = None
+    enforced: bool = False
+    exempt: bool = False
+    enabled: Optional[bool] = None
+    limit_bytes: int = 0
+    used_bytes: int = 0
+    remaining_bytes: Optional[int] = None
+    percent_used: float = 0.0
+    exhausted: bool = False
+    limit_label: str = ""
+    used_label: str = ""
+    categories: Dict[str, int] = Field(default_factory=dict)
+    message: Optional[str] = None
+
+
 class RequirementInfo(BaseModel):
     name: str
     required_version: Optional[str]

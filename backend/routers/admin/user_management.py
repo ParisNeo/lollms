@@ -24,6 +24,7 @@ from backend.models.user import (
 from backend.models.admin import (
     UserForAdminPanel, UserStats, UserActivityStat, AdminDashboardStats,
     TokenQuotaUpdate, TokenQuotaStatus, TokenQuotaUsage,
+    DiskQuotaUpdate, DiskQuotaBatchUpdate, DiskQuotaStatus,
 )
 from backend.session import get_current_admin_user, get_user_data_root, user_sessions, get_user_lollms_client
 from backend.security import get_password_hash as hash_password, create_reset_token, send_generic_email
@@ -1597,6 +1598,117 @@ async def admin_update_user_token_quota(
     db.commit()
     db.refresh(user)
     return _build_quota_status(db, user)
+
+
+def _build_disk_quota_status(user: DBUser) -> DiskQuotaStatus:
+    """Resolve a user's effective disk quota + current on-disk usage."""
+    from backend.disk_quota import get_disk_quota_status, build_exhausted_message, format_bytes
+
+    status = get_disk_quota_status(user)
+    return DiskQuotaStatus(
+        user_id=getattr(user, "id", None),
+        username=getattr(user, "username", None),
+        enforced=status.enforced,
+        exempt=status.exempt,
+        enabled=getattr(user, "disk_quota_enabled", None),
+        limit_bytes=status.limit_bytes,
+        used_bytes=status.used_bytes,
+        remaining_bytes=status.remaining_bytes,
+        percent_used=round(status.percent_used, 1),
+        exhausted=status.exhausted,
+        limit_label=format_bytes(status.limit_bytes) if status.limit_bytes > 0 else "Unlimited",
+        used_label=format_bytes(status.used_bytes),
+        categories=status.categories,
+        message=build_exhausted_message(status) if status.exhausted else None,
+    )
+
+
+@user_management_router.get("/users/{user_id}/disk-quota", response_model=DiskQuotaStatus)
+async def admin_get_user_disk_quota(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+):
+    """Return a single user's resolved disk quota overrides + current usage."""
+    user = db.query(DBUser).filter(DBUser.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return _build_disk_quota_status(user)
+
+
+@user_management_router.put("/users/{user_id}/disk-quota", response_model=DiskQuotaStatus)
+async def admin_update_user_disk_quota(
+    user_id: int,
+    payload: DiskQuotaUpdate,
+    db: Session = Depends(get_db),
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+):
+    """
+    Update a user's disk-space quota overrides.
+
+    Semantics per field:
+      • ``None`` → inherit the global default (column set to NULL).
+      • ``0``    → unlimited.
+      • ``> 0``  → explicit per-user maximum in bytes.
+    Only fields present in the payload are touched so partial updates are safe.
+    """
+    user = db.query(DBUser).filter(DBUser.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    provided = payload.model_dump(exclude_unset=True)
+
+    if "enabled" in provided:
+        user.disk_quota_enabled = provided["enabled"]
+
+    if "exempt" in provided:
+        user.disk_quota_exempt = bool(provided["exempt"])
+
+    if "limit_bytes" in provided:
+        value = provided["limit_bytes"]
+        if value is not None and int(value) < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="limit_bytes must be >= 0 (0 = unlimited) or null to inherit.",
+            )
+        user.disk_quota_limit_bytes = value
+
+    db.commit()
+    db.refresh(user)
+    return _build_disk_quota_status(user)
+
+
+@user_management_router.put("/users/disk-quota/batch", response_model=Dict[str, Any])
+async def admin_batch_update_disk_quota(
+    payload: DiskQuotaBatchUpdate,
+    db: Session = Depends(get_db),
+    current_admin: UserAuthDetails = Depends(get_current_admin_user),
+):
+    """Apply the same disk-quota override to one or many users at once."""
+    if not payload.user_ids:
+        raise HTTPException(status_code=400, detail="user_ids must not be empty.")
+
+    provided = payload.model_dump(exclude_unset=True)
+    if "limit_bytes" in provided and provided["limit_bytes"] is not None and int(provided["limit_bytes"]) < 0:
+        raise HTTPException(
+            status_code=400,
+            detail="limit_bytes must be >= 0 (0 = unlimited) or null to inherit.",
+        )
+
+    users = db.query(DBUser).filter(DBUser.id.in_(payload.user_ids)).all()
+    if not users:
+        raise HTTPException(status_code=404, detail="No matching users found.")
+
+    for user in users:
+        if "enabled" in provided:
+            user.disk_quota_enabled = provided["enabled"]
+        if "exempt" in provided:
+            user.disk_quota_exempt = bool(provided["exempt"])
+        if "limit_bytes" in provided:
+            user.disk_quota_limit_bytes = provided["limit_bytes"]
+
+    db.commit()
+    return {"updated": len(users)}
 
 
 @user_management_router.put("/users/{user_id}", response_model=UserPublic)

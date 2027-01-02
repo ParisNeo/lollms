@@ -28,11 +28,12 @@ because ``backend.routers.apps_studio`` imports this module before defining them
 """
 
 import threading
+import time
 from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple
 
-from ascii_colors import trace_exception
+from ascii_colors import ASCIIColors, trace_exception
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -516,6 +517,106 @@ def console_bridge_script(owner: str, slug: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Published-app error forwarding (viewer errors -> developer notification)
+# --------------------------------------------------------------------------- #
+# A published app is used by people who never open Apps Studio: their runtime
+# errors would vanish into a viewer-scoped ring buffer the developer never
+# reads. We therefore forward error entries of a *published* app to its owner
+# as an actionable notification, throttled per (project, viewer).
+_OWNER_NOTIFY_LOCK = threading.Lock()
+_OWNER_NOTIFY_AT: Dict[str, float] = {}
+OWNER_NOTIFY_THROTTLE_SECONDS = 300.0
+
+
+def _published_owner_user_id(db: Any, project_id: str, owner_username: str) -> Optional[int]:
+    """Numeric id of the owner when ``project_id`` is a PUBLISHED app, else None."""
+    try:
+        from backend.db.models.service import App as DBApp
+        from backend.db.models.user import User as DBUser
+
+        for row in db.query(DBApp).all():
+            metadata = getattr(row, "app_metadata", None) or {}
+            if not isinstance(metadata, dict):
+                continue
+            if str(metadata.get("studio_discussion_id") or "") != str(project_id):
+                continue
+            if not metadata.get("studio_published"):
+                continue
+            owner = db.query(DBUser).filter(DBUser.username == owner_username).first()
+            return int(owner.id) if owner is not None else None
+    except Exception as exc:  # pragma: no cover - defensive
+        ASCIIColors.warning(f"[apps_studio_console] published-owner lookup failed: {exc}")
+    return None
+
+
+def _notify_published_app_error(
+    db: Any,
+    project_id: str,
+    owner_username: str,
+    viewer_username: str,
+    entries: Iterable[Any],
+) -> bool:
+    """Forward viewer-side errors of a published app to the developer.
+
+    Returns True when a notification was pushed. Throttled per (project, viewer)
+    so a noisy app cannot flood the owner's notification panel.
+    """
+    errors = []
+    for raw in entries or []:
+        entry = _coerce_entry(raw, viewer=viewer_username)
+        if entry and entry.get("level") == "error":
+            errors.append(entry)
+    if not errors:
+        return False
+
+    owner_id = _published_owner_user_id(db, project_id, owner_username)
+    if owner_id is None:
+        return False
+
+    throttle_key = f"{project_id}:{viewer_username}"
+    now = time.monotonic()
+    with _OWNER_NOTIFY_LOCK:
+        last = _OWNER_NOTIFY_AT.get(throttle_key)
+        if last is not None and (now - last) < OWNER_NOTIFY_THROTTLE_SECONDS:
+            return False
+        _OWNER_NOTIFY_AT[throttle_key] = now
+
+    first = errors[0]
+    message = str(first.get("message") or "Script error")[:180]
+    count = sum(int(e.get("count", 1) or 1) for e in errors)
+    summary = (
+        f"Published app error reported by {viewer_username}: {message}"
+        if count <= 1
+        else f"Published app: {count} errors reported by {viewer_username} — {message}"
+    )
+
+    try:
+        from backend.ws_manager import manager
+
+        manager.send_personal_message_sync(
+            {
+                "type": "notification",
+                "data": {
+                    "message": summary,
+                    "type": "warning",
+                    "duration": 0,
+                    "persistent": True,
+                    "stableId": f"app-error-{project_id}-{viewer_username}",
+                    "action": {
+                        "label": "Ask the companion to fix it",
+                        "route": f"/apps-studio?app={project_id}",
+                    },
+                },
+            },
+            owner_id,
+        )
+        return True
+    except Exception as exc:  # pragma: no cover - defensive
+        ASCIIColors.warning(f"[apps_studio_console] could not notify app owner: {exc}")
+        return False
+
+
+# --------------------------------------------------------------------------- #
 # HTTP surface
 # --------------------------------------------------------------------------- #
 class ConsoleReportPayload(BaseModel):
@@ -553,6 +654,27 @@ def build_app_console_router(router: APIRouter) -> None:
         """
         project_id, _discussion = _authorize_project(owner_username, slug, current_user)
         stored = record_console_entries(project_id, current_user.username, payload.entries)
+
+        # A viewer of a PUBLISHED app is not its developer: forward their errors
+        # to the owner so the app keeps evolving from real-world feedback.
+        if str(current_user.username or "") != str(owner_username or ""):
+            try:
+                from backend.db.session import SessionLocal
+
+                db = SessionLocal()
+                try:
+                    _notify_published_app_error(
+                        db,
+                        project_id,
+                        owner_username,
+                        current_user.username,
+                        payload.entries,
+                    )
+                finally:
+                    db.close()
+            except Exception as exc:  # pragma: no cover - defensive
+                ASCIIColors.warning(f"[apps_studio_console] error forwarding failed: {exc}")
+
         return {"ok": True, "stored": stored}
 
     @router.get("/console/{owner_username}/{slug}")

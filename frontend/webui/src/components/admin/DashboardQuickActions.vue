@@ -36,6 +36,11 @@
         <span>Purge temp files</span>
       </button>
 
+      <button class="qa-btn" type="button" @click="goToStudiosController">
+        <IconSquares2x2 class="w-4 h-4" />
+        <span>Studios controller</span>
+      </button>
+
       <button class="qa-btn accent" type="button" @click="broadcastOpen = true">
         <IconSend class="w-4 h-4" />
         <span>Broadcast</span>
@@ -100,8 +105,10 @@
 
 <script setup>
 import { ref } from 'vue';
+import { useRouter } from 'vue-router';
 import { useAdminStore } from '../../stores/admin';
 import { useUiStore } from '../../stores/ui';
+import IconSquares2x2 from '../../assets/icons/IconSquares2x2.vue';
 import IconSparkles from '../../assets/icons/IconSparkles.vue';
 import IconArchiveBox from '../../assets/icons/IconArchiveBox.vue';
 import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
@@ -113,6 +120,11 @@ import IconSend from '../../assets/icons/IconSend.vue';
 
 const adminStore = useAdminStore();
 const uiStore = useUiStore();
+const router = useRouter();
+
+function goToStudiosController() {
+  router.push({ name: 'Admin', query: { section: 'studios_controller' } });
+}
 
 const busy = ref(null);
 const backupOpen = ref(false);

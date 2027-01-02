@@ -20,6 +20,9 @@
     <!-- ══════════════════ OVERVIEW ══════════════════ -->
     <div v-if="activeTab === 'overview'" class="tab-panel">
 
+      <!-- Quick actions (primary shortcuts surfaced first) -->
+      <DashboardQuickActions />
+
       <!-- Alert summary banner -->
       <button class="alert-banner" :class="alertBannerClass" @click="activeTab = 'operations'">
         <div class="alert-banner-left">
@@ -130,8 +133,6 @@
         <DashboardApiUsageCard />
       </div>
 
-      <!-- Quick actions -->
-      <DashboardQuickActions />
 
       <!-- Two-column operational grid -->
       <div class="ops-grid">
@@ -424,13 +425,20 @@
               </span>
             </button>
 
-            <!-- Lazy-loaded body: usage over time chart -->
+            <!-- Lazy-loaded body: usage over time chart + rich details -->
             <div v-if="isUserExpanded(u.user_id)" class="accordion-body">
               <div v-if="isTimelineLoading(u.user_id)" class="table-state small">Loading usage over time…</div>
               <div v-else-if="!userTimeline(u.user_id).length" class="table-state small">
                 No time-series data for this selection.
               </div>
               <UserUsageChart v-else :points="userTimeline(u.user_id)" :metric="topMetric" />
+
+              <div class="usage-details-wrap">
+                <UserUsageDetails
+                  :details="userUsageDetails(u.user_id)"
+                  :loading="isUsageDetailsLoading(u.user_id)"
+                />
+              </div>
             </div>
           </div>
         </div>
@@ -488,6 +496,7 @@ import IconAnimateSpin from '../../assets/icons/IconAnimateSpin.vue';
 import IconTrash from '../../assets/icons/IconTrash.vue';
 import IconTasks from '../../assets/icons/IconTasks.vue';
 import UserUsageChart from './UserUsageChart.vue';
+import UserUsageDetails from './UserUsageDetails.vue';
 import DashboardSparkline from './DashboardSparkline.vue';
 import DashboardResourceWidgets from './DashboardResourceWidgets.vue';
 import DashboardServerInfoCard from './DashboardServerInfoCard.vue';
@@ -904,6 +913,7 @@ function toggleUserRow(userId) {
     next.add(userId);
     // Lazy load on first expansion (store caches subsequent opens).
     adminStore.fetchUserUsageTimeline(userId);
+    adminStore.fetchUserUsageDetails(userId);
   }
   expandedUsers.value = next;
 }
@@ -914,6 +924,14 @@ function userTimeline(userId) {
 
 function isTimelineLoading(userId) {
   return Boolean(adminStore.userUsageTimelineLoading?.[userId]);
+}
+
+function userUsageDetails(userId) {
+  return adminStore.userUsageDetails?.[userId] || null;
+}
+
+function isUsageDetailsLoading(userId) {
+  return Boolean(adminStore.userUsageDetailsLoading?.[userId]);
 }
 
 function reloadTopUsers(overrides) {
@@ -1410,6 +1428,7 @@ onUnmounted(() => {
 .acc-mlabel { font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.03em; color: #94a3b8; margin-right: 3px; }
 .accordion-body { padding: 2px 16px 14px 48px; }
 .table-state.small { padding: 12px 0; font-size: 0.8rem; }
+.usage-details-wrap { margin-top: 16px; }
 
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }

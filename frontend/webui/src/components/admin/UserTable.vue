@@ -309,6 +309,18 @@ function bulkDisconnect() { runBulk('Disconnect', (ids) => adminStore.bulkDiscon
 function bulkGrantAdmin() { runBulk('Grant admin', (ids) => adminStore.bulkSetRole(ids, 'admin', true)); }
 function bulkRevokeAdmin() { runBulk('Revoke admin', (ids) => adminStore.bulkSetRole(ids, 'admin', false)); }
 
+function openBulkDiskQuotaModal() {
+    const selectedUsers = allUsers.value.filter(u => selectedUserIds.value.includes(u.id));
+    if (selectedUsers.length === 0) {
+        uiStore.addNotification('Please select at least one user.', 'warning');
+        return;
+    }
+    uiStore.openModal('bulkDiskQuota', {
+        userIds: selectedUsers.map(u => u.id),
+        users: selectedUsers,
+    });
+}
+
 function formatLastSeen(dateString) {
     if (!dateString) return 'Never';
     const date = new Date(dateString);
@@ -507,6 +519,10 @@ onMounted(() => {
                 <button @click="openBulkConfigModal" class="btn btn-primary btn-sm"
                         title="Force only the parameters you pick — every other setting on each selected user stays untouched">
                     Force settings…
+                </button>
+                <button @click="openBulkDiskQuotaModal" class="btn btn-secondary btn-sm"
+                        title="Set a storage quota (or unlimited) for the selected users">
+                    Disk quota…
                 </button>
                 <div class="grow"></div>
                 <button @click="selectedUserIds = []" class="text-[10px] font-bold uppercase" :style="{ color: 'var(--text-dim)' }">Clear</button>

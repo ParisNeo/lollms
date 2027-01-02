@@ -589,6 +589,34 @@ async def get_my_token_quota(
         "message": build_exhausted_message(status) if status.exhausted else None,
     }
 
+@auth_router.get("/me/disk-quota")
+async def get_my_disk_quota(
+    db_user: DBUser = Depends(get_current_db_user_from_token),
+) -> Dict[str, Any]:
+    """
+    Return the caller's resolved disk-space quota and current usage so the
+    settings dashboard can render a usage meter (green → red) when a limit is
+    active, or an explicit "unlimited" status otherwise.
+    """
+    from backend.disk_quota import (
+        get_disk_quota_status, build_exhausted_message, format_bytes,
+    )
+
+    status = get_disk_quota_status(db_user)
+    return {
+        "enforced": status.enforced,
+        "exempt": status.exempt,
+        "limit_bytes": status.limit_bytes,
+        "used_bytes": status.used_bytes,
+        "remaining_bytes": status.remaining_bytes,
+        "percent_used": round(status.percent_used, 1),
+        "exhausted": status.exhausted,
+        "limit_label": format_bytes(status.limit_bytes) if status.limit_bytes > 0 else "Unlimited",
+        "used_label": format_bytes(status.used_bytes),
+        "categories": status.categories,
+        "message": build_exhausted_message(status) if status.exhausted else None,
+    }
+
 
 
 @auth_router.put("/me", response_model=UserAuthDetails)

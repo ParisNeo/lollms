@@ -7,6 +7,7 @@ import { useUiStore } from '../../stores/ui';
 import { useAuthStore } from '../../stores/auth';
 import { useDataStore } from '../../stores/data';
 import { useImageStore } from '../../stores/images';
+import { useStudiosStore } from '../../stores/studios';
 import DiscussionList from './DiscussionList.vue';
 import StudioTabBar from './StudioTabBar.vue';
 import VideoProjectList from './VideoProjectList.vue';
@@ -22,6 +23,7 @@ import IconPlus from '../../assets/icons/IconPlus.vue';
 import IconHome from '../../assets/icons/IconHome.vue';
 import IconSettings from '../../assets/icons/IconSettings.vue';
 import IconMenu from '../../assets/icons/IconMenu.vue';
+import IconSquares2x2 from '../../assets/icons/IconSquares2x2.vue';
 import IconBookOpen from '../../assets/icons/IconBookOpen.vue';
 import IconFileText from '../../assets/icons/IconFileText.vue';
 import IconServer from '../../assets/icons/IconServer.vue';
@@ -45,10 +47,17 @@ const uiStore = useUiStore();
 const authStore = useAuthStore();
 const dataStore = useDataStore();
 const imageStore = useImageStore();
+const studiosStore = useStudiosStore();
 const route = useRoute();
 const router = useRouter();
 
+// Studios deactivated globally by the administrator must vanish from the dock.
+function studioEnabled(id) {
+    return studiosStore.isEnabled(id);
+}
+
 const user = computed(() => authStore.user);
+const isAdmin = computed(() => !!authStore.isAdmin);
 const isSidebarOpen = computed(() => uiStore.isSidebarOpen);
 const isSidebarPinned = computed(() => uiStore.isSidebarPinned);
 const logoSrc = computed(() => authStore.welcome_logo_url || logoDefault);
@@ -367,6 +376,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
+              v-if="studioEnabled('notes')"
               to="/notes-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Notes Studio"
@@ -376,6 +386,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
+              v-if="studioEnabled('skills')"
               to="/skills-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Skills Studio"
@@ -385,6 +396,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
+              v-if="studioEnabled('artefacts')"
               to="/artefacts-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Artefacts Studio"
@@ -394,6 +406,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
+              v-if="studioEnabled('notebooks')"
               to="/notebooks"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Notebook Studio"
@@ -403,7 +416,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
-              v-if="hasActiveVectorizers"
+              v-if="hasActiveVectorizers && studioEnabled('data')"
               to="/datastores"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Data Studio"
@@ -413,6 +426,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
+              v-if="studioEnabled('flows')"
               to="/flow-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Flow Studio"
@@ -422,7 +436,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
-              v-if="isImageStudioAvailable"
+              v-if="isImageStudioAvailable && studioEnabled('images')"
               to="/image-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Image Studio"
@@ -432,7 +446,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
-              v-if="isImageStudioAvailable"
+              v-if="isImageStudioAvailable && studioEnabled('characters')"
               to="/character-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Character Studio"
@@ -442,7 +456,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
-              v-if="isImageStudioAvailable"
+              v-if="isImageStudioAvailable && studioEnabled('comics')"
               to="/comic-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Comic Book Studio"
@@ -452,7 +466,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
-              v-if="isMusicStudioAvailable"
+              v-if="isMusicStudioAvailable && studioEnabled('music')"
               to="/music-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Music Studio (MiniMax Music 3)"
@@ -462,6 +476,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
+              v-if="studioEnabled('video')"
               to="/video-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Video Studio"
@@ -471,7 +486,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
-              v-if="isVoicesStudioAvailable"
+              v-if="isVoicesStudioAvailable && studioEnabled('voices')"
               to="/voices-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Voices Studio"
@@ -483,6 +498,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
+              v-if="studioEnabled('apps')"
               to="/apps-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Apps Studio"
@@ -492,6 +508,7 @@ async function handlePlusClick() {
             </router-link>
 
             <router-link
+              v-if="studioEnabled('personalities')"
               to="/personality-studio"
               class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
               title="Personality Studio"
@@ -502,6 +519,7 @@ async function handlePlusClick() {
         </div>
 
         <router-link
+          v-if="studioEnabled('news')"
           to="/news"
           class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors" 
           title="News"
@@ -517,6 +535,16 @@ async function handlePlusClick() {
           active-class="bg-gray-100 text-slate-800"
         >
           <IconBookOpen class="w-5 h-5 text-slate-500 dark:text-gray-400" />
+        </router-link>
+
+        <router-link
+          v-if="isAdmin"
+          :to="{ name: 'Admin', query: { section: 'studios_controller' } }"
+          class="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors"
+          title="Studios Controller"
+          active-class="bg-blue-100/50 text-blue-600 dark:bg-blue-900/20"
+        >
+          <IconSquares2x2 class="w-5 h-5 text-blue-500" />
         </router-link>
 
         <router-link 

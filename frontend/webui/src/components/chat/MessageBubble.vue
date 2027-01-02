@@ -1407,6 +1407,19 @@ async function handleRegenerateFromUserMessage() {
 }
 
 /**
+ * Regenerate THIS assistant message: branch from the assistant turn itself so
+ * the model re-answers the same prompt.
+ */
+async function handleRegenerateFromHere() {
+    if (areActionsDisabled.value) return;
+    if (isEditing.value) {
+        isEditing.value = false;
+        await nextTick();
+    }
+    discussionsStore.initiateBranch(props.message);
+}
+
+/**
  * Persist the in-progress edit, then regenerate the answer from that edited
  * user turn. `initiateBranch` truncates everything below the anchor and
  * re-sends with is_resend=true, so saving first is what makes the new
@@ -2062,8 +2075,8 @@ function getSimilarityColor(score) { if (score === undefined || score === null) 
                             </DropdownMenu>
                             
                             <button v-if="containsCode" :disabled="areActionsDisabled" @click="handleExportCode" title="Export Code" class="action-btn"><IconCode class="w-4 h-4" /></button>
-                            <button :disabled="areActionsDisabled" @click="copyContent" title="Copy" class="action-btn"><IconCopy /></button>
-                            <button :disabled="areActionsDisabled" @click="toggleEdit" :title="isCurrentUser ? 'Edit message' : 'Edit'" class="action-btn"><IconPencil /></button>
+                            <button @click="copyContent" title="Copy" class="action-btn"><IconCopy /></button>
+                            <button @click="toggleEdit" :title="isCurrentUser ? 'Edit message' : 'Edit'" class="action-btn"><IconPencil /></button>
                             <!-- User turn: regenerate the answer below this message from the
                                  (optionally edited) prompt. AI turn: regenerate this response. -->
                             <button

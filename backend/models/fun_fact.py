@@ -16,6 +16,7 @@ class WelcomeInfo(BaseModel):
     export_to_docx_enabled: bool = False
     export_to_xlsx_enabled: bool = False
     export_to_pptx_enabled: bool = False
+    enabled_studios: Optional[List[str]] = None
 
 class FunFactCategoryBase(BaseModel):
     name: constr(min_length=1, max_length=100)

@@ -81,6 +81,9 @@ const sections = [
   { type: 'link', id: 'builders', name: 'Document Builders', icon: markRaw(IconFileText) },
   { type: 'link', id: 'ai_bot', name: 'AI System Bot', icon: markRaw(IconLollms) },
 
+  { type: 'divider', label: 'Platform' },
+  { type: 'link', id: 'studios_controller', name: 'Studios Controller', icon: markRaw(IconSquares2x2) },
+
   { type: 'divider', label: 'Global Settings' },
   { type: 'link', id: 'https_settings', name: 'Server & HTTPS', icon: markRaw(IconKey) },
   { type: 'link', id: 'welcome_settings', name: 'Welcome & Splash', icon: markRaw(IconHome) },

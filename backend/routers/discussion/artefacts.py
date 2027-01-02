@@ -1573,6 +1573,13 @@ def build_artefacts_router(router: APIRouter):
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Could not read upload: {e}")
 
+        # Enforce the user's disk quota before persisting the file.
+        from backend.disk_quota import ensure_user_disk_quota, DiskQuotaExceeded
+        try:
+            ensure_user_disk_quota(current_user, len(data))
+        except DiskQuotaExceeded as exc:
+            raise HTTPException(status_code=507, detail=exc.message)
+
         try:
             with open(dest, "wb") as out:
                 out.write(data)

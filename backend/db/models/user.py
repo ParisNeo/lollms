@@ -1,6 +1,6 @@
 # backend/db/models/user.py
 from sqlalchemy import (
-    Column, Integer, String, Boolean,
+    Column, BigInteger, Integer, String, Boolean,
     ForeignKey, UniqueConstraint, CheckConstraint,
     DateTime, Float, Date, Text, JSON
 )
@@ -191,6 +191,15 @@ class User(Base):
     token_quota_input_max = Column(Integer, nullable=True)
     token_quota_output_max = Column(Integer, nullable=True)
     token_quota_period = Column(String, nullable=True)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # Disk-space quota (per-user storage limit on the user's data folder).
+    # ``NULL`` limit means "inherit the global default"; ``0`` = unlimited.
+    # ``disk_quota_exempt`` removes the user from enforcement entirely.
+    # ──────────────────────────────────────────────────────────────────────
+    disk_quota_exempt = Column(Boolean, default=False, nullable=False, server_default='0')
+    disk_quota_enabled = Column(Boolean, nullable=True)
+    disk_quota_limit_bytes = Column(BigInteger, nullable=True)
 
     posts = relationship("Post", back_populates="author", cascade="all, delete-orphan")
     

@@ -20,8 +20,8 @@ from .security_management import router as security_router # ENSURED
 from .settings_policy import router as settings_policy_router
 from .alerts_management import alerts_management_router
 from .user_defaults import user_defaults_router
-from .user_defaults import user_defaults_router
 from .toolsets_management import toolsets_admin_router
+from .studios_management import studios_admin_router
 
 # This is the main router that will be imported by the main application.
 # It aggregates all the theme-based admin routers.
@@ -50,5 +50,5 @@ admin_router.include_router(security_router)
 admin_router.include_router(settings_policy_router)
 admin_router.include_router(alerts_management_router)
 admin_router.include_router(user_defaults_router)
-admin_router.include_router(user_defaults_router)
 admin_router.include_router(toolsets_admin_router)
+admin_router.include_router(studios_admin_router)

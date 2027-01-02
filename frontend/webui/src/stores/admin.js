@@ -372,6 +372,7 @@ export const useAdminStore = defineStore('admin', () => {
     // Drop all cached per-user timelines (e.g. when the leaderboard filters
     // change, the previously computed series are stale).
     function clearUserUsageTimelines() {
+        clearUserUsageDetails();
         for (const key of Object.keys(userUsageTimelines)) delete userUsageTimelines[key];
     }
 
@@ -912,9 +913,52 @@ export const useAdminStore = defineStore('admin', () => {
         const response = await apiClient.get(`/api/admin/users/${userId}/token-quota`);
         return response.data;
     }
+
     async function updateUserTokenQuota(userId, payload) {
         const response = await apiClient.put(`/api/admin/users/${userId}/token-quota`, payload);
         return response.data;
+    }
+
+    // ── Per-user disk quota (admin controls) ──────────────────────────────
+    async function fetchUserDiskQuota(userId) {
+        const response = await apiClient.get(`/api/admin/users/${userId}/disk-quota`);
+        return response.data;
+    }
+
+    async function updateUserDiskQuota(userId, payload) {
+        const response = await apiClient.put(`/api/admin/users/${userId}/disk-quota`, payload);
+        return response.data;
+    }
+
+    async function batchUpdateUserDiskQuota(payload) {
+        const response = await apiClient.put('/api/admin/users/disk-quota/batch', payload);
+        return response.data;
+    }
+
+    // ── Per-user usage details (lazy expansion in Top Users) ───────────────
+    const userUsageDetails = reactive({});
+    const userUsageDetailsLoading = reactive({});
+
+    async function fetchUserUsageDetails(userId, force = false) {
+        if (userId === null || userId === undefined) return null;
+        if (!force && userUsageDetails[userId]) return userUsageDetails[userId];
+        userUsageDetailsLoading[userId] = true;
+        try {
+            const { data } = await apiClient.get(`/api/admin/top-users/${userId}/details`);
+            userUsageDetails[userId] = data;
+            return data;
+        } catch (error) {
+            const detail = error?.response?.data?.detail || error?.message || 'Unknown error';
+            console.error('Failed to fetch user usage details:', detail, error);
+            userUsageDetails[userId] = null;
+            return null;
+        } finally {
+            userUsageDetailsLoading[userId] = false;
+        }
+    }
+
+    function clearUserUsageDetails() {
+        for (const key of Object.keys(userUsageDetails)) delete userUsageDetails[key];
     }
     // Global defaults surface through the standard settings endpoints already
     // exposed (updateGlobalSettings); this helper groups the quota keys so the
@@ -1274,6 +1318,8 @@ export const useAdminStore = defineStore('admin', () => {
         fetchConsumptionAnalytics, exportConsumptionAnalytics,
         fetchAllUsers, activateUser, disconnectUser, bulkActivateUsers, bulkDeactivateUsers, bulkDisconnectUsers, bulkSetRole,
         fetchUserStats, exportUserStats, fetchUserTokenQuota, updateUserTokenQuota, updateGlobalTokenQuota, batchUpdateUsers, fetchGlobalGenerationStats,
+    fetchUserDiskQuota, updateUserDiskQuota, batchUpdateUserDiskQuota,
+    userUsageDetails, userUsageDetailsLoading, fetchUserUsageDetails, clearUserUsageDetails,
         newUserDefaults, userDefaultsCatalog, isLoadingUserDefaults,
         fetchNewUserDefaults, updateNewUserDefaults, bulkApplyUserConfig, fetchUserConfig,
         fetchGlobalSettings, updateGlobalSettings, fetchAiBotSettings, updateAiBotSettings, triggerBatchModeration, triggerFullRemoderation,
